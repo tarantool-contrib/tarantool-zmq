@@ -101,7 +101,7 @@ for projects that depend on the rock.
 | `sock:recv([timeout \| {timeout =, meta =}])` | one frame; with `meta = true` also its metadata: `Socket-Type`, `Routing-Id`, `Peer-Address`, `User-Id` |
 | `sock:send_multipart(parts[, timeout])`, `sock:recv_multipart([timeout \| {timeout =, meta =}])` | every frame of a message |
 | `sock.opts.<name>` | socket options by the lower-case name of the `ZMQ_` constant: `sock.opts.sndhwm = 1000`, `sock.opts.linger = 0.5`, `sock.opts.last_endpoint` |
-| `sock:close([linger])`, `sock:is_closed()` | fibers waiting on the socket get ENOTSOCK |
+| `sock:close([linger])`, `sock:is_closed()` | fibers waiting on the socket get ENOTSOCK; its queued messages have `linger` s (else its own linger) to go. A socket garbage-collected without `close()` drops them (linger 0) |
 | `sock:monitor([events])` | a monitor of the connections of the socket: `mon:recv([timeout])` gives `{event = 'connected', value = fd, endpoint = ...}`; `mon:close()` |
 | `zmq.poll(sockets[, timeout])` | waits until any of the sockets has a message to receive: the array of those that have one, empty on timeout; `nil, err` when a socket fails (ETERM: its context is shut down; ENOTSOCK: it is closed while `poll()` waits) |
 | `zmq.proxy(frontend, backend[, capture])` | forwards messages both ways (copies to `capture`) in the calling fiber until a socket fails: run it in a fiber of its own |
@@ -116,12 +116,13 @@ Notes:
 
 * Any number of fibers may use one socket. A socket belongs to the thread
   (Lua state) that made it: it cannot be passed to another thread.
-* A socket keeps its context alive. A context that is garbage-collected
-  closes its remaining sockets, and those collected with it, with linger 0
-  (dropping what they queued) and terminates in a background thread; call
-  `ctx:term()` to deliver queued messages. The linger of the sockets bounds
-  `ctx:term()`: it is 1 s unless set (libzmq's own default, `-1`, waits
-  forever for a peer that is gone).
+* A socket keeps its context alive. A socket that is garbage-collected
+  without `close()` is closed with linger 0: dropping a socket drops what it
+  queued. A context that is garbage-collected closes its remaining sockets
+  with linger 0 too and terminates in a background thread. To deliver queued
+  messages, `sock:close()` the socket or `ctx:term()` its context. The
+  linger of the sockets bounds `ctx:term()`: it is 1 s unless set (libzmq's
+  own default, `-1`, waits forever for a peer that is gone).
 * `ZMQ_RCVTIMEO`/`ZMQ_SNDTIMEO` are not used: pass timeouts to the calls.
 * `bind` to a host name resolves it in the calling thread.
 * A fiber cancelled while it waits gets ECANCELED; `zmq.poll()` raises
@@ -218,6 +219,8 @@ push:send('hello')
   process (the default context among them); application threads.
 * `zmq.Message` (`msg_new`, `msg_send`, `msg_recv`) is removed.
 * `ctx:shutdown()` is `zmq_ctx_shutdown`; `ctx:term()` frees the context.
+* A socket garbage-collected without `close()` drops its queued messages
+  (linger 0), as a garbage-collected context does with its sockets.
 * Fixed: a heap overflow in `msg_new`, `send` blocking the tx thread or
   spinning, lost wake-ups of `recv` (`ZMQ_FD` is edge-triggered), a possible
   deadlock in the finalizer of a context, `connect(ep, timeout)` always

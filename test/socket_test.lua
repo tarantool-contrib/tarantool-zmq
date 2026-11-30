@@ -373,9 +373,9 @@ end
 
 -- Contexts collected with their sockets (the sockets first, as the newer
 -- objects) or terminated give back their threads (libzmq's I/O thread and
--- reaper, the thread of a collected one's term) and their fds: with the
--- queued messages of the sockets kept, the term of a collected context
--- waited for them forever (linger -1), in a thread of its own.
+-- reaper, the thread of a collected one's term) and their fds: when a
+-- collected socket kept its queued messages, the term of a collected
+-- context waited for them forever (linger -1), in a thread of its own.
 ggc.test_contexts_free_threads = function()
     collectgarbage()
     collectgarbage()
@@ -399,7 +399,7 @@ ggc.test_contexts_free_threads = function()
     for _ = 1, 10 do
         local ctx = zmq.context({ linger = -1 })
         local s = assert(ctx:socket('push', { connect = 'tcp://127.0.0.1:1' }))
-        s:send('pending', 0)
+        assert(s:send('pending', 0))
         assert(ctx:socket('pull', { bind = helper.inproc('gc') }))
     end
     t.assert_gt(resources().threads, base.threads)
@@ -409,10 +409,99 @@ ggc.test_contexts_free_threads = function()
     for _ = 1, 10 do
         local ctx = zmq.context({ linger = -1 })
         local s = assert(ctx:socket('push', { connect = 'tcp://127.0.0.1:1' }))
-        s:send('pending', 0)
+        assert(s:send('pending', 0))
         ctx:term(0)
     end
     settled()
+end
+
+-- A socket dropped while its context lives drops what it queued: its own
+-- linger (-1 here) held a later term of the context, whatever its linger,
+-- for close() had set it once and for all.
+ggc.test_dropped_socket_drops_queue = function()
+    local ctx = zmq.context({ linger = -1 })
+    local s = assert(ctx:socket('push', { connect = 'tcp://127.0.0.1:1' }))
+    assert(s:send('pending', 0))
+    t.assert_equals(s.opts.linger, -1)
+    s = nil -- luacheck: ignore
+    collectgarbage()
+    collectgarbage()
+    local done = fiber.channel(1)
+    local start = clock.monotonic()
+    fiber.create(function()
+        ctx:term(0)
+        done:put(clock.monotonic() - start)
+    end)
+    local took = done:get(2)
+    t.assert_not_equals(took, nil, 'term(0) still waits')
+    t.assert_lt(took, 1)
+end
+
+-- The finalizers lua_close() runs: a Lua state of its own (as the state
+-- of an application thread is closed) leaves a socket with a queued
+-- message and linger -1 in a shared context; the term of the context in
+-- tx, the last reference, stays bounded. lua_close() clears no weak table
+-- before the finalizers, unlike a collection.
+ggc.test_state_closed_with_queue = function()
+    local ffi = require('ffi')
+    for _, decl in ipairs({
+        'typedef struct lua_State lua_State;',
+        'lua_State *luaL_newstate(void);',
+        'void luaL_openlibs(lua_State *L);',
+        'int luaL_loadstring(lua_State *L, const char *s);',
+        'int lua_pcall(lua_State *L, int nargs, int nresults, int errfunc);',
+        'const char *lua_tolstring(lua_State *L, int idx, size_t *len);',
+        'void lua_close(lua_State *L);',
+    }) do
+        pcall(ffi.cdef, decl)
+    end
+    local C = rawget(ffi --[[@as table]], 'C') --[[@as any]]
+    local name = ('closed-state-%d'):format(require('zmq.lib').unique())
+    local ctx = zmq.context({ name = name })
+    -- Where require() of Tarantool found the module.
+    local search = rawget(package --[[@as table]], 'search') --[[@as fun(name: string): string?]]
+    local path = search('zmq.lib')
+    t.assert_type(path, 'string')
+    local L = C.luaL_newstate()
+    t.assert(L ~= nil)
+    C.luaL_openlibs(L)
+    local code = ([[
+        local lib = package.loadlib(%q, 'luaopen_zmq_lib')()
+        local ffi = require('ffi')
+        local send = ffi.cast('int (*)(void *, const char *, size_t, int)',
+            lib.ffi.send)
+        local ctx = assert(lib.context(%q, nil, nil, 1))
+        -- libzmq's default linger: -1.
+        local s = assert(lib.ctx_socket(ctx, lib.socket_types.push))
+        assert(lib.connect(s, 'tcp://127.0.0.1:1'))
+        assert(send(s, 'pending', 7, 0) == 0)
+        PINNED = { ctx, s }
+    ]]):format(path, name)
+    local rc = C.luaL_loadstring(L, code)
+    if rc == 0 then
+        rc = C.lua_pcall(L, 0, 0, 0)
+    end
+    if rc ~= 0 then
+        local err = ffi.string(C.lua_tolstring(L, -1, nil))
+        C.lua_close(L)
+        t.fail(err)
+    end
+    t.assert_equals(helper.ctx_info(ctx).refs, 2)
+    C.lua_close(L)
+    t.assert_equals(helper.ctx_info(ctx).refs, 1)
+    -- The context works on, then its term does not wait for that queue.
+    local rep, req = helper.pair(ctx, 'rep', 'req')
+    assert(req:send('ping'))
+    t.assert_equals(rep:recv(1), 'ping')
+    local done = fiber.channel(1)
+    local start = clock.monotonic()
+    fiber.create(function()
+        ctx:term(0)
+        done:put(clock.monotonic() - start)
+    end)
+    local took = done:get(2)
+    t.assert_not_equals(took, nil, 'term(0) still waits')
+    t.assert_lt(took, 1)
 end
 
 ggc.test_socket_keeps_context = function()

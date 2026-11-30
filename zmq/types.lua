@@ -96,7 +96,7 @@
 ---@field rcvmore? boolean read-only
 ---@field events? integer read-only
 ---@field type? integer read-only
----@field linger? number seconds, -1 forever
+---@field linger? number seconds, -1 forever; for close() and ctx:term(), not for a socket the GC collects (0)
 ---@field reconnect_ivl? number seconds, -1 never
 ---@field reconnect_ivl_max? number seconds
 ---@field backlog? integer

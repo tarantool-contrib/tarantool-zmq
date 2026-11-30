@@ -610,7 +610,9 @@ function Socket:connect(endpoint, timeout)
 end
 
 ---Close the socket; fibers waiting on it fail with ENOTSOCK. `linger`
----(seconds) bounds the time its queued messages have to go.
+---(seconds) bounds the time its queued messages have to go, else the
+---socket's own linger. Only an explicit close delivers them: a socket the
+---GC collects is closed with linger 0.
 ---@param linger? number
 ---@return true
 function Socket:close(linger)

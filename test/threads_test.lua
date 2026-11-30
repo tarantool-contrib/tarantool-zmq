@@ -477,3 +477,44 @@ g.test_paused_proxy_shutdown_from_thread = function(cg)
         ctx:term(0)
     end)
 end
+
+-- One context name in two states: a thread queues a message (linger -1)
+-- for a peer that never comes and lets the GC take its socket and its
+-- context. tx goes on with the context, a round trip, and its term, the
+-- last reference, does not wait for that queue.
+g.test_collected_in_thread_drops_queue = function(cg)
+    cg.server:exec(function()
+        local zmq = require('zmq')
+        local fiber = require('fiber')
+        local clock = require('clock')
+        local lib = require('zmq.lib')
+        local ctx = zmq.context({ name = 'collected-in-thread' })
+        _G.in_thread(1, [[
+            local zmq = require('zmq')
+            local ctx = zmq.context({ name = 'collected-in-thread' })
+            local s = assert(ctx:socket('push',
+                { connect = 'tcp://127.0.0.1:1', linger = -1 }))
+            assert(s.opts.linger == -1)
+            assert(s:send('pending', 0))
+            s, ctx = nil, nil -- luacheck: ignore
+            collectgarbage()
+            collectgarbage()
+        ]])
+        t.assert_equals(lib.ctx_info(ctx[1]).refs, 1)
+        local rep = assert(ctx:socket('rep', { bind = 'inproc://collected-rt' }))
+        local req = assert(ctx:socket('req', { connect = 'inproc://collected-rt' }))
+        assert(req:send('ping', 1))
+        t.assert_equals(rep:recv(1), 'ping')
+        assert(rep:send('pong', 1))
+        t.assert_equals(req:recv(1), 'pong')
+        local done = fiber.channel(1)
+        local start = clock.monotonic()
+        fiber.create(function()
+            ctx:term(0)
+            done:put(clock.monotonic() - start)
+        end)
+        local took = done:get(2)
+        t.assert_not_equals(took, nil, 'term(0) still waits')
+        t.assert_lt(took, 1)
+    end)
+end

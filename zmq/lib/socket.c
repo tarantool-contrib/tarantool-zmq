@@ -43,12 +43,12 @@ lsock_gc(lua_State *L)
 {
 	struct zsock *z = luaL_checkudata(L, 1, SOCK_MT);
 	/*
-	 * Collected with its context (before it, as the newer object): what
-	 * the finalizer of the context would do, drop what it queued. Its own
-	 * linger would hold the term of the context, in a thread of its own,
-	 * for as long: forever with -1, for a peer that never comes.
+	 * Garbage: nobody can send through it any more, so drop what it
+	 * queued, as the finalizer of a context does. Its own linger would
+	 * hold the term of its context for as long, forever with -1, and
+	 * cannot be changed once it is closed.
 	 */
-	if (z->s != NULL && z->ctx != NULL && ctx_is_garbage(L, z->ctx)) {
+	if (z->s != NULL) {
 		int linger = 0;
 		zmq_setsockopt(z->s, ZMQ_LINGER, &linger, sizeof(linger));
 	}
