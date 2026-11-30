@@ -129,7 +129,9 @@ Notes:
 * The linger is taken when the close is asked for: the call gives it to
   the zmq socket, and the zmq socket keeps it until it is closed, also
   when that happens later (once the last fiber waiting on the socket has
-  left it, or when a proxy thread sees its stop). A socket that saw the
+  left it). For the sockets of a proxy thread it is taken later, when the
+  native thread closes each of them after it sees the stop, not when
+  `stop()` sets the flag: a shutdown in between still wins. A socket that saw the
   shutdown of its context first closes with 0; one whose close took its
   linger before the shutdown keeps that linger: neither the shutdown nor a
   later `ctx:term(0)` overrides it, and with `-1` and a peer that never
