@@ -468,6 +468,11 @@ jobs:
               { cat "$dir.log"; exit 1; }
           done
 
+      # Configure removes nothing of a build directory but the libsodium
+      # trees it made itself.
+      - name: Keep what is not the vendor build's
+        run: .github/check-vendor-trees.sh . "$RUNNER_TEMP"
+
   # The suite 20 times over in one process, each group's tests in a random
   # order; the seed is printed for a rerun with --shuffle group:<seed>.
   flaky:

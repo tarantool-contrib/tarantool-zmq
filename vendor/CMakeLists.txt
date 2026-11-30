@@ -91,8 +91,10 @@ endif()
 # after the sources, <id> the commit of the checkout of vendor/libsodium
 # (with -dirty for local changes), or, with no git there (the source rock),
 # a hash of its configure, which names the version. Another libsodium is
-# built in a tree of its own, from configure on; the trees of other ones
-# are removed. make runs at every build (BUILD_ALWAYS), with the dependency
+# built in a tree of its own, from configure on. The trees are in
+# tarantool-zmq-sodium/ of the build tree, which this file makes and marks
+# as its own: the trees of other ids are removed from there, and nothing
+# else is (a directory of that name not marked so is an error). make runs at every build (BUILD_ALWAYS), with the dependency
 # tracking of libsodium, so a change of a source of the same checkout is
 # built too; up to date it changes nothing, its install (install -C) leaves
 # the headers, which libzmq compiles with, as they are, and the library is
@@ -128,11 +130,22 @@ if(sodium_id STREQUAL "")
   set(sodium_id "src-${sodium_id}")
 endif()
 message(STATUS "libsodium of vendor/libsodium: ${sodium_id}")
-set(sodium_prefix "${CMAKE_BINARY_DIR}/sodium-${sodium_id}")
-file(GLOB sodium_old LIST_DIRECTORIES true "${CMAKE_BINARY_DIR}/sodium-*")
-foreach(dir ${sodium_old})
-  if(NOT dir STREQUAL sodium_prefix)
-    file(REMOVE_RECURSE "${dir}")
+set(sodium_trees "${CMAKE_BINARY_DIR}/tarantool-zmq-sodium")
+set(sodium_mark "${sodium_trees}/.tarantool-zmq-sodium")
+if(EXISTS "${sodium_trees}" AND NOT EXISTS "${sodium_mark}")
+  message(FATAL_ERROR "${sodium_trees} is there and is not of vendor/CMakeLists.txt "
+    "(no ${sodium_mark}): move it, or build in another directory")
+endif()
+file(MAKE_DIRECTORY "${sodium_trees}")
+file(WRITE "${sodium_mark}" "The libsodium trees of vendor/CMakeLists.txt of tarantool-zmq.\n")
+set(sodium_prefix "${sodium_trees}/${sodium_id}")
+# The trees of other ids, named as this file names them, alone.
+file(GLOB sodium_old LIST_DIRECTORIES true RELATIVE "${sodium_trees}" "${sodium_trees}/*")
+foreach(name ${sodium_old})
+  if(NOT name STREQUAL sodium_id
+     AND name MATCHES "^(src-)?[0-9a-f]+(-dirty)?$"
+     AND IS_DIRECTORY "${sodium_trees}/${name}")
+    file(REMOVE_RECURSE "${sodium_trees}/${name}")
   endif()
 endforeach()
 set(sodium_build "${sodium_prefix}/build")
