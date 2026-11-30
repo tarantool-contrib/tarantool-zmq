@@ -31,7 +31,16 @@ path = "zmq"
 [components.native.build]
 backend = "lua-c"
 module = "lib"
-sources = ["lib.c"]
+sources = [
+    "lib/module.c",
+    "lib/context.c",
+    "lib/socket.c",
+    "lib/wait.c",
+    "lib/fastpath.c",
+    "lib/options.c",
+    "lib/proxy.c",
+    "lib/crypto.c",
+]
 pkg_config = ["libzmq >= 4.3"]
 cflags = ["-Wall", "-Wextra"]
 

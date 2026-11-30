@@ -1,5 +1,5 @@
 ---@meta zmq.lib
--- EmmyLua definitions of zmq.lib, the C core (lib.c), internal to the
+-- EmmyLua definitions of zmq.lib, the C core (zmq/lib/), internal to the
 -- module, and of the types the public API (zmq/init.lua) takes and gives.
 -- Never loaded at run time: it describes them to the analyzer, for this
 -- module and for the projects that use it.
@@ -63,7 +63,21 @@
 ---@field subscribe? string|string[] prefixes to subscribe to (sub)
 
 ---@class zmq.ContextOpts: zmq.ContextOptions
----@field linger? number the linger of its new sockets, seconds; 1 by default, -1 forever
+---@field linger? number the linger of its new sockets (opts.linger), seconds; 1 by default, -1 forever
+---@field name? string the context of this name, shared by every thread of the process
+
+---The counters of one side of a proxy.
+---@class zmq.ProxySideStats
+---@field messages_in number frames received
+---@field bytes_in number
+---@field messages_out number frames sent
+---@field bytes_out number
+
+---ProxyThread:stats().
+---@class zmq.ProxyStats
+---@field frontend zmq.ProxySideStats
+---@field backend zmq.ProxySideStats
+---@field capture_dropped number messages the capture socket did not take
 
 ---Socket options, by the name of the ZMQ_ constant in lower case:
 ---`socket.opts.sndhwm = 1000`, `socket.opts.last_endpoint`. Intervals are
@@ -82,7 +96,7 @@
 ---@field rcvmore? boolean read-only
 ---@field events? integer read-only
 ---@field type? integer read-only
----@field linger? number seconds, -1 forever
+---@field linger? number seconds, -1 forever: for an explicit close (close(), ctx:term(), proxy:stop()) only, taken at that call; a socket the GC collects, or closed after a shutdown of the context, drops its queue
 ---@field reconnect_ivl? number seconds, -1 never
 ---@field reconnect_ivl_max? number seconds
 ---@field backlog? integer
@@ -150,6 +164,7 @@
 
 ---@class zmq.Context
 ---@field opts zmq.ContextOptions
+---@field name string? the name of a shared context
 
 ---@class zmq.OptionDef
 ---@field id integer
@@ -160,22 +175,34 @@
 ---The C core: functions of contexts and sockets that take the userdata
 ---(or its wrapper table), and return nil and the errno on failure.
 ---@class zmq.lib
----@field context fun(): userdata|nil, integer?
+---@field context fun(name: string?, settings: integer[], linger: number?, default_linger: number): userdata|nil, integer?, integer?
 ---@field ctx_socket fun(ctx: userdata, type: integer): userdata|nil, integer?
 ---@field ctx_term fun(ctx: userdata, linger_ms?: integer): true
 ---@field ctx_shutdown fun(ctx: userdata): true|nil, integer?
 ---@field ctx_is_closed fun(ctx: userdata): boolean
 ---@field ctx_get fun(ctx: userdata, id: integer): integer|nil, integer?
 ---@field ctx_set fun(ctx: userdata, id: integer, value: integer|string): true|nil, integer?
+---@field ctx_info fun(ctx: userdata): {name: string?, refs: integer, shut_down: boolean}?
+---@field ctx_linger fun(ctx: userdata): number
+---@field proxy fun(frontend: userdata, backend: userdata, capture: userdata?): userdata|nil, integer?
+---@field proxy_command fun(p: userdata, command: "pause"|"resume"): true
+---@field proxy_stats fun(p: userdata): number, number, number, number, number, number, number, number, number
+---@field proxy_stop fun(p: userdata): true|nil, integer?, string?
+---@field proxy_is_running fun(p: userdata): boolean
+---@field proxy_test_delay fun(p: userdata, seconds: number) the thread sleeps that long before it says done (tests)
+---@field proxy_test_stats_at_stop fun(p: userdata): number ... the counters of stats() as they were when the stop flag was set (tests)
+---@field unique fun(): integer
 ---@field bind fun(s: userdata, endpoint: string): true|nil, integer?
 ---@field connect fun(s: userdata, endpoint: string): true|nil, integer?
 ---@field unbind fun(s: userdata, endpoint: string): true|nil, integer?
 ---@field disconnect fun(s: userdata, endpoint: string): true|nil, integer?
----@field wait fun(s: userdata, deadline: number): true|nil, integer?
+---@field wait fun(s: userdata, deadline: number, interest: 1|2, backoff: number, checked?: boolean): true|nil, number|integer
 ---@field getopt fun(s: userdata, id: integer, type: string): integer|string|nil, integer?
 ---@field setopt fun(s: userdata, id: integer, type: string, value: integer|string): true|nil, integer?
 ---@field meta fun(s: userdata, property: string): string?
 ---@field monitor fun(s: userdata, endpoint: string?, events?: integer): true|nil, integer?
+---@field waits fun(s: userdata): number, number the times a fiber slept waiting on the socket, and of them in a backoff (tests)
+---@field native_linger fun(s: userdata): integer|nil, integer? ZMQ_LINGER of the zmq socket itself, ms: 0 until a close (tests)
 ---@field close fun(s: userdata, linger_ms?: integer): true
 ---@field is_closed fun(s: userdata): boolean
 ---@field version fun(): string
@@ -189,7 +216,7 @@
 ---@field context_options table<string, zmq.OptionDef>
 ---@field socket_types table<string, integer>
 ---@field monitor_events table<string, integer>
----@field ffi table<string, lightuserdata> the fast path: addresses of tntzmq_* of lib.c
+---@field ffi table<string, lightuserdata> the fast path: addresses of tntzmq_* of lib/fastpath.c
 local lib = {}
 
 return lib

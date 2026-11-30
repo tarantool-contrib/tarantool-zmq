@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # A quick run of every benchmark scenario with small counts, so that CI sees
 # the benchmarks still work against the module as built: thr and lat, inproc
-# and over TCP, and callcost. Each run has a timeout of its own; any failure,
-# missing report or hang fails the script.
+# and over TCP, callcost, and tx <-> an application thread (threads.sh).
+# Each run has a timeout of its own; any failure, missing report or hang
+# fails the script.
 #   bench/smoke.sh        (after tt package build, from anywhere)
 # The module comes from .rocks of the checkout; Tarantool from
 # $TARANTOOL, .tarantool/bin of the checkout or PATH.
@@ -129,6 +130,16 @@ pair thr-tcp-16 thr.lua pull push server 50000 16
 pair thr-tcp-1k thr.lua pull push server 10000 1024
 one callcost-16 callcost.lua 20 16
 one callcost-1k callcost.lua 20 1024
+
+# tx <-> an application thread: an instance of its own (bench/threads.sh).
+log=$work/threads.log
+status=0
+BENCH_WORKDIR=$work timeout -k 5 "$step_timeout" "$here/threads.sh" 1 20000 \
+    >"$log" 2>&1 || status=$?
+if check threads "$status" "$log" &&
+        [ "$(grep -c '^bench=' "$log")" != 6 ]; then
+    fail "threads: not every scenario reported"
+fi
 
 if [ "$failed" != 0 ]; then
     echo "smoke: $failed failed" >&2

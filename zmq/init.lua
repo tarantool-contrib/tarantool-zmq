@@ -29,8 +29,8 @@ local CONTEXT_OPTIONS = lib.context_options
 local SOCKET_TYPES = lib.socket_types
 local MONITOR_EVENTS = lib.monitor_events
 
-local EAGAIN, ENOTSOCK, ETIMEDOUT, EINVAL =
-    errno.EAGAIN, errno.ENOTSOCK, errno.ETIMEDOUT, errno.EINVAL
+local EAGAIN, ENOTSOCK, ETIMEDOUT, EINVAL, ECANCELED =
+    errno.EAGAIN, errno.ENOTSOCK, errno.ETIMEDOUT, errno.EINVAL, errno.ECANCELED
 
 local FOREVER = 1 / 0
 
@@ -38,6 +38,8 @@ local FOREVER = 1 / 0
 -- says otherwise. That of libzmq, forever, makes ctx:term() wait forever
 -- for a peer that is gone.
 local DEFAULT_LINGER = 1
+-- The longest linger, seconds: its ms fit an int (LINGER_MAX of lib).
+local LINGER_MAX = math.floor(0x7fffffff / 1000)
 
 -- {{{ Errors and validation
 
@@ -115,7 +117,8 @@ local function to_ms(seconds)
     if seconds < 0 then
         return -1
     end
-    return math.floor(seconds * 1000 + 0.5)
+    -- An int of libzmq: longer is forever all the same.
+    return math.min(math.floor(seconds * 1000 + 0.5), 0x7fffffff)
 end
 
 ---The zmq.lib userdata of a wrapper table (socket, context, options): [1].
@@ -272,7 +275,7 @@ local context_opts_mt = {
 --
 -- Trying an operation is an FFI call of zmq.lib, compiled into the trace of
 -- the caller; only on EAGAIN does wait(), a lua_CFunction that yields, run.
--- See tntzmq_send() in lib.c. The fast path is one try with no loop: a
+-- See tntzmq_send() in lib/fastpath.c. The fast path is one try with no loop: a
 -- loop there would become a trace of its own, and the loop of the caller
 -- could not be compiled around it.
 
@@ -287,6 +290,9 @@ local F = {
     rrelease = ffi.cast('void (*)(void *)', lib.ffi.rrelease),
 }
 local c_wait = lib.wait
+
+-- What a fiber waits for (lib.wait): ZMQ_POLLIN, ZMQ_POLLOUT.
+local POLLIN, POLLOUT = 1, 2
 
 local socket_mt
 
@@ -311,6 +317,8 @@ end
 ---@return zmq.Error? err
 local function send_wait(ud, data, more, timeout, code)
     local deadline = deadline_of(timeout)
+    ---@type number
+    local backoff = 0
     while true do
         if code == ENOTSOCK then
             error('zmq: socket is closed', 4)
@@ -318,10 +326,11 @@ local function send_wait(ud, data, more, timeout, code)
         if code ~= EAGAIN then
             return fail('zmq_send', code)
         end
-        local ok, wcode = c_wait(ud, deadline)
+        local ok, wcode = c_wait(ud, deadline, POLLOUT, backoff)
         if not ok then
             return fail('zmq_send', wcode)
         end
+        backoff = wcode --[[@as number]]
         code = F.send(ud, data, #data, more)
         if code == 0 then
             return true
@@ -352,6 +361,8 @@ end
 ---@return zmq.Error? err
 local function recv_wait(ud, timeout, size)
     local deadline = deadline_of(timeout)
+    ---@type number
+    local backoff = 0
     while true do
         local code = -tonumber(size) --[[@as integer]]
         if code == ENOTSOCK then
@@ -360,10 +371,12 @@ local function recv_wait(ud, timeout, size)
         if code ~= EAGAIN then
             return fail('zmq_recv', code)
         end
-        local ok, wcode = c_wait(ud, deadline)
+        -- The failed recv processed every command: ZMQ_FD is consistent.
+        local ok, wcode = c_wait(ud, deadline, POLLIN, backoff, true)
         if not ok then
             return fail('zmq_recv', wcode)
         end
+        backoff = wcode --[[@as number]]
         size = F.recv(ud)
         if size >= 0 then
             return tonumber(size) --[[@as integer]]
@@ -599,14 +612,19 @@ function Socket:connect(endpoint, timeout)
     return ok, err
 end
 
----Close the socket; fibers waiting on it fail with ENOTSOCK. `linger`
----(seconds) bounds the time its queued messages have to go.
+---Close the socket; fibers waiting on it fail with ENOTSOCK. Its queued
+---messages have `linger` seconds to go, else `opts.linger`, taken now: 0
+---if the context is shut down by then; a shutdown after this call does not
+---change it, also while the zmq socket waits for the last waiting fiber to
+---leave before it closes (with -1, the last term may then wait without
+---bound). Only an explicit close or term delivers: a socket the GC
+---collects drops its queue.
 ---@param linger? number
 ---@return true
 function Socket:close(linger)
     local ud = sock_ud(self, 'socket:close([linger])')
     if linger ~= nil then
-        if type(linger) ~= 'number' then
+        if type(linger) ~= 'number' or linger ~= linger then
             usage_error(2, 'Usage: socket:close([linger]): linger must be a number')
         end
         return lib.close(ud, to_ms(linger))
@@ -634,7 +652,6 @@ for name, value in pairs(MONITOR_EVENTS) do
     EVENT_NAMES[value] = name
 end
 
-local monitor_seq = 0
 local u16 = ffi.new('uint16_t[1]')
 local u32 = ffi.new('uint32_t[1]')
 
@@ -664,8 +681,8 @@ function Socket:monitor(events)
             mask = bit.bor(mask, value)
         end
     end
-    monitor_seq = monitor_seq + 1
-    local endpoint = ('inproc://tarantool-zmq-monitor-%d'):format(monitor_seq)
+    -- Unique in the process: the context may be shared with other states.
+    local endpoint = ('inproc://tarantool-zmq-monitor-%d'):format(lib.unique())
     local ok, code = lib.monitor(ud, endpoint, mask)
     if not ok then
         return fail('zmq_socket_monitor', code)
@@ -791,7 +808,7 @@ function Context:socket(stype, opts)
     local connects = opts.connect and
         string_list(opts.connect, 'connect', SOCKET_USAGE)
     local settings = {
-        { socket_setting('linger', opts.linger or rawget(self, 'linger'), 2) },
+        { socket_setting('linger', opts.linger or lib.ctx_linger(ud), 2) },
     }
     for name, value in pairs(opts) do
         if not SOCKET_ACTIONS[name] and name ~= 'linger' then
@@ -837,22 +854,35 @@ function Context:socket(stype, opts)
     return sock
 end
 
----Close the sockets of the context, then wait (yielding) for their queued
----messages to go, at most `linger` seconds if given, and free the context.
+---Close the sockets of this thread in the context and stop the proxy
+---threads made of them, then let the context go: when no other thread
+---uses it, wait (yielding) for the queued messages to go, at most `linger`
+---seconds if given (else as the sockets have it: `opts.linger`; 0 for a
+---socket that saw a shutdown of the context), and free it. `linger` is for
+---the sockets this call closes: one closed before keeps the linger its
+---close took, and the wait is for that too (without bound with -1). A fiber
+---cancelled meanwhile completes the term, then raises FiberIsCancelled.
 ---@param linger? number
 ---@return true
 function Context:term(linger)
     local ud = ctx_ud(self, 'context:term([linger])')
-    if linger ~= nil then
-        if type(linger) ~= 'number' then
-            usage_error(2, 'Usage: context:term([linger]): linger must be a number')
-        end
-        return lib.ctx_term(ud, to_ms(linger))
+    if linger ~= nil and (type(linger) ~= 'number' or linger ~= linger) then
+        usage_error(2, 'Usage: context:term([linger]): linger must be a number')
     end
-    return lib.ctx_term(ud)
+    if linger ~= nil then
+        lib.ctx_term(ud, to_ms(linger))
+    else
+        lib.ctx_term(ud)
+    end
+    fiber.testcancel()
+    return true
 end
 
----zmq_ctx_shutdown: the waits on its sockets fail with ETERM.
+---zmq_ctx_shutdown: the waits on its sockets fail with ETERM, in every
+---thread that uses the context, and a socket closed from now on closes
+---with linger 0, dropping its queue. A socket whose close (close(), term(),
+---proxy:stop()) took its linger before keeps it: the shutdown does not cut
+---that wait short. Its name is free from now on.
 ---@return true|nil ok
 ---@return zmq.Error? err
 function Context:shutdown()
@@ -868,43 +898,80 @@ function Context:is_closed()
     return lib.ctx_is_closed(ctx_ud(self, 'context:is_closed()'))
 end
 
----Create a context. `opts` are context options (io_threads, max_sockets,
----ipv6, ...) and `linger`, the linger of its new sockets, seconds: 1 by
----default; -1 waits forever.
+local CONTEXT_USAGE = 'zmq.context([options])'
+
+---Create a context, or open the one of `opts.name` that the process has:
+---a named context is shared by every thread (Lua state) of the process.
+---`opts` are context options (io_threads, max_sockets, ipv6, ...),
+---`linger`, the linger of its new sockets, seconds (1 by default; -1 waits
+---forever), and `name`. The options of a named context are those of the
+---context, for every thread: a new one gets them before any other thread
+---can open it, an existing one has them set again.
 ---@param opts? zmq.ContextOpts
 ---@return zmq.Context
 local function context(opts)
-    check_opts_table(opts, 'zmq.context([options])')
+    check_opts_table(opts, CONTEXT_USAGE)
     opts = opts or {}
-    local linger = opts.linger
-    if linger == nil then
-        linger = DEFAULT_LINGER
-    elseif type(linger) ~= 'number' then
-        usage_error(2, 'Usage: zmq.context([options]): linger must be a number')
+    local linger, name = opts.linger, opts.name
+    -- NaN and the infinities fail; lib.context checks again.
+    if linger ~= nil and (type(linger) ~= 'number' or not (linger == -1 or
+            (linger >= 0 and linger <= LINGER_MAX))) then
+        usage_error(2, 'Usage: %s: linger must be a number: -1 or finite >= 0',
+            CONTEXT_USAGE)
     end
-    local ud, code = lib.context()
-    if ud == nil then
-        error(zmq_error('zmq_ctx_new', code), 2)
+    -- The registry of lib.c compares C strings: no NUL in a name.
+    if name ~= nil and (type(name) ~= 'string' or name == '' or
+            name:find('\0', 1, true)) then
+        usage_error(2, 'Usage: %s: name must be a non-empty string without NUL',
+            CONTEXT_USAGE)
     end
-    local ctx = setmetatable({ ud, linger = linger,
-        opts = setmetatable({ ud }, context_opts_mt) }, context_mt)
-    for name, value in pairs(opts) do
-        if name ~= 'linger' then
-            ctx.opts[name] = value
+    -- Validated before the context exists; lib.context sets them.
+    local settings, keys = {}, {}
+    for key, value in pairs(opts) do
+        if key ~= 'linger' and key ~= 'name' then
+            local def, k = option_def(CONTEXT_OPTIONS, key, 'context', 2)
+            if not def.writable then
+                usage_error(2, "zmq: context option '%s' is read-only", k)
+            end
+            settings[#settings + 1] = def.id
+            settings[#settings + 1] = to_option(def, k, value, 2)
+            keys[#keys + 1] = k
         end
     end
-    return ctx --[[@as zmq.Context]]
+    local ud, code, index = lib.context(name, settings, linger, DEFAULT_LINGER)
+    if ud == nil then
+        if index ~= nil then
+            usage_error(2, "zmq: setting context option '%s': %s",
+                keys[index], strerror(code))
+        end
+        error(zmq_error('zmq_ctx_new', code), 2)
+    end
+    return setmetatable({ ud, name = name,
+        opts = setmetatable({ ud }, context_opts_mt) }, context_mt) --[[@as zmq.Context]]
 end
 
+---@type zmq.Context?
 local default_ctx
 
----The context of zmq.socket(), made on the first call.
+---@param ctx zmq.Context
+---@return boolean
+local function is_shut_down(ctx)
+    local info = lib.ctx_info(ud_of(ctx))
+    return info ~= nil and info.shut_down
+end
+
+---The context of zmq.socket(): the context named "default", which every
+---thread of the process shares, opened by the first call in each thread
+---(again after it is terminated here or shut down anywhere).
 ---@return zmq.Context
 local function default_context()
-    if default_ctx == nil or default_ctx:is_closed() then
-        default_ctx = context()
+    local ctx = default_ctx
+    if ctx ~= nil and not ctx:is_closed() and not is_shut_down(ctx) then
+        return ctx
     end
-    return default_ctx
+    local new = context({ name = 'default' })
+    default_ctx = new
+    return new
 end
 
 -- }}}
@@ -912,14 +979,21 @@ end
 -- {{{ Poll and proxy
 
 local EVENTS = SOCKET_OPTIONS.events
-local POLLIN = 1
 
+---Whether the socket has a message to receive; nil and the errno when
+---ZMQ_EVENTS fails (ETERM: the context is shut down).
 ---@param sock zmq.Socket
----@return boolean
+---@return boolean|nil readable
+---@return integer? code
 local function readable(sock)
-    local ev = lib.getopt(ud_of(sock), EVENTS.id, EVENTS.type)
+    local ud = ud_of(sock)
+    -- Closed while poll() waited: a failure of poll(), as of a recv.
+    if lib.is_closed(ud) then
+        return nil, ENOTSOCK
+    end
+    local ev, code = lib.getopt(ud, EVENTS.id, EVENTS.type)
     if ev == nil then
-        return false
+        return nil, code
     end
     return bit.band(ev --[[@as integer]], POLLIN) ~= 0 -- an int option
 end
@@ -929,26 +1003,31 @@ local POLL_USAGE = 'zmq.poll(sockets[, timeout])'
 ---Wait until any of `sockets` may have become readable, or `deadline`.
 ---A fiber waits for one fd only: a waiter fiber for each socket.
 ---
----Each waiter checks its socket itself before it waits: ZMQ_FD is only
----consistent right after a call into the socket in the same fiber, and
----between the checks of poll() and the start of a waiter other fibers may
----run and consume the edge (a send on the socket processes the command
----that signalled a new message). The waiters always end by the deadline
----(sock_wait in lib.c), or by cancellation, which this function does to
----those left in any case, its own cancellation included.
+---Each waiter checks its socket itself before it waits, with no yield
+---in between (lib.wait reads ZMQ_EVENTS first): between the checks of
+---poll() and the start of a waiter other fibers may run and consume the
+---edge of ZMQ_FD; a call of another fiber after that wakes the waiter
+---(notify() in lib/wait.c). The waiters always end by the deadline (sock_wait
+---in lib/wait.c), or by cancellation, which this function does to those left
+---in any case, its own cancellation included.
+---Returns the errno of a wait that failed otherwise (ETERM), if any.
 ---@param sockets zmq.Socket[]
 ---@param deadline number
+---@return integer? code
 local function wait_any(sockets, deadline)
     local cond = fiber.cond()
     local waiters = {}
+    local failure
     for i, s in ipairs(sockets) do
         waiters[i] = fiber.new(function()
-            -- Raises when the socket is closed: poll() then raises too.
-            pcall(function()
-                if not readable(s) then
-                    c_wait(ud_of(s), deadline)
-                end
-            end)
+            -- Raises when the socket is closed before this fiber runs:
+            -- ENOTSOCK as when it is closed while the fiber waits.
+            local ok, wok, code = pcall(c_wait, ud_of(s), deadline, POLLIN, 0)
+            if not ok then
+                failure = failure or ENOTSOCK
+            elseif not wok and code ~= ETIMEDOUT and code ~= ECANCELED then
+                failure = failure or code
+            end
             cond:signal()
         end)
     end
@@ -964,13 +1043,17 @@ local function wait_any(sockets, deadline)
     if not ok then
         error(err, 0)
     end
+    return failure --[[@as integer?]]
 end
 
 ---Wait until any of `sockets` has a message to receive, at most `timeout`
----seconds: the array of those that have one, empty on timeout.
+---seconds: the array of those that have one, empty on timeout; nil and
+---the error when a socket fails (ETERM: its context is shut down;
+---ENOTSOCK: it is closed meanwhile). A socket closed already raises.
 ---@param sockets zmq.Socket[]
 ---@param timeout? number
----@return zmq.Socket[]
+---@return zmq.Socket[]|nil ready
+---@return zmq.Error? err
 local function poll(sockets, timeout)
     if type(sockets) ~= 'table' or #sockets == 0 then
         usage_error(2, 'Usage: %s: sockets must be a non-empty array', POLL_USAGE)
@@ -981,26 +1064,43 @@ local function poll(sockets, timeout)
         end
     end
     check_timeout(timeout, POLL_USAGE)
+    for _, s in ipairs(sockets) do
+        if lib.is_closed(ud_of(s)) then
+            error('zmq: socket is closed', 2)
+        end
+    end
     local deadline = deadline_of(timeout)
     while true do
         local ready = {}
         for _, s in ipairs(sockets) do
-            if readable(s) then
+            local yes, code = readable(s)
+            if yes == nil then
+                return fail('zmq_poll', code)
+            end
+            if yes then
                 ready[#ready + 1] = s
             end
         end
         if #ready > 0 or clock.monotonic() >= deadline then
             return ready
         end
+        -- A failure of the wait other than these is returned: going round
+        -- would not yield (the wait fails at once again).
+        local code
         if #sockets == 1 then
             -- readable() was the call into the socket right before: the
             -- fiber can wait for ZMQ_FD itself.
-            local ok, code = c_wait(ud_of(sockets[1] --[[@as zmq.Socket]]), deadline)
-            if not ok and code == ENOTSOCK then
-                error('zmq: socket is closed', 2)
+            local ok
+            ok, code = c_wait(ud_of(sockets[1] --[[@as zmq.Socket]]),
+                deadline, POLLIN, 0)
+            if ok or code == ETIMEDOUT or code == ECANCELED then
+                code = nil
             end
         else
-            wait_any(sockets, deadline)
+            code = wait_any(sockets, deadline)
+        end
+        if code ~= nil then
+            return fail('zmq_poll', code)
         end
         -- c_wait() fails at once in a cancelled fiber: do not spin.
         fiber.testcancel()
@@ -1023,7 +1123,11 @@ local function proxy(frontend, backend, capture)
     end
     local pair = { frontend, backend }
     while true do
-        for _, s in ipairs(poll(pair)) do
+        local ready, perr = poll(pair)
+        if ready == nil then
+            return nil, perr --[[@as zmq.Error]]
+        end
+        for _, s in ipairs(ready) do
             local other = s == frontend and backend or frontend
             local parts, err = s:recv_multipart(0)
             if parts ~= nil then
@@ -1039,6 +1143,105 @@ local function proxy(frontend, backend, capture)
             end
         end
     end
+end
+
+---@class zmq.ProxyThread
+---@field package [1] userdata the zmq.lib proxy: it keeps the context alive
+local ProxyThread = {}
+
+local proxy_thread_mt = {
+    __index = ProxyThread,
+    __tostring = function(self) return tostring(self[1]) end,
+}
+
+---@param self any
+---@param usage string
+---@return userdata
+local function proxy_ud(self, usage)
+    if getmetatable(self) == proxy_thread_mt then
+        return rawget(self, 1) --[[@as userdata]]
+    end
+    return usage_error(3, 'Usage: %s', usage)
+end
+
+local PROXY_THREAD_USAGE = 'zmq.proxy_thread(frontend, backend[, capture])'
+
+---Forward the messages of `frontend` to `backend` and back, and copy each
+---to `capture` if given, in a native thread of its own: no fiber, no event
+---loop is involved. The sockets are the thread's from now on: their
+---objects are closed. They must be of one context, and no fiber may wait
+---on them, nor be REQ or REP sockets (use ROUTER and DEALER). A message
+---goes when its destination takes it, its frames
+---together; the capture never holds the proxy up: a message it does not
+---take is dropped from it (stats().capture_dropped).
+---@param frontend zmq.Socket
+---@param backend zmq.Socket
+---@param capture? zmq.Socket
+---@return zmq.ProxyThread|nil proxy
+---@return zmq.Error? err
+local function proxy_thread(frontend, backend, capture)
+    if getmetatable(frontend) ~= socket_mt or getmetatable(backend) ~= socket_mt
+            or (capture ~= nil and getmetatable(capture) ~= socket_mt) then
+        usage_error(2, 'Usage: %s', PROXY_THREAD_USAGE)
+    end
+    local pud, code = lib.proxy(ud_of(frontend), ud_of(backend),
+        capture ~= nil and ud_of(capture --[[@as zmq.Socket]]) or nil)
+    if pud == nil then
+        return fail('zmq_proxy', code)
+    end
+    return setmetatable({ pud }, proxy_thread_mt) --[[@as zmq.ProxyThread]]
+end
+
+---Stop forwarding, between messages; they queue in the sockets (up to
+---their HWM). Raises when the proxy is stopped.
+---@return true
+function ProxyThread:pause()
+    return lib.proxy_command(proxy_ud(self, 'proxy:pause()'), 'pause')
+end
+
+---Forward again. Raises when the proxy is stopped.
+---@return true
+function ProxyThread:resume()
+    return lib.proxy_command(proxy_ud(self, 'proxy:resume()'), 'resume')
+end
+
+---The counters of the proxy, also once it is stopped: frames and bytes
+---of each socket, and the messages the capture dropped.
+---@return zmq.ProxyStats
+function ProxyThread:stats()
+    local v1, v2, v3, v4, v5, v6, v7, v8, v9 =
+        lib.proxy_stats(proxy_ud(self, 'proxy:stats()'))
+    return {
+        frontend = { messages_in = v1, bytes_in = v2, messages_out = v3,
+            bytes_out = v4 },
+        backend = { messages_in = v5, bytes_in = v6, messages_out = v7,
+            bytes_out = v8 },
+        capture_dropped = v9,
+    }
+end
+
+---Stop the proxy and wait (yielding, never blocking the thread) until its
+---thread ends; it closes the sockets with the linger each had when it was
+---handed over (0 if the context is shut down by then, or if the proxy
+---ended by itself on an error). A shutdown after the thread took the
+---linger does not change it. Fails with the error
+---that ended the proxy before, if any (ETERM: the context was shut down),
+---or ECANCELED: the proxy stops all the same, stop() again waits for it.
+---@return true|nil ok
+---@return zmq.Error? err
+function ProxyThread:stop()
+    local ok, code, op = lib.proxy_stop(proxy_ud(self, 'proxy:stop()'))
+    if not ok then
+        return fail(op or 'zmq_proxy', code)
+    end
+    return true
+end
+
+---Whether the thread still runs: false once stopped, or ended by a
+---failure.
+---@return boolean
+function ProxyThread:is_running()
+    return lib.proxy_is_running(proxy_ud(self, 'proxy:is_running()'))
 end
 
 -- }}}
@@ -1120,6 +1323,7 @@ return {
     socket = socket,
     poll = poll,
     proxy = proxy,
+    proxy_thread = proxy_thread,
     curve_keypair = curve_keypair,
     curve_public = curve_public,
     z85_encode = z85_encode,
