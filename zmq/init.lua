@@ -858,7 +858,11 @@ function Context:term(linger)
     if linger ~= nil and type(linger) ~= 'number' then
         usage_error(2, 'Usage: context:term([linger]): linger must be a number')
     end
-    lib.ctx_term(ud, linger ~= nil and to_ms(linger) or nil)
+    if linger ~= nil then
+        lib.ctx_term(ud, to_ms(linger))
+    else
+        lib.ctx_term(ud)
+    end
     fiber.testcancel()
     return true
 end
