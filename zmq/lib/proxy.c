@@ -478,8 +478,14 @@ static void
 proxy_request_stop(struct zproxy *p)
 {
 	p->stopping = true;
-	__atomic_store_n(&p->stop, 1, __ATOMIC_RELEASE);
-	/* What was forwarded when the flag was set, for the tests. */
+	__atomic_store_n(&p->stop, 1, __ATOMIC_SEQ_CST);
+	/*
+	 * What was forwarded when the flag was set, for the tests. The
+	 * counters are relaxed: on a weakly ordered CPU (arm64) the snapshot
+	 * may miss a frame the thread counted around the store; the tests
+	 * allow for that.
+	 */
+	__atomic_thread_fence(__ATOMIC_SEQ_CST);
 	for (int i = 0; i < PS_COUNT; i++)
 		p->stats_at_stop[i] = __atomic_load_n(&p->stats[i],
 						      __ATOMIC_RELAXED);
