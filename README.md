@@ -129,7 +129,8 @@ Notes:
   is closed once the last of them is out.
 * A send that fails although the socket reports POLLOUT (a ROUTER with
   `router_mandatory` to a full peer: POLLOUT means any peer) is tried again
-  after a backoff of 1 ms doubling to 50 ms, yielding.
+  after a backoff of 1 ms doubling to 50 ms, a sleep that other traffic of
+  the socket does not cut short (a close does).
 * `zmq.proxy_thread()` on libzmq 4.3.5, whose `zmq_proxy_steerable` swaps
   PAUSE and RESUME and answers every command: the module sends the swapped
   command there and drops the answers.

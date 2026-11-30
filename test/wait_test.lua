@@ -242,3 +242,76 @@ g.test_poll_shutdown_while_waiting = function()
         ctx:term(0)
     end
 end
+
+-- Finding 7: the backoff of a send to a full peer of a ROUTER with
+-- ROUTER_MANDATORY watched ZMQ_FD, so any traffic coming to the router
+-- woke it long before its 1 to 50 ms. It sleeps on a timer now.
+g.test_backoff_not_woken_by_traffic = function(cg)
+    local ep = helper.inproc('backoff-traffic')
+    local router = assert(cg.ctx:socket('router',
+        { router_mandatory = true, sndhwm = 2, rcvhwm = 100000, bind = ep }))
+    local a = assert(cg.ctx:socket('dealer',
+        { routing_id = 'A', rcvhwm = 2, connect = ep }))
+    local b = assert(cg.ctx:socket('dealer', { routing_id = 'B', connect = ep }))
+    assert(a:send('hi'))
+    assert(b:send('hi'))
+    for _ = 1, 2 do assert(router:recv_multipart(1)) end
+    while router:send_multipart({ 'A', 'x' }, 0) do end
+    -- B talks to the router all along and a fiber serves what comes: the
+    -- fd of the router keeps firing.
+    local talker = fiber.create(function()
+        while true do
+            b:send('noise', 0)
+            fiber.sleep(0.001)
+        end
+    end)
+    local server = fiber.create(function()
+        while true do
+            local m, rerr = router:recv_multipart(1)
+            if m == nil and rerr.code ~= errno.ETIMEDOUT then break end
+        end
+    end)
+    local lib = require('zmq.lib') --[[@as zmq.lib]]
+    local ud = rawget(router, 1) --[[@as userdata]]
+    local _, before = lib.waits(ud)
+    local ok, err = router:send_multipart({ 'A', 'x' }, 0.5)
+    local _, after = lib.waits(ud)
+    local waits = after - before
+    talker:cancel()
+    server:cancel()
+    t.assert_equals(ok, nil)
+    helper.assert_zmq_error(err, 'zmq_send', errno.ETIMEDOUT)
+    -- 1 + 2 + 4 + ... + 50 ms: about 15 sleeps in 0.5 s; about one a
+    -- message of B (some 400) when the traffic wakes it.
+    t.assert_lt(waits, 40, 'the backoff is woken by traffic')
+end
+
+-- A close wakes a send in its backoff (a timer, no fd) at once.
+g.test_close_during_backoff = function()
+    local ctx = zmq.context({ linger = 0 })
+    local ep = helper.inproc('backoff-close')
+    local router = assert(ctx:socket('router',
+        { router_mandatory = true, sndhwm = 2, bind = ep }))
+    local a = assert(ctx:socket('dealer', { routing_id = 'A', rcvhwm = 2, connect = ep }))
+    local b = assert(ctx:socket('dealer', { routing_id = 'B', connect = ep }))
+    assert(a:send('hi'))
+    assert(b:send('hi'))
+    for _ = 1, 2 do assert(router:recv_multipart(1)) end
+    while router:send_multipart({ 'A', 'x' }, 0) do end
+    local result = fiber.channel(1)
+    fiber.create(function()
+        result:put({ pcall(router.send_multipart, router, { 'A', 'x' }, 5) })
+    end)
+    -- Past the first backoffs, into the 50 ms ones.
+    fiber.sleep(0.2)
+    local t0 = clock.monotonic()
+    router:close()
+    local r = result:get(1)
+    t.assert_lt(clock.monotonic() - t0, 0.02, 'the close did not wake the backoff')
+    t.assert_equals(r[1], true)
+    t.assert_equals(r[2], nil)
+    helper.assert_zmq_error(r[3], 'zmq_send', errno.ENOTSOCK)
+    local done = fiber.channel(1)
+    fiber.create(function() done:put(ctx:term(0)) end)
+    t.assert_equals(done:get(2), true)
+end

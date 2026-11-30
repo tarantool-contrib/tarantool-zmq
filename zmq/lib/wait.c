@@ -84,7 +84,8 @@ notify_slow(struct zsock *z)
  * notify(). When the direction is ready already, the operation is tried
  * again at once the first time; when it fails once more (POLLOUT of a
  * ROUTER with ROUTER_MANDATORY is any peer, not the one addressed), each
- * next try waits *backoff first, yielding, doubling it up to BACKOFF_MAX.
+ * next try sleeps *backoff first (a timer: no fd), doubling it up to
+ * BACKOFF_MAX.
  */
 int
 sock_wait(struct zsock *z, double deadline, int interest, double *backoff,
@@ -139,9 +140,17 @@ sock_wait(struct zsock *z, double deadline, int interest, double *backoff,
 	if (w.interest != 0)
 		z->sleepers++;
 	z->waits++;
-	if (ready)
+	if (ready) {
+		/*
+		 * A backoff sleeps its time: on ZMQ_FD any traffic of the
+		 * socket would cut it short. On the list still: a close
+		 * wakes it (fiber_wakeup), and a cancel.
+		 */
 		z->backoffs++;
-	coio_wait(z->fd, COIO_READ, timeout);
+		fiber_sleep(timeout);
+	} else {
+		coio_wait(z->fd, COIO_READ, timeout);
+	}
 	if (w.prev != NULL)
 		w.prev->next = w.next;
 	else
