@@ -428,10 +428,13 @@ end
 g.test_reply_edge_taken_by_failed_send = function(cg)
     local router, client = hwm_pair(cg, { timeout = 0.5 })
     local f = spawn(function() return client:call('m') end)
+    local start = fiber.clock() + 2
     ---@diagnostic disable-next-line: access-invisible
-    while client.seq < 1 do
+    while client.seq < 1 and f:status() ~= 'dead' and fiber.clock() < start do
         fiber.sleep(0.001)
     end
+    ---@diagnostic disable-next-line: access-invisible
+    t.assert(client.seq >= 1, 'the call got an id')
     fill(client)
     fiber.sleep(0.05)
     assert(router:send_multipart({ 'client', msgpack.encode({ 1, true, { 'good' } }) }))
@@ -566,17 +569,27 @@ local function reply_then_close()
         options = { sndhwm = 1, routing_id = 'client' },
     }))
     local f = spawn(function() return client:call('m') end)
+    local start = fiber.clock() + 2
     ---@diagnostic disable-next-line: access-invisible
-    while client.seq < 1 do
+    while client.seq < 1 and f:status() ~= 'dead' and fiber.clock() < start do
         fiber.sleep(0.001)
     end
+    ---@diagnostic disable-next-line: access-invisible
+    t.assert(client.seq >= 1, 'the call got an id')
     fill(client)
     fiber.sleep(0.25) -- the retry waits for room now
     assert(router:send_multipart({ 'client', msgpack.encode({ 1, true, { 'good' } }) }))
     ---@diagnostic disable-next-line: access-invisible
     local waiters = client.state.waiters
     local w = waiters[1]
-    t.assert(w, 'the call waits')
+    if w == nil then
+        -- The window was missed (the runner was late and the call ended
+        -- before the reply was sent): finish the run and say so; the caller
+        -- still checks how the call ended.
+        ctx:term(0)
+        local ok, res = f:join(2)
+        return false, ok, res
+    end
     local deadline = fiber.clock() + 2
     while w.reply == nil and fiber.clock() < deadline do
         fiber.yield()
@@ -597,10 +610,18 @@ g.test_reply_wins_over_send_error = function()
     -- run it again.
     for _ = 1, 3 do
         local exercised, ok, res = reply_then_close()
-        t.assert(ok, res)
-        t.assert_equals(res, 'good')
         if exercised then
+            t.assert(ok, res)
+            t.assert_equals(res, 'good')
             return
+        end
+        -- A missed window may end the call by its own timeout, or by the
+        -- reply: anything else is a real failure, not a miss.
+        if ok then
+            t.assert_equals(res, 'good')
+        else
+            t.assert(box.error.is(res), tostring(res))
+            t.assert_equals(res.code, errno.ETIMEDOUT, tostring(res))
         end
     end
     t.fail('the call completed before the close each time: the case was not run')
