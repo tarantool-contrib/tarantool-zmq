@@ -145,6 +145,16 @@ jobs:
           tt binary install tarantool '${{ matrix.tarantool }}' --yes
           .tarantool/bin/tarantool --version
 
+      # The rocks of the lock, dev ones too (luatest, emmylua), with retries:
+      # the release assets of GitHub fail now and then (status 618).
+      - name: Fetch the dependencies
+        run: |
+          for i in 1 2 3 4 5; do
+            tt package fetch && exit 0
+            echo "::warning::tt package fetch failed (attempt $i)"
+            sleep $((i * 10))
+          done
+          exit 1
       - name: Build
         run: tt package build
 
@@ -242,6 +252,16 @@ jobs:
 
       - uses: ./.github/actions/libzmq-cache
 
+      # The rocks of the lock, dev ones too (luatest, emmylua), with retries:
+      # the release assets of GitHub fail now and then (status 618).
+      - name: Fetch the dependencies
+        run: |
+          for i in 1 2 3 4 5; do
+            tt package fetch && exit 0
+            echo "::warning::tt package fetch failed (attempt $i)"
+            sleep $((i * 10))
+          done
+          exit 1
       - name: Build
         run: tt package build
 
@@ -304,6 +324,16 @@ jobs:
       # After the build of Tarantool, which is not to go through ccache.
       - uses: ./.github/actions/libzmq-cache
 
+      # The rocks of the lock, dev ones too (luatest, emmylua), with retries:
+      # the release assets of GitHub fail now and then (status 618).
+      - name: Fetch the dependencies
+        run: |
+          for i in 1 2 3 4 5; do
+            tt package fetch && exit 0
+            echo "::warning::tt package fetch failed (attempt $i)"
+            sleep $((i * 10))
+          done
+          exit 1
       - name: Build
         run: tt package build
 
@@ -349,6 +379,16 @@ jobs:
       - name: Install Tarantool 3.9
         run: tt binary install tarantool 3.9 --yes
 
+      # The rocks of the lock, dev ones too (luatest, emmylua), with retries:
+      # the release assets of GitHub fail now and then (status 618).
+      - name: Fetch the dependencies
+        run: |
+          for i in 1 2 3 4 5; do
+            tt package fetch && exit 0
+            echo "::warning::tt package fetch failed (attempt $i)"
+            sleep $((i * 10))
+          done
+          exit 1
       - name: Build
         run: |
           tt package build --product system
@@ -413,6 +453,16 @@ jobs:
       - name: Install Tarantool 3.9
         run: tt binary install tarantool 3.9 --yes
 
+      # The rocks of the lock, dev ones too (luatest, emmylua), with retries:
+      # the release assets of GitHub fail now and then (status 618).
+      - name: Fetch the dependencies
+        run: |
+          for i in 1 2 3 4 5; do
+            tt package fetch && exit 0
+            echo "::warning::tt package fetch failed (attempt $i)"
+            sleep $((i * 10))
+          done
+          exit 1
       - name: Build
         run: tt package build
 
@@ -451,6 +501,16 @@ jobs:
       - name: Install Tarantool 3.9
         run: tt binary install tarantool 3.9 --yes
 
+      # The rocks of the lock, dev ones too (luatest, emmylua), with retries:
+      # the release assets of GitHub fail now and then (status 618).
+      - name: Fetch the dependencies
+        run: |
+          for i in 1 2 3 4 5; do
+            tt package fetch && exit 0
+            echo "::warning::tt package fetch failed (attempt $i)"
+            sleep $((i * 10))
+          done
+          exit 1
       - name: Build
         run: |
           cmake --version | head -n 1
@@ -514,6 +574,16 @@ jobs:
       - name: Install Tarantool 3.9
         run: tt binary install tarantool 3.9 --yes
 
+      # The rocks of the lock, dev ones too (luatest, emmylua), with retries:
+      # the release assets of GitHub fail now and then (status 618).
+      - name: Fetch the dependencies
+        run: |
+          for i in 1 2 3 4 5; do
+            tt package fetch && exit 0
+            echo "::warning::tt package fetch failed (attempt $i)"
+            sleep $((i * 10))
+          done
+          exit 1
       - name: Test 20 times
         run: tt test -- --repeat-group 20 --shuffle group
 
