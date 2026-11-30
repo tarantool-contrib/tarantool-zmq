@@ -1,0 +1,19 @@
+{
+  "targets": [
+    {
+      "arch": "linux-x86_64",
+      "os": "ubuntu-24.04",
+      "container": "ubuntu:22.04@sha256:b000e69a50ff940390233025e7a337fb8469b509e2334fa4d018ac30f3e18cdb"
+    },
+    {
+      "arch": "linux-aarch64",
+      "os": "ubuntu-24.04-arm",
+      "container": "ubuntu:22.04@sha256:b000e69a50ff940390233025e7a337fb8469b509e2334fa4d018ac30f3e18cdb"
+    },
+    {
+      "arch": "macosx-aarch64",
+      "os": "macos-15",
+      "container": ""
+    }
+  ]
+}

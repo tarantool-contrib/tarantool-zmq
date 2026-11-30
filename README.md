@@ -16,9 +16,24 @@ This is a rewrite of [bigbes/tarantool-zmq](https://github.com/bigbes/tarantool-
 ## Requirements
 
 * Tarantool 3.8 or newer (3.x)
-* libzmq 4.3 or newer and its development package to build
-  (`libzmq3-dev` on Debian/Ubuntu, `zeromq-devel` on Fedora/EL)
 * tt v3: the only build there is (`app.manifest.toml`)
+
+The binary rock needs nothing else: libzmq 4.3.5 is linked into the module
+(`zmq/lib.so`), which needs the C library alone (glibc 2.34 or newer on
+Linux, as the rock is built on Ubuntu 22.04) and exports nothing but its
+entry point, so it does not clash with a libzmq another module loads. That
+libzmq has no optional dependency, and so no CURVE: libzmq 4.3.5 has CURVE
+with libsodium only. `zmq.has('curve')` tells; the system product below
+has the CURVE of the libzmq of the system.
+
+To build, from a checkout or the source rock:
+
+* CMake 3.15 or newer, a C and a C++ compiler, make: the default product
+  builds libzmq from the submodule `vendor/libzmq` (`vendor/CMakeLists.txt`)
+  and links it in statically, with the C++ library on Linux
+* or, for the product `system`, libzmq 4.3 or newer of the system and its
+  development package (`libzmq3-dev` on Debian/Ubuntu, `zeromq-devel` on
+  Fedora/EL), found by pkg-config
 
 ## Installation
 
@@ -33,15 +48,29 @@ zmq = { source = "path", path = "../tarantool-zmq" }
 $ tt package build
 ```
 
-From a checkout of this repository:
+From a checkout of this repository, with its submodule:
 
 ```console
+$ git clone --recursive https://github.com/tarantool-contrib/tarantool-zmq.git
+$ cd tarantool-zmq                  # or, in a checkout: git submodule update --init
 $ tt binary install tarantool 3     # a project-local Tarantool and its headers
 $ tt package build                  # .rocks/share/tarantool/zmq, .rocks/lib/tarantool/zmq/lib.so
 $ tt test                           # luatest over test/
 $ tt emmylua prepare && tt emmylua check
 $ tt package pack --format rock,rock-src    # the binary and the source rock
 ```
+
+The product `system` builds the same module against the libzmq of the
+system instead, for development and for distributions, which package
+libzmq themselves:
+
+```console
+$ tt package build --product system # lib.so needs libzmq.so.5
+$ .rocks/bin/luatest                # tt test builds the default product
+```
+
+The two products build into separate trees of `_build/` and install the
+same files into `.rocks/`: the last build is the one installed.
 
 ## Example
 
@@ -128,6 +157,9 @@ Notes:
   CMake, the rockspec, deb and rpm packaging are removed; rocks come from
   `tt package pack --format rock,rock-src`. luatest tests, EmmyLua
   annotations.
+* The binary rock has libzmq 4.3.5 linked in (the submodule
+  `vendor/libzmq`) and needs no libzmq of the machine; the product
+  `system` links the libzmq of the system.
 * The FFI module `zmq.internal` and the C module `zmq.internal_lib` are
   replaced by `zmq.lib`.
 * Errors of libzmq are `nil, err` with a `ZMQError` box.error (was `nil,
@@ -176,6 +208,15 @@ The in-process and `callcost.lua` rows are of the current API; the TCP
 rows were measured before its rework, which left the hot path as it was.
 TCP throughput varies run to run by 2x on this VM for both columns; the
 round trip is bound by the event loop: each hop is one `epoll_wait`.
+
+The rows are of the module against the libzmq of Ubuntu (the product
+`system`); the default product, libzmq linked in, measures the same within
+the noise (`callcost.lua` 16 B: ~101 ns against ~97 ns; inproc PUSH/PULL
+16 B: 8.5 against 7.9 M msg/s; medians of 7 interleaved runs). That takes
+the build of `vendor/CMakeLists.txt`: hidden visibility and, with GCC, LTO
+across libzmq, as Debian and Ubuntu build it; a plain CMake build of
+libzmq is 30-40% slower on these paths. The raw FFI side of `callcost.lua`
+loads the `libzmq.so.5` of the system.
 
 ## License
 

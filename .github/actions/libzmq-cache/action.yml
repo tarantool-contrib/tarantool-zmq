@@ -1,0 +1,38 @@
+name: Cache the libzmq build
+description: >-
+  ccache for the compiles of the vendored libzmq (the component libzmq of
+  app.manifest.toml), cached by the commit of the submodule, the CMake
+  wrapper and the compiler. A cache of the build tree itself does not work:
+  the checkout gives every source a newer time than the objects, and make
+  builds them all again; ccache goes by the content. CMake reads
+  CMAKE_<LANG>_COMPILER_LAUNCHER from the environment. ccache is to be
+  installed.
+
+inputs:
+  compiler:
+    description: The C compiler of the job, part of the key.
+    default: cc
+
+runs:
+  using: composite
+  steps:
+    - id: key
+      shell: bash
+      env:
+        COMPILER: ${{ inputs.compiler }}
+      run: |
+        sha=$(git rev-parse HEAD:vendor/libzmq)
+        version=$("$COMPILER" --version | head -n 1 | tr -c 'A-Za-z0-9._\n-' '_')
+        echo "key=libzmq-${{ runner.os }}-${{ runner.arch }}-$version-$sha" >> "$GITHUB_OUTPUT"
+        {
+          echo "CCACHE_DIR=$RUNNER_TEMP/ccache"
+          echo "CCACHE_MAXSIZE=200M"
+          echo "CMAKE_C_COMPILER_LAUNCHER=ccache"
+          echo "CMAKE_CXX_COMPILER_LAUNCHER=ccache"
+        } >> "$GITHUB_ENV"
+
+    - uses: actions/cache@v6
+      with:
+        path: ${{ runner.temp }}/ccache
+        key: ${{ steps.key.outputs.key }}-${{ hashFiles('vendor/CMakeLists.txt', 'app.manifest.toml') }}
+        restore-keys: ${{ steps.key.outputs.key }}-

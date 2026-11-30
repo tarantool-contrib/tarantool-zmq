@@ -1,11 +1,14 @@
 lock_version = '0.1'
 manifest_version = '0.1'
 generated_by = 'tt 3.0.0-alpha.2'
-manifest_hash = 'toml1-sha256:ba0cdbb2199da723c101cfa1f2e3c9a81a5b3c1c8a2b8ccb5a5da9626ad5b98c'
+manifest_hash = 'toml1-sha256:6f71dfc800159028752b17b37e18a6753f381f482a5c3e5c986863e52805f5fc'
 
 [lock]
 [lock.products]
 [lock.products.default]
+dependencies = []
+
+[lock.products.system]
 dependencies = []
 
 [[lock.dev_dependencies]]

@@ -1,0 +1,12 @@
+/*
+ * The symbols zmq/lib.so exports: the entry point of require('zmq.lib')
+ * alone. libzmq, linked in, and the C++ library stay local to the module,
+ * so they never clash with a libzmq another module of the process loads.
+ * The FFI entry points are passed to zmq/init.lua as pointers.
+ */
+{
+	global:
+		luaopen_zmq_lib;
+	local:
+		*;
+};
