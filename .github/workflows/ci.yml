@@ -149,18 +149,12 @@ jobs:
         run: tt package build
 
       # static = true has tt check the libraries the module needs; this
-      # checks what it exports: its entry point alone, libzmq hidden.
+      # checks them again, what it exports (its entry point alone, libzmq
+      # and libsodium hidden) and every symbol it takes from elsewhere.
       - name: Check the module
         run: |
-          so=.rocks/lib/tarantool/zmq/lib.so
-          ls -l "$so"
-          readelf -dW "$so" | grep -E 'NEEDED|SYMBOLIC'
-          needed=$(readelf -dW "$so" | sed -n 's/.*(NEEDED).*\[\(.*\)\]$/\1/p')
-          bad=$(grep -Ev '^(libc\.so\.6|libm\.so\.6|libpthread\.so\.0|libdl\.so\.2|librt\.so\.1|libgcc_s\.so\.1|ld-linux-[a-z0-9_-]+\.so\.[0-9])$' <<<"$needed" || true)
-          [ -z "$bad" ] || { echo "::error::lib.so needs $bad"; exit 1; }
-          exports=$(nm -D --defined-only "$so" | awk '{print $3}')
-          [ "$exports" = luaopen_zmq_lib ] ||
-            { echo "::error::lib.so exports more than luaopen_zmq_lib: $exports"; exit 1; }
+          readelf -dW .rocks/lib/tarantool/zmq/lib.so | grep SYMBOLIC
+          .github/check-module.sh .rocks/lib/tarantool/zmq/lib.so .tarantool/bin/tarantool
 
       - name: Test
         run: tt test
@@ -510,10 +504,11 @@ jobs:
         run: tt test -- --repeat-group 20 --shuffle group
 
   # A tag v* that passed the gates is packed: the .tt archive, the binary
-  # rock, the source rock and the rockspec. In Ubuntu 22.04, whose glibc
-  # (2.35) is the oldest the module then needs: a module needs the glibc
-  # of the machine it is built on, or a newer one, and that of
-  # ubuntu-latest would leave Ubuntu 22.04 and Debian 12 out. Against the
+  # rock, the source rock and the rockspec. In Ubuntu 22.04: a module needs
+  # glibc symbols no newer than the headers of its build, and that of
+  # ubuntu-latest (2.39) would leave Ubuntu 22.04 and Debian 12 out; built
+  # there the module needs 2.34, the minimum declared, which the check of
+  # the packed module holds it to. Against the
   # headers of the oldest Tarantool [platform] allows, as rocks-repo
   # builds.
   pack:
@@ -531,7 +526,7 @@ jobs:
         run: |
           apt-get update
           apt-get install -y --no-install-recommends \
-            ca-certificates git build-essential pkg-config cmake binutils
+            ca-certificates git build-essential pkg-config cmake binutils unzip
 
       # The whole history: the version of the package is git describe's.
       - uses: actions/checkout@v7
@@ -568,14 +563,16 @@ jobs:
             exit 1
           fi
 
-      - name: Check the module
+      # The module of the packed rock, not of the stage: it needs glibc
+      # 2.34 at most, the minimum README declares (Ubuntu 22.04 has 2.35,
+      # so that the build runs here proves nothing of it).
+      - name: Check the module of the rock
         run: |
-          so=.rocks/lib/tarantool/zmq/lib.so
-          readelf -dW "$so" | grep NEEDED
-          glibc=$(objdump -T "$so" | grep -o 'GLIBC_[0-9.]*' | sort -uV | tail -n 1)
-          echo "needs $glibc"
-          [ "$(printf '%s\n' "$glibc" GLIBC_2.35 | sort -V | tail -n 1)" = GLIBC_2.35 ] ||
-            { echo "::error::lib.so needs $glibc, newer than 2.35"; exit 1; }
+          rock=$(ls _build/pack/*.linux-*.rock)
+          dir=$(mktemp -d)
+          unzip -q "$rock" -d "$dir"
+          ls -l "$dir/doc" "$dir/lib/zmq"
+          .github/check-module.sh "$dir/lib/zmq/lib.so" .tarantool/bin/tarantool 2.34
 
       - uses: actions/upload-artifact@v7
         with:
