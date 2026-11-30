@@ -223,6 +223,7 @@ loads the `libzmq.so.5` of the system.
 ## License
 
 BSD-2-Clause, see LICENSE. The module of the binary rock has libzmq
-(Mozilla Public License 2.0, `vendor/libzmq/LICENSE`) and libsodium (ISC,
-`vendor/libsodium/LICENSE`) linked in, both unmodified: see NOTICE. The
-rock carries the three licenses and NOTICE in its `doc/`.
+(Mozilla Public License 2.0, `vendor/libzmq/LICENSE`, with the SHA-1 of the
+WIDE Project, BSD) and libsodium (ISC, `vendor/libsodium/LICENSE`) linked
+in, both unmodified: see NOTICE, which has the notices of the parts with
+their own. The rock carries the licenses and NOTICE in its `doc/`.

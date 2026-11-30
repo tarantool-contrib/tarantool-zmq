@@ -4,7 +4,10 @@ manifest_version = "0.1"
 name = "zmq"
 description = "ZeroMQ bindings for Tarantool with fiber-aware (non-blocking) I/O"
 license = "BSD-2-Clause"
-license_files = ["LICENSE", "NOTICE", "vendor/libzmq/LICENSE", "vendor/libsodium/LICENSE"]
+license_files = [
+    "LICENSE", "NOTICE", "vendor/libzmq/LICENSE",
+    "vendor/libzmq/external/sha1/license.txt", "vendor/libsodium/LICENSE",
+]
 repository = "https://github.com/tarantool-contrib/tarantool-zmq"
 generate_version_lua = true
 

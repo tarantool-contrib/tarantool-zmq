@@ -571,7 +571,12 @@ jobs:
           rock=$(ls _build/pack/*.linux-*.rock)
           dir=$(mktemp -d)
           unzip -q "$rock" -d "$dir"
-          ls -l "$dir/doc" "$dir/lib/zmq"
+          ls -l "$dir/lib/zmq"
+          # The notices of what lib.so has linked in (NOTICE).
+          for f in LICENSE NOTICE vendor/libzmq/LICENSE \
+              vendor/libzmq/external/sha1/license.txt vendor/libsodium/LICENSE; do
+            test -s "$dir/doc/$f" || { echo "::error::the rock has no doc/$f"; exit 1; }
+          done
           .github/check-module.sh "$dir/lib/zmq/lib.so" .tarantool/bin/tarantool 2.34
 
       - uses: actions/upload-artifact@v7
