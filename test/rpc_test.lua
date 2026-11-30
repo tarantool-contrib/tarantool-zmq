@@ -2,6 +2,10 @@ local t = require('luatest')
 local errno = require('errno')
 local fiber = require('fiber')
 local msgpack = require('msgpack')
+local ffi = require('ffi')
+
+-- The metatable that makes msgpack encode a table as an MP_MAP.
+local AS_MAP = { __serialize = 'map' } ---@type table
 
 local helper = require('test.helper')
 local zmq = helper.zmq
@@ -12,12 +16,17 @@ local g = t.group('rpc')
 g.before_each(function(cg)
     cg.ctx = zmq.context()
     cg.calls = {}
+    cg.recorded = 0
     cg.methods = {
         add = function(a, b) return a + b end,
         echo = function(...) return ... end,
         sleep = function(s, v)
             fiber.sleep(s)
             return v
+        end,
+        record = function(...)
+            cg.recorded = cg.recorded + 1
+            return ...
         end,
         count = function(name)
             cg.calls[name] = (cg.calls[name] or 0) + 1
@@ -466,6 +475,13 @@ g.test_bad_replies = function(cg)
         { rid, msgpack.encode({ id, 'yes', { 'not a boolean' } }) },
         { rid, msgpack.encode({ id }) },
         { rid, msgpack.encode({ id, true, { 'long' }, 'extra' }) },
+        -- Wire types: results that are a map, an error that is none, an
+        -- envelope that is a map, an id that is no id of this client.
+        { rid, msgpack.encode({ id, true, { key = 'x' } }) },
+        { rid, msgpack.encode({ id, false, 17 }) },
+        { rid, msgpack.encode({ id, false, 'a string' }) },
+        { rid, msgpack.encode(setmetatable({ id, true, { 'map' } }, AS_MAP)) },
+        { rid, msgpack.encode({ ffi.cast('uint64_t', -1), true, { 'big id' } }) },
     }) do
         assert(router:send_multipart(bad))
     end
@@ -497,6 +513,65 @@ g.test_bad_requests = function(cg)
         t.assert_equals(reply[3].code, box.error.ILLEGAL_PARAMS)
     end
     t.assert_equals(cg.calls, {})
+    -- Wire types: args that are a map (an error reply), an envelope that is
+    -- a map, a negative id (dropped). None runs the method.
+    assert(dealer:send(msgpack.encode({ 6, 'record', { foo = 'bar' } })))
+    local reply = msgpack.decode(dealer:recv(1))
+    t.assert_equals(reply[1], 6)
+    t.assert_equals(reply[2], false)
+    t.assert_equals(reply[3].code, box.error.ILLEGAL_PARAMS)
+    assert(dealer:send(msgpack.encode(setmetatable({ 7, 'record', {} }, AS_MAP))))
+    assert(dealer:send(msgpack.encode({ ffi.cast('int64_t', -7), 'record', {} })))
+    t.assert_equals(dealer:recv(0.05), nil)
+    t.assert_equals(cg.recorded, 0, 'no bad request ran')
+end
+
+-- Re-check 2: any MP_UINT id >= 1, up to UINT64_MAX, is served and echoed.
+g.test_big_request_ids = function(cg)
+    local server = setup(cg)
+    local dealer = assert(cg.ctx:socket('dealer', { connect = server.endpoint }))
+    local max = ffi.cast('uint64_t', -1)
+    for _, id in ipairs({ max, 2 ^ 53, 2 ^ 50 + 1 }) do
+        assert(dealer:send(msgpack.encode({ id, 'record', { 'big' } })))
+        local frame = dealer:recv(1)
+        t.assert(frame, 'a reply')
+        local reply = msgpack.decode(frame)
+        t.assert(reply[1] == ffi.cast('uint64_t', id), tostring(reply[1]))
+        t.assert_equals(reply[2], true)
+        t.assert_equals(reply[3], { 'big' })
+    end
+    t.assert_equals(cg.recorded, 3)
+end
+
+-- Re-check 3: a reply the reader accepted wins over a failure of the
+-- resend that comes after it (here: the context terminates while the
+-- resend waits for room in the queue).
+g.test_reply_wins_over_send_error = function()
+    local ctx = zmq.context()
+    local ep = helper.inproc('reply-wins')
+    local router = assert(ctx:socket('router', { bind = ep, rcvhwm = 1 }))
+    local client = assert(rpc.client({
+        connect = ep, context = ctx, timeout = 0.2, retries = 1,
+        options = { sndhwm = 1, routing_id = 'client' },
+    }))
+    local f = spawn(function() return client:call('m') end)
+    ---@diagnostic disable-next-line: access-invisible
+    while client.seq < 1 do
+        fiber.sleep(0.001)
+    end
+    fill(client)
+    fiber.sleep(0.25) -- the retry waits for room now
+    assert(router:send_multipart({ 'client', msgpack.encode({ 1, true, { 'good' } }) }))
+    ---@diagnostic disable-next-line: access-invisible
+    local w = client.state.waiters[1]
+    t.assert(w, 'the call waits')
+    while w.reply == nil do
+        fiber.yield()
+    end
+    ctx:term(0) -- before the resend sees the reply
+    local ok, res = f:join(2)
+    t.assert(ok, res)
+    t.assert_equals(res, 'good')
 end
 
 -- Review 6: a client dropped without close() is collected, and its socket

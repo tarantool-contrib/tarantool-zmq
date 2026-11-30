@@ -179,11 +179,13 @@ server:stop()
 
 ### RPC
 
-`zmq.rpc` (`zmq/rpc.lua`, which documents the wire format: one msgpack frame
-per message, `[id, method, args]` and `[id, true, results]` /
-`[id, false, error]`, errors as Tarantool's MP_ERROR extension). Messages
-that are not exactly that, one frame and one value with nothing after it,
-are dropped; a request with a valid id but not of that shape gets an
+`zmq.rpc` (`zmq/rpc.lua`, which documents the wire format: one msgpack body
+frame per message, after the ROUTER's envelope, `[id, method, args]` and
+`[id, true, results]` / `[id, false, error]`, MP_ARRAYs, errors as
+Tarantool's MP_ERROR extension, ids any MP_UINT >= 1, which the server sends
+back as they came). Messages that are not exactly that, one body frame
+holding one value with nothing after it, with arrays that are MP_ARRAYs, are
+dropped; a request with a valid id but not of that shape gets an
 `ER_ILLEGAL_PARAMS` error reply.
 
 | | |
@@ -208,11 +210,17 @@ are dropped; a request with a valid id but not of that shape gets an
 * FiberIsCancelled when the calling fiber is cancelled, whether it waits
   for the reply or to send (the client goes on).
 
+When several of these meet in one call, the cancellation of the calling
+fiber comes first; then a reply the client has accepted, which wins over a
+failure of a resend and over the client closing; then that failure or the
+closing; a timeout last.
+
 A reply that comes after its call gave up is dropped. With `retries` (a
 finite integer), a call that times out is sent again (Lazy Pirate) with the
 same id, `retries` times at most, each attempt waiting `timeout`; a reply to
 an earlier attempt that comes while a later one waits, to send (on a full
-queue) or for its reply, is the call's reply: **only for idempotent methods** — a
+queue) or for its reply, is the call's reply. Retries are **only for
+idempotent methods** — a
 request may then run more than once (the first one was slow, not lost; or
 the DEALER queued copies for a server that comes back). A server that is
 down is waited for: the DEALER reconnects to TCP endpoints by itself, so a

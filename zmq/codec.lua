@@ -42,7 +42,9 @@ local M = {}
 -- msgpack.cfg of the application (a box.error stays a box.error, as the
 -- MP_ERROR extension). zmq/rpc.lua uses it too.
 local mp = msgpack.new()
-mp.cfg({ encode_error_as_ext = true })
+-- decode_save_metatables: arrays and maps decode with __serialize 'seq'
+-- and 'map', which zmq/rpc.lua checks.
+mp.cfg({ encode_error_as_ext = true, decode_save_metatables = true })
 
 ---mp.decode() reads one value off the front of the data; a frame is one
 ---value and nothing else.

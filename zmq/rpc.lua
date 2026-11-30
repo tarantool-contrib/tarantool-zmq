@@ -8,19 +8,23 @@
 --   local client = assert(zmq.rpc.client({ connect = 'tcp://127.0.0.1:5555' }))
 --   client:call('add', { 1, 2 })        -- 3
 --
--- Wire format. Every message is one frame of MessagePack (on the ROUTER,
--- after the routing id frame that libzmq adds and strips; a REQ socket may
--- be a client too, its empty delimiter frame is sent back as it came):
+-- Wire format. Every message is one body frame of MessagePack. On the
+-- ROUTER it comes after the envelope (zmq/serve.lua): the routing id frame
+-- that libzmq adds and strips, and anything up to the first empty frame,
+-- so that a REQ socket, or a client behind a proxy, may call too; the
+-- envelope is sent back as it came:
 --
 --   request  [id, method, args]       client -> server
 --   reply    [id, true, results]      server -> client, the method returned
 --            [id, false, error]       server -> client, it failed
 --
---   id       an unsigned integer, unique per client: the client numbers
---            its calls from 1; a retry resends the request with its id;
+--   id       an MP_UINT >= 1, up to UINT64_MAX, unique per client; the
+--            server sends it back as it came (msgpack decodes the big ones
+--            as uint64_t cdata). zmq.rpc.client numbers its calls from 1;
+--            a retry resends the request with its id;
 --   method   a string, a key of `methods` of the server;
---   args     an array, the arguments (MP_NIL for a nil);
---   results  an array, every value the method returned (MP_NIL for nil);
+--   args     an MP_ARRAY, the arguments (MP_NIL for a nil);
+--   results  an MP_ARRAY, every value the method returned (MP_NIL for nil);
 --   error    a Tarantool error: the MP_EXT of type MP_ERROR (3) that
 --            msgpack of Tarantool encodes a box.error into, which decodes
 --            as a box.error of the same type, message, code and fields.
@@ -29,23 +33,29 @@
 -- is a ClientError ER_PROC_LUA with its tostring() as the message, an
 -- unknown method ER_NO_SUCH_PROC, as with net.box.
 --
--- Strictness. A message is one frame holding one msgpack value and nothing
--- after it. A request that is not one, or has no id (an integer >= 1), is
--- dropped and logged: there is no id to answer; one with an id that is not
--- [id, string, array] gets an ER_ILLEGAL_PARAMS error reply. A reply that
--- is not [id, true, array] or [id, false, error] is dropped and logged, and
--- leaves the call waiting for a good one.
+-- Strictness. A message is one body frame holding one msgpack value and
+-- nothing after it, an MP_ARRAY of 3 (an MP_MAP is no array, whatever its
+-- keys). A request that is not one, or has no id, is dropped and logged:
+-- there is no id to answer; one with an id that is not [id, string,
+-- array] gets an ER_ILLEGAL_PARAMS error reply. A reply that is not [id,
+-- true, array] or [id, false, MP_ERROR] is dropped and logged, and leaves
+-- the call waiting for a good one.
 --
 -- Timeouts, retries. A call waits `timeout` seconds for its reply; then,
 -- with `retries`, sends the request again (Lazy Pirate) and waits again.
 -- A request may then run more than once: retries are for idempotent
 -- methods only. A reply that comes after its call has given up is
 -- dropped; one to an earlier send of the same call is its reply, also
--- when it comes while the resend waits for room in a full queue.
+-- when it comes while the resend waits for room in a full queue. The order
+-- when several things happen to a call: the cancellation of the calling
+-- fiber raises first (FiberIsCancelled); then a reply the reader accepted
+-- wins over a failure of a resend and over the client being closed; then
+-- the failure or the closing; a timeout last.
 
 local fiber = require('fiber')
 local errno = require('errno')
 local log = require('log')
+local ffi = require('ffi')
 local clock = require('clock') --[[@as {monotonic: fun(): number}]]
 local codec = require('zmq.codec')
 local serve = require('zmq.serve')
@@ -64,6 +74,35 @@ local mp = codec.msgpack
 -- that a reply to an earlier attempt of the call, which may come meanwhile,
 -- is seen.
 local SEND_SLICE = 0.01
+
+---Whether a decoded value is an MP_ARRAY, not an MP_MAP: the serializer
+---marks the tables it decodes, arrays with `__serialize = 'seq'`, maps
+---with 'map' (zmq/codec.lua keeps decode_save_metatables on).
+---@param value any
+---@return boolean
+local function is_array(value)
+    if type(value) ~= 'table' then
+        return false
+    end
+    local mt = getmetatable(value)
+    return mt ~= nil and mt.__serialize == 'seq'
+end
+
+local UINT64 = ffi.typeof('uint64_t')
+
+---Whether a decoded value is an id: an MP_UINT >= 1, which msgpack decodes
+---as a number, or as a uint64_t cdata from about 1e14 up to UINT64_MAX.
+---@param value any
+---@return boolean
+local function is_id(value)
+    if type(value) == 'number' then
+        return value >= 1 and value < math.huge and value == math.floor(value)
+    end
+    if not ffi.istype(UINT64, value) then
+        return false
+    end
+    return value > 0 --[[@as boolean]]
+end
 
 -- How often the reader of a client checks whether the client was
 -- garbage-collected without close().
@@ -210,12 +249,13 @@ end
 ---@return string?
 local function handle_request(methods, frame)
     local ok, req = pcall(mp.decode, frame)
-    if not ok or type(req) ~= 'table' or not serve.is_integer(req[1], 1) then
+    if not ok or not is_array(req) or not is_id(req[1]) then
         log.warn('zmq.rpc: server: a request it cannot decode, dropped')
         return nil
     end
+    -- The id goes back as it came: a number or a uint64_t.
     local id, method, args = req[1], req[2], req[3]
-    if #req ~= 3 or type(method) ~= 'string' or type(args) ~= 'table' then
+    if #req ~= 3 or type(method) ~= 'string' or not is_array(args) then
         return mp.encode({ id, false, box.error.new(box.error.ILLEGAL_PARAMS,
             'zmq.rpc: a request is [id, method, args]') })
     end
@@ -359,16 +399,15 @@ end
 ---@return any[]?
 local function reply_of_frame(frame)
     local ok, rep = pcall(mp.decode, frame)
-    if not ok or type(rep) ~= 'table' or #rep ~= 3 or
-       not serve.is_integer(rep[1], 1) then
+    if not ok or not is_array(rep) or #rep ~= 3 or not is_id(rep[1]) then
         return nil
     end
     local status = rep[2]
     if status == true then
-        if type(rep[3]) ~= 'table' then
+        if not is_array(rep[3]) then
             return nil
         end
-    elseif status ~= false or rep[3] == nil then
+    elseif status ~= false or not box.error.is(rep[3]) then
         return nil
     end
     return rep
@@ -387,8 +426,13 @@ local function reader(state, ref)
             ---@cast parts string[]
             local rep = #parts == 1 and reply_of_frame(parts[1] --[[@as string]]) or nil
             if rep ~= nil then
-                local id = rep[1] --[[@as integer]]
-                local w = waiters[id]
+                local id = rep[1]
+                if type(id) ~= 'number' then
+                    -- A uint64_t: an id of this client (which counts from
+                    -- 1) only if a number holds it exactly.
+                    id = id <= 2 ^ 53 and tonumber(id) or nil
+                end
+                local w = id ~= nil and waiters[id --[[@as integer]]] or nil
                 if w ~= nil and w.reply == nil then
                     w.reply = rep
                     w.cond:signal()
@@ -498,6 +542,9 @@ local function send_request(state, w, frame, deadline)
         -- the other fibers waiting on the socket only after a try that
         -- succeeds. Reading an option wakes them (lib.c: touched()), the
         -- reader among them; the senders woken fail again and wake no one.
+        -- A workaround of the core's lost wake-up, issue #2: remove it
+        -- when the fix there (a failed try wakes the other waiters) is
+        -- merged.
         local _ = sock.opts.events
         if w.reply ~= nil or state.closed or left <= SEND_SLICE then
             return false
@@ -528,6 +575,12 @@ local function exchange(state, w, frame, timeout, attempts)
         local deadline = clock.monotonic() + timeout
         local sent, err = send_request(state, w, frame, deadline)
         if err ~= nil then
+            -- A reply the reader accepted (to an earlier attempt) wins
+            -- over a failure of this send; only the cancellation of the
+            -- calling fiber, raised in send_request(), comes first.
+            if w.reply ~= nil then
+                return w.reply
+            end
             -- The cast: EmmyLua 0.30.0pre1 counts 3 values here otherwise.
             return nil, err --[[@as zmq.Error|string]]
         end
