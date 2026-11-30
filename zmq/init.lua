@@ -849,18 +849,18 @@ end
 ---Close the sockets of this thread in the context and stop the proxy
 ---threads made of them, then let the context go: when no other thread
 ---uses it, wait (yielding) for the queued messages to go, at most `linger`
----seconds if given (else as the sockets have it), and free it.
+---seconds if given (else as the sockets have it), and free it. A fiber
+---cancelled meanwhile completes the term, then raises FiberIsCancelled.
 ---@param linger? number
 ---@return true
 function Context:term(linger)
     local ud = ctx_ud(self, 'context:term([linger])')
-    if linger ~= nil then
-        if type(linger) ~= 'number' then
-            usage_error(2, 'Usage: context:term([linger]): linger must be a number')
-        end
-        return lib.ctx_term(ud, to_ms(linger))
+    if linger ~= nil and type(linger) ~= 'number' then
+        usage_error(2, 'Usage: context:term([linger]): linger must be a number')
     end
-    return lib.ctx_term(ud)
+    lib.ctx_term(ud, linger ~= nil and to_ms(linger) or nil)
+    fiber.testcancel()
+    return true
 end
 
 ---zmq_ctx_shutdown: the waits on its sockets fail with ETERM, in every

@@ -332,12 +332,16 @@ proxy_thread_f(void *arg)
 	return NULL;
 }
 
-/** Wait (yielding) until the thread ends: 0, or -1 and ECANCELED. */
+/**
+ * Wait (yielding) until the thread ends: 0, or -1 and ECANCELED when
+ * @a cancellable and the fiber is cancelled. The wait is bounded: a stop
+ * takes effect within a turn of the loop.
+ */
 static int
-proxy_wait_done(struct zproxy *p)
+proxy_wait_done(struct zproxy *p, bool cancellable)
 {
 	while (!proxy_done(p)) {
-		if (fiber_is_cancelled()) {
+		if (cancellable && fiber_is_cancelled()) {
 			errno = ECANCELED;
 			return -1;
 		}
@@ -357,7 +361,8 @@ proxy_request_stop(struct zproxy *p)
 
 /**
  * Stop the thread for good, the sockets closed with @a linger (< -1: as
- * set); with @a wait, wait (yielding) until it ends.
+ * set); with @a wait, wait (yielding) until it ends, cancelled or not: a
+ * term that returned before would leave the term to the thread.
  */
 void
 proxy_give_up(struct zproxy *p, int linger, bool wait)
@@ -369,7 +374,7 @@ proxy_give_up(struct zproxy *p, int linger, bool wait)
 	pthread_mutex_unlock(&p->mutex);
 	proxy_request_stop(p);
 	if (wait)
-		proxy_wait_done(p);
+		proxy_wait_done(p, false);
 	proxy_unref(p);
 }
 
@@ -560,7 +565,7 @@ lproxy_stop(lua_State *L)
 	struct zproxy *p = check_proxy(L, 1);
 	if (!p->stopping)
 		proxy_request_stop(p);
-	if (proxy_wait_done(p) != 0)
+	if (proxy_wait_done(p, true) != 0)
 		return push_errno(L, errno);
 	proxy_unlink(p);
 	if (p->err != 0) {

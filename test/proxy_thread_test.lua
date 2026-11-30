@@ -332,3 +332,33 @@ g.test_term_waits_for_proxy_linger = function()
             'term() did not wait for the linger')
     end
 end
+
+-- Item 4: a term() whose fiber is cancelled meanwhile returned true before
+-- the proxy ended, leaving the term and the linger to a background thread.
+-- It completes the term (bounded: the stop is prompt, then the linger),
+-- then raises FiberIsCancelled.
+g.test_term_cancelled = function()
+    local fiber = require('fiber')
+    local clock = require('clock')
+    local ctx = zmq.context({ linger = 0.3 })
+    local fe = helper.inproc('cancel-fe')
+    local front = assert(ctx:socket('pull', { bind = fe }))
+    local back = assert(ctx:socket('push', { connect = 'tcp://127.0.0.1:1' }))
+    local proxy = assert(zmq.proxy_thread(front, back))
+    local producer = assert(ctx:socket('push', { connect = fe, linger = 0 }))
+    assert(producer:send('x', 1))
+    t.helpers.retrying({ timeout = 2 }, function()
+        t.assert_equals(proxy:stats().backend.messages_out, 1)
+    end)
+    local t0 = clock.monotonic()
+    local f = fiber.new(function() return ctx:term() end)
+    f:set_joinable(true)
+    fiber.yield() -- term() waits now
+    f:cancel()
+    local ok, err = f:join()
+    t.assert_equals(ok, false, 'term() reported a success')
+    t.assert_str_contains(tostring(err), 'fiber is cancelled')
+    t.assert_ge(clock.monotonic() - t0, 0.25, 'term() did not wait for the linger')
+    t.assert(ctx:is_closed())
+    t.assert_not(proxy:is_running())
+end
