@@ -186,6 +186,8 @@ struct zproxy {
 	int refs; /* atomic */
 	/** Atomic: set by the state, read by the thread at each turn. */
 	int stop, paused;
+	/** Atomic: ms the thread sleeps before it says done (tests). */
+	int exit_delay_ms;
 	/** Atomic: the counters, PS_*. */
 	uint64_t stats[PS_COUNT];
 	pthread_mutex_t mutex;
@@ -434,6 +436,9 @@ lproxy_stop(lua_State *L);
 
 ZMQ_HIDDEN int
 lproxy_is_running(lua_State *L);
+
+ZMQ_HIDDEN int
+lproxy_test_delay(lua_State *L);
 
 /* crypto.c */
 

@@ -189,6 +189,7 @@
 ---@field proxy_stats fun(p: userdata): number, number, number, number, number, number, number, number, number
 ---@field proxy_stop fun(p: userdata): true|nil, integer?, string?
 ---@field proxy_is_running fun(p: userdata): boolean
+---@field proxy_test_delay fun(p: userdata, seconds: number) the thread sleeps that long before it says done (tests)
 ---@field unique fun(): integer
 ---@field bind fun(s: userdata, endpoint: string): true|nil, integer?
 ---@field connect fun(s: userdata, endpoint: string): true|nil, integer?

@@ -10,8 +10,9 @@
  * destination that takes nothing more stalls it for good, and no command
  * stops it then (it also swaps PAUSE and RESUME). This loop:
  *  - polls the frontend, the backend and a wake-up pipe of the state, and
- *    reads its flags (stop, pause) at each turn: a stop is never refused,
- *    never lost, and takes effect within a turn. Paused, it still looks at
+ *    reads its flags (stop, pause) at each turn and before each message: a
+ *    stop is never refused, never lost, and takes effect at the next
+ *    message (one in the middle is abandoned). Paused, it still looks at
  *    its sockets every PAUSED_CHECK ms: a shut down context ends it;
  *  - forwards a message only when ZMQ_EVENTS says that its source has one
  *    and its destination takes one, with ZMQ_DONTWAIT sends: no recv nor
@@ -115,9 +116,8 @@ capture(struct zproxy *p, struct pcap *cap, struct pdir *d)
 	 * refuses a later frame has a message it cannot end: given up.
 	 */
 	d->cap_drop = true;
-	if (first) {
-		stat_add(p, PS_CAPTURE_DROPPED, 1);
-	} else {
+	stat_add(p, PS_CAPTURE_DROPPED, 1); /* this message, once */
+	if (!first) {
 		cap->broken = true;
 		cap->owner = -1;
 	}
@@ -149,8 +149,12 @@ forward(struct zproxy *p, struct pcap *cap, struct pdir *d, const char **op,
 	*refused = false;
 	for (;;) {
 		if (!d->pending && !d->in_msg) {
-			/* Between messages. */
+			/*
+			 * Between messages: a stop takes effect here (the loop
+			 * looks at it), a pause too, and the burst ends.
+			 */
 			if (msgs >= BURST ||
+			    __atomic_load_n(&p->stop, __ATOMIC_ACQUIRE) ||
 			    __atomic_load_n(&p->paused, __ATOMIC_RELAXED))
 				break;
 			int ev = events_of(d->dst);
@@ -406,6 +410,13 @@ proxy_thread_f(void *arg)
 	 * the last one, and its term() waits for the linger of these sockets.
 	 */
 	void *ctx = shared_unref(p->sh);
+	/* A test holds the end back: proxy_test_delay(). */
+	int delay = __atomic_load_n(&p->exit_delay_ms, __ATOMIC_RELAXED);
+	if (delay > 0) {
+		struct timespec ts = { delay / 1000, delay % 1000 * 1000000L };
+		while (nanosleep(&ts, &ts) != 0 && errno == EINTR)
+			;
+	}
 	pthread_mutex_lock(&p->mutex);
 	p->done = true;
 	p->err = err;
@@ -419,20 +430,31 @@ proxy_thread_f(void *arg)
 	return NULL;
 }
 
+/** How often a cancelled fiber that must wait for the thread looks, s. */
+#define CANCELLED_POLL 0.002
+
 /**
  * Wait (yielding) until the thread ends: 0, or -1 and ECANCELED when
- * @a cancellable and the fiber is cancelled. The wait is bounded: a stop
- * takes effect within a turn of the loop.
+ * @a cancellable and the fiber is cancelled. A stop takes effect at the
+ * next message of the loop, then the thread closes its sockets.
  */
 static int
 proxy_wait_done(struct zproxy *p, bool cancellable)
 {
 	while (!proxy_done(p)) {
-		if (cancellable && fiber_is_cancelled()) {
+		if (!fiber_is_cancelled()) {
+			coio_wait(p->done_pipe[0], COIO_READ, TIMEOUT_INFINITY);
+			continue;
+		}
+		if (cancellable) {
 			errno = ECANCELED;
 			return -1;
 		}
-		coio_wait(p->done_pipe[0], COIO_READ, TIMEOUT_INFINITY);
+		/*
+		 * coio_wait returns at once in a cancelled fiber, without a
+		 * yield: going round it would take the cord. A sleep yields.
+		 */
+		fiber_sleep(CANCELLED_POLL);
 	}
 	return 0;
 }
@@ -449,7 +471,9 @@ proxy_request_stop(struct zproxy *p)
 /**
  * Stop the thread for good, the sockets closed with @a linger (< -1: as
  * set); with @a wait, wait (yielding) until it ends, cancelled or not: a
- * term that returned before would leave the term to the thread.
+ * term that returned before would leave the term to the thread. The stop
+ * takes effect at the next message, the close of the sockets does not
+ * wait (their linger is for the term of the context).
  */
 void
 proxy_give_up(struct zproxy *p, int linger, bool wait)
@@ -679,6 +703,20 @@ lproxy_stop(lua_State *L)
 		return 3;
 	}
 	return push_true(L);
+}
+
+/**
+ * test_delay(proxy, seconds): the thread sleeps that long after its loop,
+ * before it says done. Internal, for the tests of the waits for it.
+ */
+int
+lproxy_test_delay(lua_State *L)
+{
+	struct zproxy *p = check_proxy(L, 1);
+	double delay = luaL_checknumber(L, 2);
+	__atomic_store_n(&p->exit_delay_ms, (int)(delay * 1000),
+			 __ATOMIC_RELAXED);
+	return 0;
 }
 
 int

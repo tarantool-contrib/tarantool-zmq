@@ -459,3 +459,67 @@ g.test_term_cancelled = function()
     t.assert(ctx:is_closed())
     t.assert_not(proxy:is_running())
 end
+
+-- Review round 3, item 1: the wait of term() for a proxy, in a cancelled
+-- fiber, went round coio_wait, which returns at once in a cancelled fiber
+-- without a yield: the cord spun until the thread was done. The thread is
+-- held back 0.2 s here: another fiber must run meanwhile.
+g.test_cancelled_term_yields = function()
+    local clock = require('clock')
+    local lib = require('zmq.lib') --[[@as zmq.lib]]
+    local ctx = zmq.context({ linger = 0 })
+    local proxy = pipeline(ctx)
+    lib.proxy_test_delay(rawget(proxy, 1) --[[@as userdata]], 0.2)
+    local ticks = 0
+    local ticker = fiber.create(function()
+        while true do
+            fiber.sleep(0.01)
+            ticks = ticks + 1
+        end
+    end)
+    local ticks_at_end
+    local f = fiber.new(function()
+        local ok, err = pcall(ctx.term, ctx)
+        ticks_at_end = ticks
+        return ok, err
+    end)
+    f:set_joinable(true)
+    local t0 = clock.monotonic()
+    f:cancel() -- before it runs: cancelled all along its term()
+    local _, ok, err = f:join()
+    ticker:cancel()
+    t.assert_equals(ok, false)
+    t.assert_str_contains(tostring(err), 'fiber is cancelled')
+    t.assert_ge(clock.monotonic() - t0, 0.15, 'term() did not wait for the thread')
+    t.assert_ge(ticks_at_end, 5, 'the cord did not yield while term() waited')
+    t.assert_not(proxy:is_running())
+end
+
+-- Item 2: a stop was looked at between bursts only, and a burst is up to
+-- 1000 messages: after a stop request the proxy went on forwarding. It
+-- looks at it before each message now.
+g.test_stop_between_messages = function(cg)
+    local fe, be = helper.inproc('stop-fe'), helper.inproc('stop-be')
+    for _ = 1, 3 do
+        local front = assert(cg.ctx:socket('pull', { bind = fe, rcvhwm = 300000 }))
+        local back = assert(cg.ctx:socket('push', { bind = be, sndhwm = 300000 }))
+        local producer = assert(cg.ctx:socket('push', { connect = fe, sndhwm = 300000 }))
+        local consumer = assert(cg.ctx:socket('pull', { connect = be, rcvhwm = 300000 }))
+        for _ = 1, 200000 do
+            assert(producer:send('x', 0))
+        end
+        local proxy = assert(zmq.proxy_thread(front, back))
+        -- In the middle of the stream.
+        t.helpers.retrying({ timeout = 2, delay = 0.001 }, function()
+            t.assert_gt(proxy:stats().backend.messages_out, 10000)
+        end)
+        local before = proxy:stats().backend.messages_out
+        assert(proxy:stop())
+        local after = proxy:stats().backend.messages_out
+        t.assert_lt(before, 200000, 'the stream ended before the stop')
+        t.assert_lt(after - before, 200,
+            ('%d messages forwarded after the stop'):format(after - before))
+        producer:close()
+        consumer:close()
+    end
+end

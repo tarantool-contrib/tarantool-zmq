@@ -138,7 +138,8 @@ Notes:
   `ZMQ_EVENTS` says that its source has one and its destination takes one
   (a send refused all the same is tried again after a backoff of 1 to
   50 ms), finishes each message it starts before anything else of that
-  direction, and stops within a turn whatever its sockets do; paused, it
+  direction, and stops before its next message whatever its sockets do
+  (abandoning one it is in the middle of); paused, it
   still notices a shutdown of the context within 100 ms. REQ and REP
   sockets alternate recv and send, so it refuses them.
 * The capture of a proxy thread never holds it up, and gets whole messages

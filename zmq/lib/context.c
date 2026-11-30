@@ -260,8 +260,9 @@ lctx_gc(lua_State *L)
  * context (with @a linger ms if given) and stop the proxy threads made of
  * them, then drop the reference of the state. When it was the last, wait -
  * yielding - until the queued messages are sent or their linger expires.
- * Not cancellable (bounded: the stops are prompt, then the linger):
- * zmq/init.lua raises FiberIsCancelled once it is done.
+ * Not cancellable: the stops of the proxies are prompt, but the term
+ * waits for the linger of the sockets (forever with -1); zmq/init.lua
+ * raises FiberIsCancelled once it is done.
  */
 int
 lctx_term(lua_State *L)
