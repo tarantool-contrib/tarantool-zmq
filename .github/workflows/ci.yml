@@ -113,8 +113,10 @@ jobs:
             tarantool: '3.9'
             extras: true
     steps:
+      # vendor/libzmq, which the default product links in.
       - uses: actions/checkout@v7
         with:
+          submodules: true
           persist-credentials: false
 
       - uses: actions/download-artifact@v8
@@ -126,12 +128,16 @@ jobs:
           chmod +x "$RUNNER_TEMP/tt/tt"
           echo "$RUNNER_TEMP/tt" >> "$GITHUB_PATH"
 
-      # cmake builds the checks rock, a dependency of luatest.
+      # cmake builds libzmq and the checks rock, a dependency of luatest;
+      # libzmq3-dev is for the system product and the raw FFI of
+      # bench/callcost.lua.
       - name: Install build dependencies
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            build-essential pkg-config libzmq3-dev cmake
+            build-essential pkg-config libzmq3-dev cmake ccache
+
+      - uses: ./.github/actions/libzmq-cache
 
       - name: Install Tarantool ${{ matrix.tarantool }}
         run: |
@@ -141,6 +147,22 @@ jobs:
 
       - name: Build
         run: tt package build
+
+      # static = true has tt check the libraries the module needs; this
+      # checks them again, what it exports (its entry point alone, libzmq
+      # and libsodium hidden) and every symbol it takes from elsewhere.
+      - name: Check the module
+        run: |
+          readelf -dW .rocks/lib/tarantool/zmq/lib.so | grep SYMBOLIC
+          .github/check-module.sh .rocks/lib/tarantool/zmq/lib.so \
+            .tarantool/bin/tarantool .tarantool/include/tarantool/module.h
+
+      # The check itself: tiny modules it is to pass or to fail.
+      - name: Test the check of the module
+        if: matrix.extras
+        run: |
+          .github/check-module-test.sh \
+            .tarantool/bin/tarantool .tarantool/include/tarantool/module.h
 
       - name: Test
         run: tt test
@@ -157,6 +179,34 @@ jobs:
           . .env/activate.sh
           timeout --kill-after=30 300 bench/smoke.sh
 
+      # An incremental build follows the libsodium of the checkout: another
+      # tag of the submodule is built and linked, and so is the pinned one
+      # again (vendor/CMakeLists.txt names the build tree of libsodium after
+      # its commit).
+      - name: Rebuild on a libsodium update
+        if: matrix.extras
+        run: |
+          linked() {
+            strings _build/link/default/libzmq/libsodium.a | grep -xE '1\.0\.[0-9]+' | sort -u
+          }
+          pinned=$(git -C vendor/libsodium rev-parse HEAD)
+          want=$(linked)
+          git -C vendor/libsodium fetch --quiet --depth 1 origin tag 1.0.21-RELEASE
+          git -C vendor/libsodium checkout --quiet 1.0.21-RELEASE
+          tt package build
+          [ "$(linked)" = 1.0.21 ] || { echo "::error::linked libsodium $(linked), not 1.0.21"; exit 1; }
+          git -C vendor/libsodium checkout --quiet "$pinned"
+          tt package build
+          [ "$(linked)" = "$want" ] || { echo "::error::linked libsodium $(linked), not $want"; exit 1; }
+
+      # The product of the libzmq of the system. tt test builds the default
+      # product, so the suite runs by the luatest of .rocks.
+      - name: Test the system product
+        run: |
+          tt package build --product system
+          ldd .rocks/lib/tarantool/zmq/lib.so | grep libzmq
+          .rocks/bin/luatest
+
   # macOS arm64 on the tarantool of Homebrew, the only prebuilt one for
   # macOS (tt binary install builds Tarantool from source off Linux). With
   # no .tarantool/ in the project tt runs the tarantool on PATH and takes
@@ -171,6 +221,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         with:
+          submodules: true
           persist-credentials: false
 
       - uses: actions/download-artifact@v8
@@ -182,17 +233,37 @@ jobs:
           chmod +x "$RUNNER_TEMP/tt/tt"
           echo "$RUNNER_TEMP/tt" >> "$GITHUB_PATH"
 
+      # zeromq is for the system product.
       - name: Install Tarantool and libzmq
         run: |
-          brew install tarantool zeromq pkgconf cmake
+          brew install tarantool zeromq pkgconf cmake ccache
           tt version
           tarantool --version
+
+      - uses: ./.github/actions/libzmq-cache
 
       - name: Build
         run: tt package build
 
+      # What the module needs (tt checks it, static = true) and exports.
+      - name: Check the module
+        run: |
+          so=.rocks/lib/tarantool/zmq/lib.dylib
+          ls -l "$so"
+          otool -L "$so"
+          exports=$(nm -gU "$so" | awk '{print $3}')
+          [ "$exports" = _luaopen_zmq_lib ] ||
+            { echo "::error::lib.dylib exports more than luaopen_zmq_lib: $exports"; exit 1; }
+
       - name: Test
         run: tt test
+
+      - name: Test the system product
+        run: |
+          tt package build --product system
+          otool -L .rocks/lib/tarantool/zmq/lib.dylib | grep libzmq
+          .rocks/bin/luatest
+
 
   # Tarantool master, built from source: an early warning, not a gate.
   tarantool-master:
@@ -203,6 +274,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         with:
+          submodules: true
           persist-credentials: false
 
       - uses: actions/download-artifact@v8
@@ -220,7 +292,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            build-essential pkg-config libzmq3-dev cmake \
+            build-essential pkg-config libzmq3-dev cmake ccache \
             autoconf automake libtool \
             libssl-dev libicu-dev libreadline-dev libncurses-dev zlib1g-dev
 
@@ -228,6 +300,9 @@ jobs:
         run: |
           tt binary install tarantool master --dynamic --yes
           .tarantool/bin/tarantool --version
+
+      # After the build of Tarantool, which is not to go through ccache.
+      - uses: ./.github/actions/libzmq-cache
 
       - name: Build
         run: tt package build
@@ -237,13 +312,14 @@ jobs:
 
   # ASan and UBSan in the module. Tarantool is not instrumented, so the ASan
   # runtime is preloaded into it; the UBSan one comes in with the module,
-  # which links it.
+  # which links it. The product system: the module of the default one is
+  # static = true, which the shared runtimes of the sanitizers fail; libzmq
+  # is not instrumented in either.
   sanitizers:
     needs: tt
     runs-on: ubuntu-latest
     timeout-minutes: 20
     env:
-      # Job-wide: tt test builds the package again, with the CFLAGS it has.
       CFLAGS: -fsanitize=address,undefined -fno-omit-frame-pointer -g
       LDFLAGS: -fsanitize=address,undefined
       # use_sigaltstack=0: with ASan's alternate signal stacks, the exit of
@@ -275,22 +351,26 @@ jobs:
 
       - name: Build
         run: |
-          tt package build
+          tt package build --product system
           # The module must be instrumented, or the run proves nothing.
           find .rocks/lib -path '*/zmq/*.so' -print -exec ldd {} \; |
             tee "$RUNNER_TEMP/ldd.txt"
           grep -q libasan "$RUNNER_TEMP/ldd.txt"
 
-      # --no-capture: luatest captures stderr into a pipe its own process
-      # reads, so a sanitizer report, written as the process aborts, is lost.
+      # tt test would build the default product: the suite runs by the
+      # luatest of .rocks. --no-capture: luatest captures stderr into a pipe
+      # its own process reads, so a sanitizer report, written as the process
+      # aborts, is lost.
       - name: Test
         run: |
           libasan=$(gcc -print-file-name=libasan.so)
           test -e "$libasan"
-          LD_PRELOAD=$libasan tt test -- --no-capture
+          LD_PRELOAD=$libasan .rocks/bin/luatest --no-capture
 
-  # The module builds without warnings with gcc and clang. -O2 -g stay:
-  # setting CFLAGS drops tt's own, and some warnings need the optimizer.
+  # The module builds without warnings with gcc and clang, against the
+  # vendored libzmq and the system one. -O2 -g stay: setting CFLAGS drops
+  # tt's own, and some warnings need the optimizer. CFLAGS do not reach
+  # the code of libzmq.
   warnings:
     needs: tt
     runs-on: ubuntu-latest
@@ -301,10 +381,12 @@ jobs:
         cc: [gcc, clang]
     env:
       CC: ${{ matrix.cc }}
+      CXX: ${{ matrix.cc == 'clang' && 'clang++' || 'g++' }}
       CFLAGS: -O2 -g -Werror
     steps:
       - uses: actions/checkout@v7
         with:
+          submodules: true
           persist-credentials: false
 
       - uses: actions/download-artifact@v8
@@ -320,15 +402,84 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            build-essential pkg-config libzmq3-dev cmake \
+            build-essential pkg-config libzmq3-dev cmake ccache \
             ${{ matrix.cc == 'clang' && 'clang' || '' }}
           "$CC" --version
+
+      - uses: ./.github/actions/libzmq-cache
+        with:
+          compiler: ${{ matrix.cc }}
 
       - name: Install Tarantool 3.9
         run: tt binary install tarantool 3.9 --yes
 
       - name: Build
         run: tt package build
+
+      - name: Build the system product
+        run: tt package build --product system
+
+  # The vendored build with CMake 3.15, the oldest vendor/CMakeLists.txt and
+  # tt take, from PyPI: its commands are those of 3.15, and libzmq, which
+  # asks for the policies of 2.8.12, still compiles with hidden visibility
+  # (CMP0063), which CMake 4 gives it anyway.
+  cmake-minimum:
+    needs: tt
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          submodules: true
+          persist-credentials: false
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: tt-${{ runner.os }}-${{ runner.arch }}
+          path: ${{ runner.temp }}/tt
+      - name: Set up tt
+        run: |
+          chmod +x "$RUNNER_TEMP/tt/tt"
+          echo "$RUNNER_TEMP/tt" >> "$GITHUB_PATH"
+
+      - name: Install CMake 3.15
+        run: |
+          python3 -m venv "$RUNNER_TEMP/cmake"
+          "$RUNNER_TEMP/cmake/bin/pip" install --quiet 'cmake==3.15.3'
+          echo "$RUNNER_TEMP/cmake/bin" >> "$GITHUB_PATH"
+
+      - name: Install Tarantool 3.9
+        run: tt binary install tarantool 3.9 --yes
+
+      - name: Build
+        run: |
+          cmake --version | head -n 1
+          tt package build
+          grep -q -- -fvisibility=hidden \
+            _build/component/libzmq/libzmq/CMakeFiles/objects.dir/flags.make
+
+      - name: Test
+        run: tt test
+
+      # Native builds only: libsodium's configure builds for the host.
+      - name: Refuse cross and universal builds
+        run: |
+          for args in '-DCMAKE_OSX_ARCHITECTURES=arm64;x86_64' \
+              -DCMAKE_C_COMPILER_TARGET=aarch64-linux-gnu \
+              '-DCMAKE_SYSTEM_NAME=Linux -DCMAKE_SYSTEM_PROCESSOR=riscv64'; do
+            dir=$(mktemp -d "$RUNNER_TEMP/cross.XXXXXX")
+            read -ra flags <<<"$args"
+            if cmake -S vendor -B "$dir" "${flags[@]}" > "$dir.log" 2>&1; then
+              echo "::error::vendor/CMakeLists.txt took $args"; exit 1
+            fi
+            grep -q 'for the machine it runs on alone' "$dir.log" ||
+              { cat "$dir.log"; exit 1; }
+          done
+
+      # Configure removes nothing of a build directory but the libsodium
+      # trees it made itself.
+      - name: Keep what is not the vendor build's
+        run: .github/check-vendor-trees.sh . "$RUNNER_TEMP"
 
   # The suite 20 times over in one process, each group's tests in a random
   # order; the seed is printed for a rerun with --shuffle group:<seed>.
@@ -339,6 +490,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         with:
+          submodules: true
           persist-credentials: false
 
       - uses: actions/download-artifact@v8
@@ -354,7 +506,9 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            build-essential pkg-config libzmq3-dev cmake
+            build-essential pkg-config cmake ccache
+
+      - uses: ./.github/actions/libzmq-cache
 
       - name: Install Tarantool 3.9
         run: tt binary install tarantool 3.9 --yes
@@ -362,21 +516,42 @@ jobs:
       - name: Test 20 times
         run: tt test -- --repeat-group 20 --shuffle group
 
-  # A tag v* that passed the gates becomes a GitHub Release with the .tt
-  # archive, the binary rock, the source rock and the rockspec.
-  release:
+  # A tag v* that passed the gates is packed: the .tt archive, the binary
+  # rock, the source rock and the rockspec. In Ubuntu 22.04: a module needs
+  # glibc symbols no newer than the headers of its build, and that of
+  # ubuntu-latest (2.39) would leave Ubuntu 22.04 and Debian 12 out; built
+  # there the module needs 2.34, the minimum declared, which the check of
+  # the packed module holds it to. Against the
+  # headers of the oldest Tarantool [platform] allows, as rocks-repo
+  # builds.
+  pack:
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
-    needs: [tt, test, macos, sanitizers, warnings, flaky]
+    needs: [tt, test, macos, sanitizers, warnings, cmake-minimum, flaky]
     runs-on: ubuntu-latest
-    timeout-minutes: 20
-    permissions:
-      contents: write
+    container: ubuntu:22.04
+    timeout-minutes: 30
     steps:
+      # Before the checkout, which takes the submodules and the history
+      # with git only.
+      - name: Install build dependencies
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            ca-certificates git build-essential pkg-config cmake binutils unzip
+
       # The whole history: the version of the package is git describe's.
       - uses: actions/checkout@v7
         with:
+          submodules: true
           fetch-depth: 0
           persist-credentials: false
+
+      # The checkout belongs to the runner's user, not to root of the
+      # container: git, which tt runs for the version, refuses it otherwise.
+      - name: Trust the checkout
+        run: git config --global --add safe.directory '*'
 
       - uses: actions/download-artifact@v8
         with:
@@ -387,14 +562,8 @@ jobs:
           chmod +x "$RUNNER_TEMP/tt/tt"
           echo "$RUNNER_TEMP/tt" >> "$GITHUB_PATH"
 
-      - name: Install build dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            build-essential pkg-config libzmq3-dev cmake
-
-      - name: Install Tarantool 3.9
-        run: tt binary install tarantool 3.9 --yes
+      - name: Install Tarantool 3.8
+        run: tt binary install tarantool 3.8 --yes
 
       - name: Pack
         run: |
@@ -407,17 +576,55 @@ jobs:
             exit 1
           fi
 
+      # The module of the packed rock, not of the stage: it needs glibc
+      # 2.34 at most, the minimum README declares (Ubuntu 22.04 has 2.35,
+      # so that the build runs here proves nothing of it).
+      - name: Check the module of the rock
+        run: |
+          rock=$(ls _build/pack/*.linux-*.rock)
+          dir=$(mktemp -d)
+          unzip -q "$rock" -d "$dir"
+          ls -l "$dir/lib/zmq"
+          # The notices of what lib.so has linked in (NOTICE).
+          for f in LICENSE NOTICE vendor/libzmq/LICENSE \
+              vendor/libzmq/external/sha1/license.txt vendor/libsodium/LICENSE; do
+            test -s "$dir/doc/$f" || { echo "::error::the rock has no doc/$f"; exit 1; }
+          done
+          .github/check-module.sh "$dir/lib/zmq/lib.so" .tarantool/bin/tarantool \
+            .tarantool/include/tarantool/module.h 2.34
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: pack
+          path: _build/pack/
+          if-no-files-found: error
+          retention-days: 7
+
+  # The packs become a GitHub Release.
+  release:
+    needs: pack
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: pack
+          path: pack
+
       - name: Publish the release
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           TAG: ${{ github.ref_name }}
         run: |
+          ls -l pack
           if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" _build/pack/* --clobber
+            gh release upload "$TAG" pack/* --clobber
           else
             prerelease=
             case $TAG in *-*) prerelease=--prerelease ;; esac
-            gh release create "$TAG" _build/pack/* --verify-tag \
+            gh release create "$TAG" pack/* --verify-tag \
               --title "$TAG" --generate-notes $prerelease
           fi

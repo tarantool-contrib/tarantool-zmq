@@ -4,7 +4,10 @@ manifest_version = "0.1"
 name = "zmq"
 description = "ZeroMQ bindings for Tarantool with fiber-aware (non-blocking) I/O"
 license = "BSD-2-Clause"
-license_files = ["LICENSE"]
+license_files = [
+    "LICENSE", "NOTICE", "vendor/libzmq/LICENSE",
+    "vendor/libzmq/external/sha1/license.txt", "vendor/libsodium/LICENSE",
+]
 repository = "https://github.com/tarantool-contrib/tarantool-zmq"
 generate_version_lua = true
 
@@ -24,7 +27,28 @@ emmylua = { version = "0.30.0pre1", registry = "https://raw.githubusercontent.co
 path = "zmq"
 include = ["*.lua"]
 
-# C core: require('zmq.lib').
+# libzmq of the submodule vendor/libzmq, with CURVE by the libsodium of
+# vendor/libsodium: libzmq.a and libsodium.a, of position-independent code
+# and with no other dependency, and zmq.h, for the module below to link in
+# (vendor/CMakeLists.txt). None is installed nor packed.
+[components.libzmq]
+path = "vendor"
+include = []
+
+[components.libzmq.build]
+backend = "cmake"
+build_type = "Release"
+targets = ["zmq"]
+output = [
+    { path = "lib/libzmq.a", to = "link" },
+    { path = "lib/libsodium.a", to = "link" },
+    { path = "include/zmq.h", to = "link" },
+]
+
+# C core: require('zmq.lib'), with libzmq and libsodium linked in: the
+# module needs the C library alone (static = true checks it), and exports
+# luaopen_zmq_lib alone (lib.map), so its libzmq and libsodium are never
+# another module's.
 [components.native]
 path = "zmq"
 
@@ -41,9 +65,67 @@ sources = [
     "lib/proxy.c",
     "lib/crypto.c",
 ]
+link = ["libzmq"]
+# libzmq.a, then what it needs: a library named here keeps its place in
+# the link, after the archive that needs it.
+libraries = ["zmq", "sodium"]
+cflags = ["-Wall", "-Wextra"]
+static = true
+
+[components.native.build.platforms.linux]
+# stdc++: libzmq is C++; static = true links libstdc++.a in, so the module
+# needs no libstdc++.so.6 (Tarantool has its own linked in) nor its
+# GLIBCXX version. libgcc_s.so.1 stays shared: Tarantool needs it too.
+# dladdr()/dlopen(): in libc since glibc 2.34, in libdl before; so is
+# pthread.
+libraries = ["stdc++", "m", "pthread", "dl"]
+# The vtables of libzmq name __cxa_pure_virtual weakly, which takes no
+# member of libstdc++.a: -u links it in, so that it is bound inside the
+# module as the rest of libstdc++ is, not to whatever the process exports.
+ldflags = [
+    "-Wl,--version-script=lib.map",
+    "-Wl,-Bsymbolic",
+    "-Wl,--gc-sections",
+    "-Wl,-u,__cxa_pure_virtual",
+]
+
+[components.native.build.platforms.darwin]
+# libc++ of the system, /usr/lib/libc++.1.dylib, which Tarantool needs too.
+libraries = ["c++"]
+ldflags = ["-Wl,-exported_symbol,_luaopen_zmq_lib", "-Wl,-dead_strip"]
+
+# The same module against the libzmq of the system, by pkg-config: for
+# development and for distributions (tt package build --product system).
+[components.native-system]
+path = "zmq"
+
+[components.native-system.build]
+backend = "lua-c"
+module = "lib"
+sources = [
+    "lib/module.c",
+    "lib/context.c",
+    "lib/socket.c",
+    "lib/wait.c",
+    "lib/fastpath.c",
+    "lib/options.c",
+    "lib/proxy.c",
+    "lib/crypto.c",
+]
 pkg_config = ["libzmq >= 4.3"]
 cflags = ["-Wall", "-Wextra"]
 
-[components.native.build.platforms.linux]
-# dladdr()/dlopen(): in libc since glibc 2.34, in libdl before.
+[components.native-system.build.platforms.linux]
 libraries = ["dl"]
+ldflags = ["-Wl,--version-script=lib.map", "-Wl,-Bsymbolic"]
+
+[components.native-system.build.platforms.darwin]
+ldflags = ["-Wl,-exported_symbol,_luaopen_zmq_lib"]
+
+# The rock: libzmq linked in. libzmq is built before the module that links it.
+[products.default]
+components = ["lua", "libzmq", "native"]
+default = true
+
+[products.system]
+components = ["lua", "native-system"]
