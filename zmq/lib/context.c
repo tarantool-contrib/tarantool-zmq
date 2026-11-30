@@ -147,7 +147,12 @@ ctx_term_detached(void *ctx)
 int
 lctx_new(lua_State *L)
 {
-	const char *name = luaL_optstring(L, 1, NULL);
+	size_t name_len = 0;
+	const char *name = luaL_optlstring(L, 1, NULL, &name_len);
+	/* Names are compared as C strings: one with a NUL is another. */
+	if (name != NULL && (name_len == 0 || strlen(name) != name_len))
+		return luaL_error(L, "zmq: a context name must be non-empty "
+				  "and without NUL");
 	int ids[CTX_SETTINGS_MAX], values[CTX_SETTINGS_MAX];
 	int n = 0;
 	if (!lua_isnoneornil(L, 2)) {

@@ -141,3 +141,17 @@ g.test_gc_drops_the_reference = function()
     t.assert_equals(info(keep).refs, 1)
     keep:term(0)
 end
+
+-- Review of e1f02b8, finding 6: C compares names up to a NUL, so two Lua
+-- names sharing what comes before it opened one context. Such names are
+-- refused.
+g.test_name_with_nul = function()
+    local name = unique_name()
+    local a = zmq.context({ name = name })
+    t.assert_error_msg_contains('name must be a non-empty string without NUL',
+        zmq.context, { name = name .. '\0other' })
+    t.assert_error_msg_contains('name must be a non-empty string without NUL',
+        zmq.context, { name = '\0' })
+    t.assert_equals(info(a).refs, 1)
+    a:term(0)
+end

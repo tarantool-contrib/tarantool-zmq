@@ -898,8 +898,10 @@ local function context(opts)
     if linger ~= nil and type(linger) ~= 'number' then
         usage_error(2, 'Usage: %s: linger must be a number', CONTEXT_USAGE)
     end
-    if name ~= nil and (type(name) ~= 'string' or name == '') then
-        usage_error(2, 'Usage: %s: name must be a non-empty string',
+    -- The registry of lib.c compares C strings: no NUL in a name.
+    if name ~= nil and (type(name) ~= 'string' or name == '' or
+            name:find('\0', 1, true)) then
+        usage_error(2, 'Usage: %s: name must be a non-empty string without NUL',
             CONTEXT_USAGE)
     end
     -- Validated before the context exists; lib.context sets them.
