@@ -2,11 +2,13 @@
 -- the system, which the FFI loads: each is used through its own, the
 -- module with a CURVE round trip over TCP, the system libzmq with an
 -- inproc PAIR and the system libsodium with a key pair. Used by
--- test/coexist_test.lua in its own process (the system libraries loaded
--- first) and in that of the tests (the module first).
+-- test/coexist_test.lua in the process of the tests (the module first) and
+-- in processes of their own (the system libraries first, loaded local, as
+-- ffi.load does by default, or global, RTLD_GLOBAL, their symbols visible
+-- to what is loaded next).
 --
--- M.libs() is nil, why when the system has no libzmq or libsodium; M.run()
--- raises on a failure.
+-- M.libs([global]) is nil, why when the system has no libzmq or libsodium;
+-- M.run() raises on a failure.
 local ffi = require('ffi')
 local fiber = require('fiber')
 
@@ -32,9 +34,9 @@ pcall(ffi.cdef, [[
     const char *sodium_version_string(void);
 ]])
 
-local function load_any(names)
+local function load_any(names, global)
     for _, name in ipairs(names) do
-        local ok, lib = pcall(ffi.load, name)
+        local ok, lib = pcall(ffi.load, name, global)
         if ok then return lib, name end
     end
 end
@@ -42,16 +44,18 @@ end
 ---@type table?
 local libs
 
----The libzmq and the libsodium of the system, loaded by the FFI.
+---The libzmq and the libsodium of the system, loaded by the FFI, with
+---`global` RTLD_GLOBAL; the first load of the process decides.
+---@param global? boolean
 ---@return table?, string?
-function M.libs()
+function M.libs(global)
     if libs then return libs end
-    local zmq_lib, zmq_name = load_any(ZMQ_NAMES)
+    local zmq_lib, zmq_name = load_any(ZMQ_NAMES, global)
     if not zmq_lib then return nil, 'no libzmq of the system' end
-    local sodium_lib, sodium_name = load_any(SODIUM_NAMES)
+    local sodium_lib, sodium_name = load_any(SODIUM_NAMES, global)
     if not sodium_lib then return nil, 'no libsodium of the system' end
     libs = { zmq = zmq_lib, zmq_name = zmq_name, sodium = sodium_lib,
-        sodium_name = sodium_name }
+        sodium_name = sodium_name, global = global or false }
     return libs
 end
 
@@ -108,20 +112,34 @@ local function module_curve(zmq)
     ctx:term(0)
 end
 
----Use the module and the system libraries in turn, `system_first` saying
----which is loaded first. A report on success.
----@param system_first boolean
+---Use the module and the system libraries in turn. `order` says which is
+---loaded first: 'module', 'system' (loaded local) or 'system-global'
+---(RTLD_GLOBAL: the symbols of the system libzmq and libsodium are then
+---those of the process, which the module is loaded after). A report on
+---success.
+---@param order 'module'|'system'|'system-global'
 ---@return string
-function M.run(system_first)
+function M.run(order)
     local zmq
-    local l = assert(M.libs())
-    if system_first then
-        system_sodium(l.sodium)
-        system_inproc(l.zmq)
-        zmq = require('zmq')
-    else
+    local global = order == 'system-global'
+    local l = assert(M.libs(global))
+    assert(l.global == global, 'the system libraries were loaded otherwise before')
+    if order == 'module' then
         zmq = require('zmq')
         module_curve(zmq)
+    else
+        system_sodium(l.sodium)
+        system_inproc(l.zmq)
+        if global then
+            -- The case is real: the process resolves them by name.
+            ---@diagnostic disable-next-line: undefined-field
+            local C = ffi.C
+            assert(pcall(function() return C.zmq_ctx_new end),
+                'the system libzmq is not global')
+            assert(pcall(function() return C.sodium_init end),
+                'the system libsodium is not global')
+        end
+        zmq = require('zmq')
     end
     local sodium_version = system_sodium(l.sodium)
     system_inproc(l.zmq)
@@ -129,9 +147,9 @@ function M.run(system_first)
     system_inproc(l.zmq)
     local major, minor, patch = ffi.new('int[1]'), ffi.new('int[1]'), ffi.new('int[1]')
     l.zmq.zmq_version(major, minor, patch)
-    return ('module libzmq %s with CURVE; system %s %d.%d.%d, %s %s'):format(
+    return ('module libzmq %s with CURVE; system %s %d.%d.%d, %s %s%s'):format(
         zmq.libzmq_version, l.zmq_name, major[0], minor[0], patch[0],
-        l.sodium_name, sodium_version)
+        l.sodium_name, sodium_version, global and ', global' or '')
 end
 
 return M
