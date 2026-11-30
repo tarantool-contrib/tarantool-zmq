@@ -6,7 +6,7 @@ ZeroMQ bindings for Tarantool 3 with fiber-aware I/O: a blocking operation
 waits in the event loop, not in the thread, so other fibers keep running, and
 any number of fibers may use one socket.
 
-The core (`zmq/lib.c`) owns the sockets, their waits and lifetimes; the hot
+The core (`zmq/lib/`) owns the sockets, their waits and lifetimes; the hot
 path (`send`/`recv`) is an FFI call into it, which LuaJIT compiles into the
 trace of the caller.
 

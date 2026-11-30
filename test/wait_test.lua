@@ -1,4 +1,4 @@
--- Regressions of the wait model of lib.c: lost wake-ups, wake-up storms,
+-- Regressions of the wait model of zmq/lib/wait.c: lost wake-ups, wake-up storms,
 -- spinning, and closing a socket that fibers watch.
 local t = require('luatest')
 local fiber = require('fiber')

@@ -272,7 +272,7 @@ local context_opts_mt = {
 --
 -- Trying an operation is an FFI call of zmq.lib, compiled into the trace of
 -- the caller; only on EAGAIN does wait(), a lua_CFunction that yields, run.
--- See tntzmq_send() in lib.c. The fast path is one try with no loop: a
+-- See tntzmq_send() in lib/fastpath.c. The fast path is one try with no loop: a
 -- loop there would become a trace of its own, and the loop of the caller
 -- could not be compiled around it.
 
@@ -976,8 +976,8 @@ local POLL_USAGE = 'zmq.poll(sockets[, timeout])'
 ---in between (lib.wait reads ZMQ_EVENTS first): between the checks of
 ---poll() and the start of a waiter other fibers may run and consume the
 ---edge of ZMQ_FD; a call of another fiber after that wakes the waiter
----(notify() in lib.c). The waiters always end by the deadline (sock_wait
----in lib.c), or by cancellation, which this function does to those left
+---(notify() in lib/wait.c). The waiters always end by the deadline (sock_wait
+---in lib/wait.c), or by cancellation, which this function does to those left
 ---in any case, its own cancellation included.
 ---@param sockets zmq.Socket[]
 ---@param deadline number

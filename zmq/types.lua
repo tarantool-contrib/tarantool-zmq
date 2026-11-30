@@ -1,5 +1,5 @@
 ---@meta zmq.lib
--- EmmyLua definitions of zmq.lib, the C core (lib.c), internal to the
+-- EmmyLua definitions of zmq.lib, the C core (zmq/lib/), internal to the
 -- module, and of the types the public API (zmq/init.lua) takes and gives.
 -- Never loaded at run time: it describes them to the analyzer, for this
 -- module and for the projects that use it.
@@ -211,7 +211,7 @@
 ---@field context_options table<string, zmq.OptionDef>
 ---@field socket_types table<string, integer>
 ---@field monitor_events table<string, integer>
----@field ffi table<string, lightuserdata> the fast path: addresses of tntzmq_* of lib.c
+---@field ffi table<string, lightuserdata> the fast path: addresses of tntzmq_* of lib/fastpath.c
 local lib = {}
 
 return lib
