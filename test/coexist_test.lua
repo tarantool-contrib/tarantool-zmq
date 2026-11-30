@@ -76,6 +76,9 @@ local function run_lua(code, timeout)
         table.insert(out, ('[killed after %g s]'):format(timeout))
     end
     ph:close()
+    if status ~= nil and status.exit_code == nil then
+        table.insert(out, ('[%s by signal %s]'):format(status.state, tostring(status.signo)))
+    end
     return status and status.exit_code, table.concat(out)
 end
 
@@ -90,6 +93,8 @@ local function run_child(order)
             return require('test.coexist').run(%q)
         end)
         print(ok and 'OK ' .. res or 'FAIL ' .. tostring(res))
+        -- Before the exit, which a libzmq left running may crash.
+        io.stdout:flush()
         os.exit(ok and 0 or 1)
     ]]):format(package.path, package.cpath, order))
 end

@@ -9,6 +9,7 @@
 --
 -- M.libs([global]) is nil, why when the system has no libzmq or libsodium;
 -- M.run() raises on a failure.
+local errno = require('errno')
 local ffi = require('ffi')
 local fiber = require('fiber')
 
@@ -75,7 +76,13 @@ local function system_inproc(Z)
     Z.zmq_setsockopt(b, 17, zero, 4)
     Z.zmq_close(a)
     Z.zmq_close(b)
-    assert(Z.zmq_ctx_term(ctx) == 0)
+    -- EINTR: a signal stopped the wait for the I/O thread, which
+    -- zmq_ctx_term(3) says to restart.
+    local rc = Z.zmq_ctx_term(ctx)
+    while rc ~= 0 and ffi.errno() == errno.EINTR do
+        rc = Z.zmq_ctx_term(ctx)
+    end
+    assert(rc == 0, ('zmq_ctx_term of the system libzmq: errno %d'):format(ffi.errno()))
 end
 
 -- The system libsodium: a key pair.
