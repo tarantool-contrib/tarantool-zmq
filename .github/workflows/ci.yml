@@ -154,7 +154,15 @@ jobs:
       - name: Check the module
         run: |
           readelf -dW .rocks/lib/tarantool/zmq/lib.so | grep SYMBOLIC
-          .github/check-module.sh .rocks/lib/tarantool/zmq/lib.so .tarantool/bin/tarantool
+          .github/check-module.sh .rocks/lib/tarantool/zmq/lib.so \
+            .tarantool/bin/tarantool .tarantool/include/tarantool/module.h
+
+      # The check itself: tiny modules it is to pass or to fail.
+      - name: Test the check of the module
+        if: matrix.extras
+        run: |
+          .github/check-module-test.sh \
+            .tarantool/bin/tarantool .tarantool/include/tarantool/module.h
 
       - name: Test
         run: tt test
@@ -582,7 +590,8 @@ jobs:
               vendor/libzmq/external/sha1/license.txt vendor/libsodium/LICENSE; do
             test -s "$dir/doc/$f" || { echo "::error::the rock has no doc/$f"; exit 1; }
           done
-          .github/check-module.sh "$dir/lib/zmq/lib.so" .tarantool/bin/tarantool 2.34
+          .github/check-module.sh "$dir/lib/zmq/lib.so" .tarantool/bin/tarantool \
+            .tarantool/include/tarantool/module.h 2.34
 
       - uses: actions/upload-artifact@v7
         with:
