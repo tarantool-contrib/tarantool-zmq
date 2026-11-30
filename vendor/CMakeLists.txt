@@ -15,6 +15,32 @@
 cmake_minimum_required(VERSION 3.15)
 project(zmq_vendor C CXX)
 
+# For the machine CMake runs on alone, as tt builds a cmake component: the
+# configure of libsodium builds for the host of its compiler, while CMake
+# would build libzmq for the target of a toolchain file, a --target of the
+# compiler or each of the architectures of a universal macOS build, and
+# the slices would not match. A cross or universal build of the two is
+# refused here rather than made half for the host.
+set(zmq_vendor_cross "")
+if(CMAKE_CROSSCOMPILING)
+  set(zmq_vendor_cross "a cross build (CMAKE_CROSSCOMPILING, for ${CMAKE_SYSTEM_NAME} ${CMAKE_SYSTEM_PROCESSOR})")
+elseif(CMAKE_C_COMPILER_TARGET OR CMAKE_CXX_COMPILER_TARGET)
+  set(zmq_vendor_cross "a build for the compiler target ${CMAKE_C_COMPILER_TARGET}${CMAKE_CXX_COMPILER_TARGET}")
+elseif(CMAKE_OSX_ARCHITECTURES)
+  list(LENGTH CMAKE_OSX_ARCHITECTURES zmq_vendor_archs)
+  if(zmq_vendor_archs GREATER 1)
+    set(zmq_vendor_cross "a universal build (CMAKE_OSX_ARCHITECTURES ${CMAKE_OSX_ARCHITECTURES})")
+  elseif(NOT CMAKE_OSX_ARCHITECTURES STREQUAL CMAKE_HOST_SYSTEM_PROCESSOR)
+    set(zmq_vendor_cross "a build for ${CMAKE_OSX_ARCHITECTURES} on ${CMAKE_HOST_SYSTEM_PROCESSOR} (CMAKE_OSX_ARCHITECTURES)")
+  endif()
+endif()
+if(zmq_vendor_cross)
+  message(FATAL_ERROR "vendor/CMakeLists.txt builds libzmq and libsodium for "
+    "the machine it runs on alone, not ${zmq_vendor_cross}: the configure of "
+    "libsodium would build it for the host. Build on the target machine, or "
+    "use the product system with a libzmq built for the target.")
+endif()
+
 # The flags of the environment (CFLAGS, CXXFLAGS: -Werror, sanitizers) are
 # for the module, not for the code of libzmq: the build type gives the
 # optimization, -O3 of Release.
@@ -119,6 +145,11 @@ endif()
 set(sodium_cflags "-O2")
 if(NOT APPLE)
   string(APPEND sodium_cflags " -ffunction-sections -fdata-sections")
+endif()
+# On macOS the SDK and the deployment target of libzmq (CMake's); the
+# architecture is that of the machine (refused otherwise, above).
+if(APPLE AND CMAKE_OSX_SYSROOT)
+  string(APPEND sodium_cflags " -isysroot ${CMAKE_OSX_SYSROOT}")
 endif()
 if(CMAKE_OSX_DEPLOYMENT_TARGET)
   string(APPEND sodium_cflags " -mmacosx-version-min=${CMAKE_OSX_DEPLOYMENT_TARGET}")

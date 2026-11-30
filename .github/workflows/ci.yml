@@ -459,6 +459,21 @@ jobs:
       - name: Test
         run: tt test
 
+      # Native builds only: libsodium's configure builds for the host.
+      - name: Refuse cross and universal builds
+        run: |
+          for args in '-DCMAKE_OSX_ARCHITECTURES=arm64;x86_64' \
+              -DCMAKE_C_COMPILER_TARGET=aarch64-linux-gnu \
+              '-DCMAKE_SYSTEM_NAME=Linux -DCMAKE_SYSTEM_PROCESSOR=riscv64'; do
+            dir=$(mktemp -d "$RUNNER_TEMP/cross.XXXXXX")
+            read -ra flags <<<"$args"
+            if cmake -S vendor -B "$dir" "${flags[@]}" > "$dir.log" 2>&1; then
+              echo "::error::vendor/CMakeLists.txt took $args"; exit 1
+            fi
+            grep -q 'for the machine it runs on alone' "$dir.log" ||
+              { cat "$dir.log"; exit 1; }
+          done
+
   # The suite 20 times over in one process, each group's tests in a random
   # order; the seed is printed for a rerun with --shuffle group:<seed>.
   flaky:
