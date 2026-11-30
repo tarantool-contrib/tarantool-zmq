@@ -212,6 +212,152 @@ push:send('hello')
 * `zmq.proxy_thread()` runs in a native thread, outside of every event
   loop: a broker between threads that costs no fiber of any of them.
 
+### Values, loops and servers
+
+On top of `send`/`recv`, which these leave as they are (`zmq/sugar.lua`,
+`zmq/codec.lua`, `zmq/serve.lua`):
+
+| | |
+|---|---|
+| `ctx:socket(type, {codec = ...})` | the codec of the socket's values: `'msgpack'` (the default), `'json'` or `{encode = fn, decode = fn}` (`encode` returns a string). `'msgpack'` is a serializer of the module's own: `msgpack.cfg` of the application does not change it, and a `box.error` stays one (MP_ERROR); a frame is one value with nothing after it |
+| `sock:send_value(value[, timeout \| {timeout =, more =}])` | one frame, the value encoded; a value the codec cannot encode raises |
+| `sock:recv_value([timeout \| {timeout =, meta =}])` | one frame, decoded; a frame the codec cannot decode fails with a `ZMQCodecError` (`err.codec` its name) and is consumed. A nil of msgpack or json is `box.NULL` |
+| `sock:send_values(values[, timeout])`, `sock:recv_values([timeout \| opts])` | the frames of one message, a value each (`box.NULL` for a nil) |
+| `sock:messages([{timeout =, multipart =, decode =}])` | an iterator: `for data in sock:messages() do`. Each message is a string, the array of its frames with `multipart`, values with `decode`. `timeout` bounds the wait for each message. The loop ends when the socket is closed (before or while waiting), on ETERM, ECANCELED and when the timeout passes; other failures raise, a `ZMQCodecError` among them |
+| `sock:serve(handler[, opts])` | serves the messages of a `rep`, `router`, `pull`, `sub` or `dealer` socket in fibers: a `zmq.Server` |
+| `server:stop()`, `server:is_running()` | waiting workers end at once, busy ones once their reply is sent; the socket stays open, the caller's again. A handler may stop its server. Closing the socket stops the server too |
+
+`serve` options: `workers` (fibers that receive and handle, 1 by default, a
+finite integer; must be 1 for `rep`), `decode` (the handler gets values of the socket's
+codec, and its reply is encoded), `multipart` (the handler gets the array of
+the frames and returns an array; without it a message is one frame and a
+message of more frames is an error), `on_error(err, msg, envelope)`.
+
+What the handler gets and what happens to its result, by socket type:
+
+* `rep`: `handler(msg)`, the result is the reply; nil is an empty frame
+  (with `decode`, the codec's nil).
+* `router`: `handler(body, envelope)`: `envelope` is the frames up to and
+  including the first empty frame (a REQ's or a DEALER's delimiter), or the
+  routing id alone when there is none; the result is sent back after the
+  envelope; nil sends nothing (nil only: `box.NULL` is a value, which the
+  codec encodes and sends, as when a handler echoes a msgpack nil).
+* `pull`, `sub`, `dealer`: `handler(msg)`, the result is ignored.
+
+Errors do not stop a server. A handler that raises, a frame the codec cannot
+decode, a message of several frames without `multipart`, a reply that cannot
+be encoded or sent: `on_error(err, msg, envelope)` is called. **On `rep` and
+`router`, the reply to a request that failed before its reply was sent is
+what `on_error` returns**, as if the handler had returned it; after a failed
+send its result is ignored (there is nothing to send it to). The default
+`on_error` logs the error and returns `{error = tostring(err)}` with
+`decode` (`{{error = ...}}` with `multipart` too) and nil without: an empty
+frame on `rep`, no reply on `router`. Pass an `on_error` to answer errors in
+a protocol of your own. If what `on_error` returns cannot be encoded either,
+`rep` replies with an empty frame, past the codec (a REP socket never stays
+owing a reply), and `router` sends nothing. A `rep` server whose socket
+fails with EFSM all the same (another fiber used it) stops.
+
+```lua
+local rep = assert(zmq.socket('rep', { bind = 'tcp://127.0.0.1:5557', codec = 'json' }))
+local server = rep:serve(function(req)
+    return { sum = req.a + req.b }
+end, { decode = true })
+-- a REQ peer: send_value({a = 1, b = 2}) -> {sum = 3}; send_value({}) -> {error = '...'}
+server:stop()
+```
+
+### RPC
+
+`zmq.rpc` (`zmq/rpc.lua`, which documents the wire format: one msgpack body
+frame per message, after the ROUTER's envelope, `[id, method, args]` and
+`[id, true, results]` / `[id, false, error]`, MP_ARRAYs, errors as
+Tarantool's MP_ERROR extension, ids any MP_UINT >= 1, which the server sends
+back as they came; the wire type is checked on the raw frame, so an id sent
+as an MP_INT or an MP_FLOAT is no id, though it decodes to the same number). Messages that are not exactly that, one body frame
+holding one value with nothing after it, with arrays that are MP_ARRAYs, are
+dropped; a request with a valid id but not of that shape gets an
+`ER_ILLEGAL_PARAMS` error reply.
+
+| | |
+|---|---|
+| `zmq.rpc.server({bind = \| connect =, methods =, workers =, context =, options =})` | a ROUTER serving `methods` (a name -> function table, read on each call); `workers` methods may run at once, 16 by default; `options` are socket options. `nil, err` when a bind or connect fails |
+| `server.endpoint`, `server.socket` | the endpoint bound last (the port of `tcp://host:*`); the ROUTER |
+| `server:stop()`, `server:is_running()` | stops; the socket closes once the methods running have returned, their replies queued |
+| `zmq.rpc.client({connect =, timeout =, retries =, context =, options =})` | a DEALER and a reader fiber; any number of fibers call through one client. `timeout` 1 s and `retries` 0 by default |
+| `client:call(method[, args[, {timeout =, retries =}]])` | the results of the method (a nil, or `box.NULL`, comes back as nil); `args` an array, `box.NULL` for a nil inside it |
+| `client:close()`, `client:is_closed()`, `client.socket` | calls waiting raise `zmq: rpc client is closed`. A client dropped without `close()` is garbage-collected, and its socket closed |
+
+`call` raises on failure, as net.box does:
+
+* the error of the method, re-raised as a `box.error` of its type, message,
+  code and fields (built-in and custom types); another error value as a
+  ClientError `ER_PROC_LUA` with its `tostring()`; an unknown method as
+  `ER_NO_SUCH_PROC`;
+* no reply within `timeout`: a `ZMQError` with `err.code == errno.ETIMEDOUT`
+  (`err.op` `"zmq_recv"`, `err.method`, `err.attempts`);
+* `zmq: rpc client is closed` when the client is closed, or its context
+  terminated;
+* FiberIsCancelled when the calling fiber is cancelled, whether it waits
+  for the reply or to send (the client goes on).
+
+When several of these meet in one call, the cancellation of the calling
+fiber comes first, always (it is checked after every send and wait, and when
+the call ends); then a reply the client has accepted, which wins over a
+failure of a resend and over the client closing; then that failure or the
+closing; a timeout last.
+
+A reply that comes after its call gave up is dropped. With `retries` (a
+finite integer), a call that times out is sent again (Lazy Pirate) with the
+same id, `retries` times at most, each attempt waiting `timeout`; a reply to
+an earlier attempt that comes while a later one waits, to send (on a full
+queue) or for its reply, is the call's reply. Retries are **only for
+idempotent methods** — a
+request may then run more than once (the first one was slow, not lost; or
+the DEALER queued copies for a server that comes back). A server that is
+down is waited for: the DEALER reconnects to TCP endpoints by itself, so a
+call may succeed once a server is up again.
+
+```lua
+local zmq = require('zmq')
+local fiber = require('fiber')
+
+local server = assert(zmq.rpc.server({
+    bind = 'tcp://127.0.0.1:*',
+    methods = {
+        add = function(a, b) return a + b end,
+        get = function(key)
+            if key ~= 'a' then
+                box.error({ type = 'NotFound', reason = 'no key ' .. key })
+            end
+            return 1, 'one'
+        end,
+        slow = function() fiber.sleep(1) end,
+    },
+}))
+local client = assert(zmq.rpc.client({
+    connect = server.endpoint,          -- tcp://127.0.0.1:<the port>
+    timeout = 0.5,                      -- seconds to wait for a reply
+}))
+print(client:call('add', { 1, 2 }))                   -- 3
+print(client:call('get', { 'a' }))                    -- 1 one
+local _, err = pcall(client.call, client, 'get', { 'b' })
+print(err.type, err.message)                          -- NotFound no key b
+_, err = pcall(client.call, client, 'slow', {}, { timeout = 0.1 })
+print(err.type, err.message)                          -- ZMQError zmq_recv: Connection timed out
+
+-- Any number of fibers may share the client.
+local sums = {}
+for i = 1, 10 do
+    fiber.create(function() sums[i] = client:call('add', { i, i }) end)
+end
+fiber.sleep(0.1)
+print(#sums, sums[10])                                -- 10 20
+
+client:close()
+server:stop()
+```
+
 ## Changes from 0.1
 
 * Tarantool 3.8+, libzmq 4.3+; built only with tt v3 (`app.manifest.toml`):
@@ -231,7 +377,9 @@ push:send('hello')
   `send_multipart`/`recv_multipart` are new.
 * New: `zmq.poll`, `zmq.proxy`, `sock:monitor`, the CURVE and Z85 helpers;
   `zmq.proxy_thread`; contexts shared by name between the threads of the
-  process (the default context among them); application threads.
+  process (the default context among them); application threads; codecs
+  (`send_value`, `recv_value`, ...), `sock:messages()`, `sock:serve()` and
+  `zmq.rpc`.
 * `zmq.Message` (`msg_new`, `msg_send`, `msg_recv`) is removed.
 * `ctx:shutdown()` is `zmq_ctx_shutdown`; `ctx:term()` frees the context.
 * The linger of a socket applies to an explicit close only (`close()`,
@@ -248,8 +396,9 @@ push:send('hello')
 ## Performance
 
 `bench/` holds the benchmarks (`bench/run.sh <impl-dir>|native`), the same
-scenarios on bare libzmq (`bench/native.c`), and `bench/callcost.lua`, the
-cost of one send + recv against the best raw FFI loop. `bench/smoke.sh`
+scenarios on bare libzmq (`bench/native.c`), `bench/callcost.lua`, the
+cost of one send + recv against the best raw FFI loop, and `bench/rpc.lua`,
+calls of `zmq.rpc` by 1 and 100 fibers. `bench/smoke.sh`
 runs every scenario briefly against the module of `tt package build` (CI
 does).
 
@@ -267,11 +416,20 @@ libzmq: two threads); TCP ones two processes over loopback.
 | TCP PUSH/PULL, 1 KB | hangs (lost wake-up) | 0.44 M msg/s | 0.43 M msg/s |
 | send + recv, 16 B, no wait (`callcost.lua`) | | ~97 ns | ~96 ns raw FFI |
 | send + recv, 1 KB, no wait (`callcost.lua`) | | ~407 ns | ~434 ns raw FFI |
+| `zmq.rpc` call, inproc, 1 fiber (`rpc.lua`) | | 36 k calls/s, p50 21 us | |
+| `zmq.rpc` calls, inproc, 100 fibers, one client | | 89 k calls/s | |
+| `zmq.rpc` call, TCP, 1 fiber | | 6.3 k calls/s, p50 143 us | |
+| `zmq.rpc` calls, TCP, 100 fibers, one client | | 85 k calls/s | |
 
-The in-process and `callcost.lua` rows are of the current API; the TCP
-rows were measured before its rework, which left the hot path as it was.
+The in-process, `callcost.lua` and `rpc.lua` rows are of the current API;
+the other TCP rows were measured before its rework, which left the hot path
+as it was.
 TCP throughput varies run to run by 2x on this VM for both columns; the
 round trip is bound by the event loop: each hop is one `epoll_wait`.
+`rpc.lua` calls a method that returns its 16-byte argument, through one
+client, with the default 16 workers of the server; the TCP rows are two
+processes. One fiber's call takes about twice a bare DEALER/ROUTER round
+trip of fibers (~15 us inproc): msgpack, the reader fiber, the envelope.
 
 ### Between tx and an application thread
 
