@@ -153,6 +153,14 @@ struct zsock {
 	/** Of them, those with an interest not woken yet: notify() has work. */
 	int sleepers;
 	/**
+	 * ZMQ_EVENTS as notify() read it after the last tntzmq_recv(), 0 if
+	 * it did not: that read processed the commands that came after the
+	 * recv, the edge of ZMQ_FD of a message among them (see sock_wait).
+	 */
+	int seen;
+	/** The times a fiber slept in sock_wait, in a backoff: tests. */
+	double waits, backoffs;
+	/**
 	 * The zmq socket closed while fibers waited for its ZMQ_FD: closed
 	 * for real when the last of them returns from coio_wait, for the fd
 	 * stays theirs until then. s is NULL meanwhile.
@@ -360,6 +368,9 @@ lsock_meta(lua_State *L);
 
 ZMQ_HIDDEN int
 lsock_monitor(lua_State *L);
+
+ZMQ_HIDDEN int
+lsock_waits(lua_State *L);
 
 ZMQ_HIDDEN int
 lsock_bind(lua_State *L);

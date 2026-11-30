@@ -378,3 +378,74 @@ g.test_poll_shutdown_from_thread = function(cg)
         ctx:term(0)
     end)
 end
+
+-- Finding 4: a reader whose recv failed went to sleep without reading
+-- ZMQ_EVENTS ("checked"), but notify() after that recv may have read it,
+-- consuming the activate_read of a message that a producer in another
+-- thread sent right then: the reader slept on it, until its timeout. It
+-- needs a writer asleep on the same socket (or notify() reads nothing).
+-- A race of a few hundred nanoseconds: this runs it a few thousand times.
+g.test_recv_race_with_other_thread = function(cg)
+    cg.server:exec(function()
+        local zmq = require('zmq')
+        local fiber = require('fiber')
+        local clock = require('clock')
+        local ctx = zmq.context({ name = 'race', linger = 0 })
+        local d = assert(ctx:socket('dealer', { sndhwm = 1, rcvhwm = 100000 }))
+        local count = 5000
+        -- The producer: a DEALER in thread 2 that never reads (so that the
+        -- writer below stays asleep at the HWM) and sends with random gaps
+        -- of 0 to 40 us, spinning: a fiber.sleep is a millisecond at least.
+        _G.in_thread(2, [[
+            local zmq = require('zmq')
+            local fiber = require('fiber')
+            local clock = require('clock')
+            local ctx = zmq.context({ name = 'race' })
+            rawset(_G, 'test_ctx', { ctx })
+            local p = assert(ctx:socket('dealer', { bind = 'inproc://race', rcvhwm = 1 }))
+            local count = ...
+            rawset(_G, 'test_fibers', { fiber.create(function()
+                fiber.sleep(0.1)
+                for i = 1, count do
+                    assert(p:send(tostring(i), 5))
+                    local until_ = clock.monotonic() + math.random() * 40e-6
+                    while clock.monotonic() < until_ do end
+                end
+            end) })
+        ]], count)
+        assert(d:connect('inproc://race'))
+        -- Stops on its first failure: ECANCELED once cancelled.
+        local writer = fiber.create(function()
+            while d:send('w', 10) do end
+        end)
+        -- A lost wake-up costs the whole timeout of the recv: it gets the
+        -- message only when its timer wakes it.
+        -- No t.assert_* in the loop: each logs, which makes the reader
+        -- slower than the producer, and then it never waits.
+        local slow = 0
+        ---@type string?
+        local bad
+        for i = 1, count do
+            local t0 = clock.monotonic()
+            local m, err = d:recv(0.25)
+            -- The first one waits for the producer to start.
+            if i > 1 and clock.monotonic() - t0 > 0.2 then
+                slow = slow + 1
+            end
+            if m == nil then
+                -- Timed out: the producer has not sent it yet, or the
+                -- wake-up was lost; take it.
+                m, err = d:recv(5)
+            end
+            if m ~= tostring(i) then
+                bad = ('message %d: %s %s'):format(i, tostring(m), tostring(err))
+                break
+            end
+        end
+        writer:cancel()
+        local waits = require('zmq.lib').waits(rawget(d, 1))
+        t.assert_equals(bad, nil)
+        t.assert_equals(slow, 0, ('readers slept on a message (%d waits)'):format(waits))
+        ctx:term(0)
+    end)
+end

@@ -54,6 +54,7 @@ notify_slow(struct zsock *z)
 	/* ETERM and the like: let them all try and see it. */
 	if (rc != 0)
 		events = ZMQ_POLLIN | ZMQ_POLLOUT;
+	z->seen = events;
 	wake_ready(z, events);
 	errno = saved;
 }
@@ -75,7 +76,10 @@ notify_slow(struct zsock *z)
  * consistent when the fiber starts to wait: the next command signals it.
  * With @a checked the failed operation did that already (a recv processes
  * them all before it fails; a send only throttled): no ZMQ_EVENTS then,
- * which costs about a microsecond a wait.
+ * which costs about a microsecond a wait. But notify() after that recv
+ * may have read ZMQ_EVENTS, and processed a command that came between
+ * (a message from another thread): what it saw is z->seen, taken as
+ * the events of this wait.
  * An edge consumed later by a call of another fiber is passed on by
  * notify(). When the direction is ready already, the operation is tried
  * again at once the first time; when it fails once more (POLLOUT of a
@@ -91,7 +95,10 @@ sock_wait(struct zsock *z, double deadline, int interest, double *backoff,
 		return -1;
 	}
 	int events = 0;
-	if (!checked) {
+	if (checked) {
+		events = z->seen;
+		z->seen = 0;
+	} else {
 		size_t size = sizeof(events);
 		int rc;
 		RETRY_EINTR(rc, zmq_getsockopt(z->s, ZMQ_EVENTS, &events,
@@ -131,6 +138,9 @@ sock_wait(struct zsock *z, double deadline, int interest, double *backoff,
 	z->waiters = &w;
 	if (w.interest != 0)
 		z->sleepers++;
+	z->waits++;
+	if (ready)
+		z->backoffs++;
 	coio_wait(z->fd, COIO_READ, timeout);
 	if (w.prev != NULL)
 		w.prev->next = w.next;

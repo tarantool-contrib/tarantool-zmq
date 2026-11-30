@@ -198,6 +198,7 @@
 ---@field setopt fun(s: userdata, id: integer, type: string, value: integer|string): true|nil, integer?
 ---@field meta fun(s: userdata, property: string): string?
 ---@field monitor fun(s: userdata, endpoint: string?, events?: integer): true|nil, integer?
+---@field waits fun(s: userdata): number, number the times a fiber slept waiting on the socket, and of them in a backoff (tests)
 ---@field close fun(s: userdata, linger_ms?: integer): true
 ---@field is_closed fun(s: userdata): boolean
 ---@field version fun(): string

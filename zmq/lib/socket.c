@@ -211,6 +211,20 @@ lsock_meta(lua_State *L)
 }
 
 /**
+ * waits(socket) -> sleeps, backoffs: the times a fiber slept in sock_wait
+ * on it, and of them in a backoff. Internal, for the tests of the wait
+ * model.
+ */
+int
+lsock_waits(lua_State *L)
+{
+	struct zsock *z = check_obj(L, 1, SOCK_MT);
+	lua_pushnumber(L, z->waits);
+	lua_pushnumber(L, z->backoffs);
+	return 2;
+}
+
+/**
  * monitor(socket, endpoint | nil, events) -> true | nil, errno:
  * zmq_socket_monitor, a nil endpoint stops it.
  */

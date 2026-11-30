@@ -195,6 +195,7 @@ luaopen_zmq_lib(lua_State *L)
 		{ "setopt", lsock_setopt },
 		{ "meta", lsock_meta },
 		{ "monitor", lsock_monitor },
+		{ "waits", lsock_waits },
 		{ "close", lsock_close },
 		{ "is_closed", lsock_closed },
 		{ "version", lversion },

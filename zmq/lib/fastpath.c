@@ -39,6 +39,7 @@ tntzmq_recv(struct zsock *z)
 {
 	if (z->s == NULL)
 		return -ENOTSOCK;
+	z->seen = 0;
 	for (;;) {
 		int rc = zmq_msg_recv(&z->rmsg, z->s, ZMQ_DONTWAIT);
 		int err = zmq_errno();
