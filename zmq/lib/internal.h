@@ -101,6 +101,9 @@
 #define SOCK_MT "zmq.socket"
 #define PROXY_MT "zmq.proxy"
 
+/** The longest linger, seconds: its ms fit an int (lctx_new checks). */
+#define LINGER_MAX (INT_MAX / 1000)
+
 /* Wait forever: what TIMEOUT_INFINITY of Tarantool is, not in module.h. */
 #define TIMEOUT_INFINITY (365.0 * 86400 * 100)
 

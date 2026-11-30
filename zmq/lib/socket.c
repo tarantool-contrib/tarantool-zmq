@@ -21,12 +21,18 @@ lctx_socket(lua_State *L)
 	z->s = zmq_socket(c->ctx, type);
 	if (z->s == NULL)
 		return push_errno(L, zmq_errno());
-	/* See zsock.linger: 0 until a close that delivers. */
+	/* See zsock.linger: 0 until a close that delivers, or no socket. */
 	int zero = 0;
-	zmq_setsockopt(z->s, ZMQ_LINGER, &zero, sizeof(zero));
+	int rc;
+	RETRY_EINTR(rc, zmq_setsockopt(z->s, ZMQ_LINGER, &zero, sizeof(zero)));
+	if (rc != 0) {
+		int err = zmq_errno();
+		zmq_close(z->s);
+		z->s = NULL;
+		return push_errno(L, err);
+	}
 	z->linger = ctx_linger_ms(c);
 	size_t size = sizeof(z->fd);
-	int rc;
 	RETRY_EINTR(rc, zmq_getsockopt(z->s, ZMQ_FD, &z->fd, &size));
 	if (rc != 0) {
 		int err = zmq_errno();

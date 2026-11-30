@@ -407,6 +407,14 @@ proxy_thread_f(void *arg)
 	pthread_mutex_lock(&p->mutex);
 	int linger = p->close_linger;
 	pthread_mutex_unlock(&p->mutex);
+	/*
+	 * Ended by a failure (a shutdown, EHOSTUNREACH of a ROUTER_MANDATORY,
+	 * ...), not by a stop or a term: no explicit close, so no linger of
+	 * the user; with -1 and a queue that never goes, a later term would
+	 * wait for it forever.
+	 */
+	if (err != 0)
+		linger = 0;
 	close_with_linger(p->front, linger, p->front_linger);
 	close_with_linger(p->back, linger, p->back_linger);
 	close_with_linger(p->capture, linger, p->capture_linger);

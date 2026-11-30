@@ -96,7 +96,7 @@
 ---@field rcvmore? boolean read-only
 ---@field events? integer read-only
 ---@field type? integer read-only
----@field linger? number seconds, -1 forever: for an explicit close() or ctx:term() only, not after a shutdown of the context nor for a socket the GC collects (they drop the queue)
+---@field linger? number seconds, -1 forever: for an explicit close (close(), ctx:term(), proxy:stop()) only, taken at that call; a socket the GC collects, or closed after a shutdown of the context, drops its queue
 ---@field reconnect_ivl? number seconds, -1 never
 ---@field reconnect_ivl_max? number seconds
 ---@field backlog? integer

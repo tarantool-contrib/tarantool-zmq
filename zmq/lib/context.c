@@ -170,6 +170,10 @@ lctx_new(lua_State *L)
 	bool has_linger = !lua_isnoneornil(L, 3);
 	double linger = has_linger ? luaL_checknumber(L, 3) :
 			luaL_checknumber(L, 4);
+	/* NaN and the infinities fail both: they never reach an int. */
+	if (!(linger == -1 || (linger >= 0 && linger <= LINGER_MAX)))
+		return luaL_error(L, "zmq: linger must be -1 or a finite "
+				  "number >= 0");
 	char *name_copy = NULL;
 	if (name != NULL && (name_copy = strdup(name)) == NULL)
 		return luaL_error(L, "zmq: out of memory");
@@ -342,8 +346,7 @@ ctx_linger_ms(struct zctx *c)
 	pthread_mutex_unlock(&registry_mutex);
 	if (linger < 0)
 		return -1;
-	double ms = linger * 1000 + 0.5;
-	return ms > INT_MAX ? INT_MAX : (int)ms;
+	return (int)(linger * 1000 + 0.5);
 }
 
 /** linger(ctx) -> seconds: the linger of its new sockets. */

@@ -38,6 +38,8 @@ local FOREVER = 1 / 0
 -- says otherwise. That of libzmq, forever, makes ctx:term() wait forever
 -- for a peer that is gone.
 local DEFAULT_LINGER = 1
+-- The longest linger, seconds: its ms fit an int (LINGER_MAX of lib).
+local LINGER_MAX = math.floor(0x7fffffff / 1000)
 
 -- {{{ Errors and validation
 
@@ -115,7 +117,8 @@ local function to_ms(seconds)
     if seconds < 0 then
         return -1
     end
-    return math.floor(seconds * 1000 + 0.5)
+    -- An int of libzmq: longer is forever all the same.
+    return math.min(math.floor(seconds * 1000 + 0.5), 0x7fffffff)
 end
 
 ---The zmq.lib userdata of a wrapper table (socket, context, options): [1].
@@ -610,15 +613,18 @@ function Socket:connect(endpoint, timeout)
 end
 
 ---Close the socket; fibers waiting on it fail with ENOTSOCK. Its queued
----messages have `linger` seconds to go, else `opts.linger`; none once the
----context is shut down (it closes with linger 0 then). Only an explicit
----close or term delivers them: a socket the GC collects drops them.
+---messages have `linger` seconds to go, else `opts.linger`, taken now: 0
+---if the context is shut down by then; a shutdown after this call does not
+---change it, also while the zmq socket waits for the last waiting fiber to
+---leave before it closes (with -1, the last term may then wait without
+---bound). Only an explicit close or term delivers: a socket the GC
+---collects drops its queue.
 ---@param linger? number
 ---@return true
 function Socket:close(linger)
     local ud = sock_ud(self, 'socket:close([linger])')
     if linger ~= nil then
-        if type(linger) ~= 'number' then
+        if type(linger) ~= 'number' or linger ~= linger then
             usage_error(2, 'Usage: socket:close([linger]): linger must be a number')
         end
         return lib.close(ud, to_ms(linger))
@@ -851,14 +857,16 @@ end
 ---Close the sockets of this thread in the context and stop the proxy
 ---threads made of them, then let the context go: when no other thread
 ---uses it, wait (yielding) for the queued messages to go, at most `linger`
----seconds if given (else as the sockets have it: `opts.linger`; 0 once the
----context is shut down), and free it. A fiber
+---seconds if given (else as the sockets have it: `opts.linger`; 0 for a
+---socket that saw a shutdown of the context), and free it. `linger` is for
+---the sockets this call closes: one closed before keeps the linger its
+---close took, and the wait is for that too (without bound with -1). A fiber
 ---cancelled meanwhile completes the term, then raises FiberIsCancelled.
 ---@param linger? number
 ---@return true
 function Context:term(linger)
     local ud = ctx_ud(self, 'context:term([linger])')
-    if linger ~= nil and type(linger) ~= 'number' then
+    if linger ~= nil and (type(linger) ~= 'number' or linger ~= linger) then
         usage_error(2, 'Usage: context:term([linger]): linger must be a number')
     end
     if linger ~= nil then
@@ -871,9 +879,10 @@ function Context:term(linger)
 end
 
 ---zmq_ctx_shutdown: the waits on its sockets fail with ETERM, in every
----thread that uses the context, and their queues are dropped: they close
----with linger 0 from now on, whatever their linger. Its name is free from
----now on.
+---thread that uses the context, and a socket closed from now on closes
+---with linger 0, dropping its queue. A socket whose close (close(), term(),
+---proxy:stop()) took its linger before keeps it: the shutdown does not cut
+---that wait short. Its name is free from now on.
 ---@return true|nil ok
 ---@return zmq.Error? err
 function Context:shutdown()
@@ -904,8 +913,11 @@ local function context(opts)
     check_opts_table(opts, CONTEXT_USAGE)
     opts = opts or {}
     local linger, name = opts.linger, opts.name
-    if linger ~= nil and type(linger) ~= 'number' then
-        usage_error(2, 'Usage: %s: linger must be a number', CONTEXT_USAGE)
+    -- NaN and the infinities fail; lib.context checks again.
+    if linger ~= nil and (type(linger) ~= 'number' or not (linger == -1 or
+            (linger >= 0 and linger <= LINGER_MAX))) then
+        usage_error(2, 'Usage: %s: linger must be a number: -1 or finite >= 0',
+            CONTEXT_USAGE)
     end
     -- The registry of lib.c compares C strings: no NUL in a name.
     if name ~= nil and (type(name) ~= 'string' or name == '' or
@@ -1210,7 +1222,9 @@ end
 
 ---Stop the proxy and wait (yielding, never blocking the thread) until its
 ---thread ends; it closes the sockets with the linger each had when it was
----handed over (0 once the context is shut down). Fails with the error
+---handed over (0 if the context is shut down by then, or if the proxy
+---ended by itself on an error). A shutdown after the thread took the
+---linger does not change it. Fails with the error
 ---that ended the proxy before, if any (ETERM: the context was shut down),
 ---or ECANCELED: the proxy stops all the same, stop() again waits for it.
 ---@return true|nil ok

@@ -702,3 +702,73 @@ gl.test_proxy_ended_by_shutdown = function()
     t.assert_not_equals(took, nil, 'term() still waits')
     t.assert_lt(took, 1)
 end
+
+-- A proxy that ends by itself on an error (EHOSTUNREACH: a ROUTER with
+-- ROUTER_MANDATORY and a routing id it does not know), not by a stop or a
+-- term, closes every socket with 0: the queue of the other direction,
+-- stuck at a peer that never comes with linger -1, does not hold the last
+-- term.
+gl.test_proxy_ended_by_error = function()
+    local ctx = zmq.context({ linger = -1 })
+    local front_ep, peer_ep = helper.inproc('err-front'), helper.inproc('err-peer')
+    local front = assert(ctx:socket('router',
+        { bind = front_ep, router_mandatory = true }))
+    -- The backend deals its messages round-robin to the peer and to a
+    -- TCP endpoint that never answers: those queue for good.
+    local peer = assert(ctx:socket('router', { bind = peer_ep }))
+    local back = assert(ctx:socket('dealer',
+        { connect = { peer_ep, 'tcp://127.0.0.1:1' } }))
+    t.assert_equals(back.opts.linger, -1)
+    local proxy = assert(zmq.proxy_thread(front, back))
+    local client = assert(ctx:socket('dealer', { connect = front_ep }))
+    for i = 1, 10 do
+        assert(client:send('m' .. i, 1))
+    end
+    -- Routing id and data: two frames a message.
+    t.helpers.retrying({ timeout = 2 }, function()
+        t.assert_equals(proxy:stats().backend.messages_out, 20)
+    end)
+    local got = peer:recv_multipart(1)
+    t.assert_not_equals(got, nil)
+    ---@cast got -nil
+    t.assert_equals(#got, 3) -- the backend, the client, the data
+    -- To the frontend, a routing id it does not know (and data: alone,
+    -- a ROUTER drops it silently).
+    assert(peer:send_multipart({ got[1], 'nobody', 'data' }, 1))
+    t.helpers.retrying({ timeout = 2 }, function()
+        t.assert_not(proxy:is_running(), 'the proxy runs on')
+    end)
+    local ok, err = proxy:stop()
+    t.assert_equals(ok, nil)
+    ---@cast err -nil
+    t.assert_equals(err.code, errno.EHOSTUNREACH)
+    local took = helper.term_took(ctx, 0)
+    t.assert_not_equals(took, nil, 'term(0) still waits')
+    t.assert_lt(took, 1)
+end
+
+-- The linger of a context: -1 or finite >= 0, checked in Lua and in C
+-- (NaN or an infinity would reach an int).
+gl.test_context_linger_checked = function()
+    local lib = require('zmq.lib') --[[@as zmq.lib]]
+    for _, bad in ipairs({ 0 / 0, math.huge, -math.huge, -2, -0.5, 1e10 }) do
+        t.assert_error_msg_contains('linger must be a number',
+            zmq.context, { linger = bad })
+        t.assert_error_msg_contains('linger must be -1 or a finite number',
+            lib.context, nil, nil, bad, 1)
+        t.assert_error_msg_contains('linger must be -1 or a finite number',
+            lib.context, nil, nil, nil, bad)
+    end
+    for _, good in ipairs({ -1, 0, 2.5 }) do
+        local ctx = zmq.context({ linger = good })
+        local s = assert(ctx:socket('pair', { linger = 0 }))
+        t.assert_equals(s.opts.linger, 0)
+        t.assert_equals(assert(ctx:socket('pair')).opts.linger, good)
+        ctx:term(0)
+    end
+    local ctx = zmq.context()
+    local s = assert(ctx:socket('pair'))
+    t.assert_error_msg_contains('linger must be a number', s.close, s, 0 / 0)
+    t.assert_error_msg_contains('linger must be a number', ctx.term, ctx, 0 / 0)
+    ctx:term(0)
+end
