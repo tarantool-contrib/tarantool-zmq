@@ -148,13 +148,15 @@ forward(struct zproxy *p, struct pcap *cap, struct pdir *d, const char **op,
 	int sent = 0, msgs = 0;
 	*refused = false;
 	for (;;) {
+		/*
+		 * A stop takes effect before the next frame, abandoning a
+		 * message in the middle (the loop looks at it then).
+		 */
+		if (__atomic_load_n(&p->stop, __ATOMIC_ACQUIRE))
+			break;
 		if (!d->pending && !d->in_msg) {
-			/*
-			 * Between messages: a stop takes effect here (the loop
-			 * looks at it), a pause too, and the burst ends.
-			 */
+			/* Between messages: a pause, and the burst ends. */
 			if (msgs >= BURST ||
-			    __atomic_load_n(&p->stop, __ATOMIC_ACQUIRE) ||
 			    __atomic_load_n(&p->paused, __ATOMIC_RELAXED))
 				break;
 			int ev = events_of(d->dst);
@@ -465,6 +467,10 @@ proxy_request_stop(struct zproxy *p)
 {
 	p->stopping = true;
 	__atomic_store_n(&p->stop, 1, __ATOMIC_RELEASE);
+	/* What was forwarded when the flag was set, for the tests. */
+	for (int i = 0; i < PS_COUNT; i++)
+		p->stats_at_stop[i] = __atomic_load_n(&p->stats[i],
+						      __ATOMIC_RELAXED);
 	write_byte(p->wake_pipe[1]);
 }
 
@@ -714,9 +720,24 @@ lproxy_test_delay(lua_State *L)
 {
 	struct zproxy *p = check_proxy(L, 1);
 	double delay = luaL_checknumber(L, 2);
+	if (!(delay >= 0 && delay <= 10))
+		return luaL_error(L, "zmq: proxy_test_delay: 0 to 10 seconds");
 	__atomic_store_n(&p->exit_delay_ms, (int)(delay * 1000),
 			 __ATOMIC_RELAXED);
 	return 0;
+}
+
+/**
+ * test_stats_at_stop(proxy) -> the PS_* counters as they were when the
+ * stop flag was set, in the order of stats(). Internal, for the tests.
+ */
+int
+lproxy_test_stats_at_stop(lua_State *L)
+{
+	struct zproxy *p = check_proxy(L, 1);
+	for (int i = 0; i < PS_COUNT; i++)
+		lua_pushnumber(L, (double)p->stats_at_stop[i]);
+	return PS_COUNT;
 }
 
 int

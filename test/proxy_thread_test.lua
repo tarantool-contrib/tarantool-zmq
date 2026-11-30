@@ -1,6 +1,7 @@
 local t = require('luatest')
 local fiber = require('fiber')
 local errno = require('errno')
+local lib = require('zmq.lib') --[[@as zmq.lib]]
 
 local helper = require('test.helper')
 local zmq = helper.zmq
@@ -466,7 +467,7 @@ end
 -- held back 0.2 s here: another fiber must run meanwhile.
 g.test_cancelled_term_yields = function()
     local clock = require('clock')
-    local lib = require('zmq.lib') --[[@as zmq.lib]]
+
     local ctx = zmq.context({ linger = 0 })
     local proxy = pipeline(ctx)
     lib.proxy_test_delay(rawget(proxy, 1) --[[@as userdata]], 0.2)
@@ -515,13 +516,47 @@ g.test_stop_between_messages = function(cg)
         t.helpers.retrying({ timeout = 2, delay = 0.001 }, function()
             t.assert_gt(proxy:stats().backend.messages_out, 10000)
         end)
-        local before = proxy:stats().backend.messages_out
         assert(proxy:stop())
         local after = proxy:stats().backend.messages_out
-        t.assert_lt(before, 200000, 'the stream ended before the stop')
-        t.assert_lt(after - before, 200,
-            ('%d messages forwarded after the stop'):format(after - before))
+        -- Counted when the stop flag was set, in the stop() itself: the
+        -- thread may have run on between a snapshot taken in Lua and it.
+        local at_stop = select(7, lib.proxy_test_stats_at_stop(
+            rawget(proxy, 1) --[[@as userdata]]))
+        t.assert_lt(at_stop, 200000, 'the stream ended before the stop')
+        t.assert_le(after - at_stop, 1,
+            ('%d frames forwarded after the stop'):format(after - at_stop))
         producer:close()
         consumer:close()
     end
+end
+
+-- Review 4: a stop in the middle of a long multipart message abandons it,
+-- at the next frame; the consumer never sees a part of it.
+g.test_stop_in_a_message = function(cg)
+    local fe, be = helper.inproc('stop-msg-fe'), helper.inproc('stop-msg-be')
+    local front = assert(cg.ctx:socket('pull', { bind = fe }))
+    local back = assert(cg.ctx:socket('push', { bind = be }))
+    local producer = assert(cg.ctx:socket('push', { connect = fe }))
+    local consumer = assert(cg.ctx:socket('pull', { connect = be }))
+    local parts = {}
+    for i = 1, 100000 do
+        parts[i] = 'x'
+    end
+    assert(producer:send_multipart(parts, 0))
+    local proxy = assert(zmq.proxy_thread(front, back))
+    t.helpers.retrying({ timeout = 2, delay = 0.001 }, function()
+        t.assert_gt(proxy:stats().backend.messages_out, 1000)
+    end)
+    assert(proxy:stop())
+    local after = proxy:stats().backend.messages_out
+    local at_stop = select(7, lib.proxy_test_stats_at_stop(
+        rawget(proxy, 1) --[[@as userdata]]))
+    t.assert_lt(at_stop, 100000, 'the message ended before the stop')
+    t.assert_le(after - at_stop, 1,
+        ('%d frames forwarded after the stop'):format(after - at_stop))
+    local got, err = consumer:recv(0.1)
+    t.assert_equals(got, nil, 'no part of the abandoned message arrives')
+    t.assert_equals(err.code, errno.ETIMEDOUT)
+    producer:close()
+    consumer:close()
 end

@@ -190,6 +190,8 @@ struct zproxy {
 	int exit_delay_ms;
 	/** Atomic: the counters, PS_*. */
 	uint64_t stats[PS_COUNT];
+	/** The counters when the stop flag was set (tests). */
+	uint64_t stats_at_stop[PS_COUNT];
 	pthread_mutex_t mutex;
 	/**
 	 * Under mutex: the thread ended (and let its reference to the
@@ -439,6 +441,9 @@ lproxy_is_running(lua_State *L);
 
 ZMQ_HIDDEN int
 lproxy_test_delay(lua_State *L);
+
+ZMQ_HIDDEN int
+lproxy_test_stats_at_stop(lua_State *L);
 
 /* crypto.c */
 

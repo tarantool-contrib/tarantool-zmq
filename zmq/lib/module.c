@@ -186,6 +186,7 @@ luaopen_zmq_lib(lua_State *L)
 		{ "proxy_stop", lproxy_stop },
 		{ "proxy_is_running", lproxy_is_running },
 		{ "proxy_test_delay", lproxy_test_delay },
+		{ "proxy_test_stats_at_stop", lproxy_test_stats_at_stop },
 		{ "unique", lunique },
 		{ "bind", lsock_bind },
 		{ "connect", lsock_connect },
