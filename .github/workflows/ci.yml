@@ -472,7 +472,8 @@ jobs:
             if cmake -S vendor -B "$dir" "${flags[@]}" > "$dir.log" 2>&1; then
               echo "::error::vendor/CMakeLists.txt took $args"; exit 1
             fi
-            grep -q 'for the machine it runs on alone' "$dir.log" ||
+            # CMake wraps the message: join its lines before the search.
+          tr -s ' \n' ' ' < "$dir.log" | grep -q 'for the machine it runs on alone' ||
               { cat "$dir.log"; exit 1; }
           done
 
