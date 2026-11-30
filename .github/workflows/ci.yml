@@ -290,14 +290,14 @@ jobs:
 
   # ASan and UBSan in the module. Tarantool is not instrumented, so the ASan
   # runtime is preloaded into it; the UBSan one comes in with the module,
-  # which links it. Nor is the libzmq linked in (vendor/CMakeLists.txt
-  # leaves CFLAGS out of it), as the libzmq of the system was not.
+  # which links it. The product system: the module of the default one is
+  # static = true, which the shared runtimes of the sanitizers fail; libzmq
+  # is not instrumented in either.
   sanitizers:
     needs: tt
     runs-on: ubuntu-latest
     timeout-minutes: 20
     env:
-      # Job-wide: tt test builds the package again, with the CFLAGS it has.
       CFLAGS: -fsanitize=address,undefined -fno-omit-frame-pointer -g
       LDFLAGS: -fsanitize=address,undefined
       # use_sigaltstack=0: with ASan's alternate signal stacks, the exit of
@@ -307,7 +307,6 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         with:
-          submodules: true
           persist-credentials: false
 
       - uses: actions/download-artifact@v8
@@ -323,28 +322,28 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            build-essential pkg-config cmake ccache
-
-      - uses: ./.github/actions/libzmq-cache
+            build-essential pkg-config libzmq3-dev cmake
 
       - name: Install Tarantool 3.9
         run: tt binary install tarantool 3.9 --yes
 
       - name: Build
         run: |
-          tt package build
+          tt package build --product system
           # The module must be instrumented, or the run proves nothing.
           find .rocks/lib -path '*/zmq/*.so' -print -exec ldd {} \; |
             tee "$RUNNER_TEMP/ldd.txt"
           grep -q libasan "$RUNNER_TEMP/ldd.txt"
 
-      # --no-capture: luatest captures stderr into a pipe its own process
-      # reads, so a sanitizer report, written as the process aborts, is lost.
+      # tt test would build the default product: the suite runs by the
+      # luatest of .rocks. --no-capture: luatest captures stderr into a pipe
+      # its own process reads, so a sanitizer report, written as the process
+      # aborts, is lost.
       - name: Test
         run: |
           libasan=$(gcc -print-file-name=libasan.so)
           test -e "$libasan"
-          LD_PRELOAD=$libasan tt test -- --no-capture
+          LD_PRELOAD=$libasan .rocks/bin/luatest --no-capture
 
   # The module builds without warnings with gcc and clang, against the
   # vendored libzmq and the system one. -O2 -g stay: setting CFLAGS drops
