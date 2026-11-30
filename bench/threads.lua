@@ -32,14 +32,18 @@ in_thread([[ rawset(_G, 'bench_ctx', zmq.context({ name = 'bench', linger = 0 })
 ---The thread pushes `count` messages; tx receives them.
 local function rate(endpoint)
     local pull = assert(ctx:socket('pull', { bind = endpoint }))
+    -- The PUSH stays open until tx has every message: libzmq 4.3.5 loses
+    -- the last ones over ipc:// now and then (some 5% of runs of 20000)
+    -- when the PUSH is closed right after its sends, whatever its linger;
+    -- so does bare libzmq.
     in_thread([[
         local endpoint, count, size = ...
         local push = assert(rawget(_G, 'bench_ctx'):socket('push',
             { connect = endpoint }))
+        rawset(_G, 'bench_push', push)
         local payload = string.rep('x', size)
         fiber.create(function()
             for _ = 1, count do assert(push:send(payload)) end
-            push:close(5)
         end)
     ]], endpoint, count, size)
     assert(pull:recv(10))
@@ -48,6 +52,7 @@ local function rate(endpoint)
         assert(pull:recv(10))
     end
     local wall = clock.monotonic() - t0
+    in_thread([[ rawget(_G, 'bench_push'):close() ]])
     pull:close()
     return (count - 1) / wall
 end
