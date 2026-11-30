@@ -139,11 +139,14 @@ endif()
 file(MAKE_DIRECTORY "${sodium_trees}")
 file(WRITE "${sodium_mark}" "The libsodium trees of vendor/CMakeLists.txt of tarantool-zmq.\n")
 set(sodium_prefix "${sodium_trees}/${sodium_id}")
-# The trees of other ids, named as this file names them, alone.
+# The trees of other ids, named as this file names them, alone: at least
+# 12 hex digits (describe --abbrev=12, or src- and 12 of a SHA-256), and
+# -dirty. CMake regexes have no {n} counts: the 12 are spelled out.
+string(REPEAT "[0-9a-f]" 12 sodium_hex12)
 file(GLOB sodium_old LIST_DIRECTORIES true RELATIVE "${sodium_trees}" "${sodium_trees}/*")
 foreach(name ${sodium_old})
   if(NOT name STREQUAL sodium_id
-     AND name MATCHES "^(src-)?[0-9a-f]+(-dirty)?$"
+     AND name MATCHES "^(src-)?${sodium_hex12}[0-9a-f]*(-dirty)?$"
      AND IS_DIRECTORY "${sodium_trees}/${name}")
     file(REMOVE_RECURSE "${sodium_trees}/${name}")
   endif()
