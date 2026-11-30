@@ -103,7 +103,7 @@ for projects that depend on the rock.
 | `sock.opts.<name>` | socket options by the lower-case name of the `ZMQ_` constant: `sock.opts.sndhwm = 1000`, `sock.opts.linger = 0.5`, `sock.opts.last_endpoint` |
 | `sock:close([linger])`, `sock:is_closed()` | fibers waiting on the socket get ENOTSOCK |
 | `sock:monitor([events])` | a monitor of the connections of the socket: `mon:recv([timeout])` gives `{event = 'connected', value = fd, endpoint = ...}`; `mon:close()` |
-| `zmq.poll(sockets[, timeout])` | waits until any of the sockets has a message to receive: the array of those that have one, empty on timeout |
+| `zmq.poll(sockets[, timeout])` | waits until any of the sockets has a message to receive: the array of those that have one, empty on timeout; `nil, err` when a socket fails (ETERM: its context is shut down) |
 | `zmq.proxy(frontend, backend[, capture])` | forwards messages both ways (copies to `capture`) in the calling fiber until a socket fails: run it in a fiber of its own |
 | `zmq.proxy_thread(frontend, backend[, capture])` | the same in a native thread of its own (`zmq_proxy_steerable`): a `zmq.ProxyThread`. The sockets, of one context, are handed over to it: their objects are closed |
 | `proxy:pause()`, `proxy:resume()`, `proxy:stats()`, `proxy:stop()`, `proxy:is_running()` | `stats()`: `{frontend = {messages_in =, bytes_in =, messages_out =, bytes_out =}, backend = {...}}`; `stop()` waits, yielding, for the thread to end, and fails with the error that ended the proxy before, if any (ETERM: the context was shut down). A proxy that is garbage-collected stops |

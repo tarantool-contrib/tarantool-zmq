@@ -340,3 +340,41 @@ g.test_proxy_thread_in_thread = function(cg)
         ctx:term(0)
     end)
 end
+
+-- Review of e1f02b8, finding 1, across threads: a thread shuts down the
+-- context that a poll() of tx waits on; the poll used to spin in the cord
+-- of tx until its deadline (and the eval could not even return meanwhile).
+g.test_poll_shutdown_from_thread = function(cg)
+    cg.server:exec(function()
+        local zmq = require('zmq')
+        local fiber = require('fiber')
+        local clock = require('clock')
+        local ctx = zmq.context({ name = 'poll-shut', linger = 0 })
+        local a = assert(ctx:socket('pull', { bind = 'inproc://poll-shut-a' }))
+        local b = assert(ctx:socket('pull', { bind = 'inproc://poll-shut-b' }))
+        for n = 1, 2 do
+            local set = n == 1 and { a } or { a, b }
+            local result = fiber.channel(1)
+            fiber.create(function() result:put({ zmq.poll(set, 1.5) }) end)
+            fiber.yield()
+            local t0 = clock.monotonic()
+            _G.in_thread(1, [[
+                local zmq = require('zmq')
+                local ctx = zmq.context({ name = 'poll-shut' })
+                ctx:shutdown()
+                ctx:term(0)
+            ]])
+            local r = result:get(3)
+            t.assert_lt(clock.monotonic() - t0, 1, 'poll spun until its deadline')
+            t.assert_equals(r[1], nil)
+            t.assert_equals(r[2].code, 156384765) -- ETERM
+            t.assert_equals(r[2].op, 'zmq_poll')
+            -- A new context of the name for the second round.
+            ctx:term(0)
+            ctx = zmq.context({ name = 'poll-shut', linger = 0 })
+            a = assert(ctx:socket('pull', { bind = 'inproc://poll-shut-a' }))
+            b = assert(ctx:socket('pull', { bind = 'inproc://poll-shut-b' }))
+        end
+        ctx:term(0)
+    end)
+end

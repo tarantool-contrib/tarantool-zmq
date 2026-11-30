@@ -197,3 +197,48 @@ g.test_close_with_cancelled_waiter = function()
     fiber.create(function() done:put(ctx:term(0)) end)
     t.assert_equals(done:get(2), true)
 end
+
+-- Review of e1f02b8, finding 1: poll() on sockets of a shut down context
+-- spun in the cord until its deadline (readable() took ETERM for "not
+-- readable", the wait failed at once with ETERM and poll() went round).
+-- It fails at once with the error now.
+g.test_poll_after_shutdown = function()
+    local ctx = zmq.context({ linger = 0 })
+    local a = assert(ctx:socket('pull', { bind = helper.inproc('shut-a') }))
+    local b = assert(ctx:socket('pull', { bind = helper.inproc('shut-b') }))
+    ctx:shutdown()
+    for _, set in ipairs({ { a }, { a, b } }) do
+        local ready, err
+        local cpu, wall = cpu_of(function()
+            ready, err = zmq.poll(set, 0.5)
+        end)
+        t.assert_equals(ready, nil, 'poll ignored ETERM')
+        helper.assert_zmq_error(err, 'zmq_poll', helper.ETERM)
+        t.assert_lt(wall, 0.1)
+        t.assert_lt(cpu, 0.1)
+    end
+    ctx:term(0)
+end
+
+-- The same when the context is shut down while poll() waits.
+g.test_poll_shutdown_while_waiting = function()
+    for _, n in ipairs({ 1, 2 }) do
+        local ctx = zmq.context({ linger = 0 })
+        local set = {}
+        for i = 1, n do
+            set[i] = assert(ctx:socket('pull', { bind = helper.inproc('shut-w') }))
+        end
+        local result = fiber.channel(1)
+        fiber.create(function()
+            result:put({ zmq.poll(set, 1) })
+        end)
+        fiber.yield()
+        ctx:shutdown()
+        local t0 = clock.monotonic()
+        local r = result:get(2)
+        t.assert_lt(clock.monotonic() - t0, 0.5, 'poll spun until its deadline')
+        t.assert_equals(r[1], nil)
+        helper.assert_zmq_error(r[2], 'zmq_poll', helper.ETERM)
+        ctx:term(0)
+    end
+end

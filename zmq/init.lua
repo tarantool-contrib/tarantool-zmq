@@ -29,8 +29,8 @@ local CONTEXT_OPTIONS = lib.context_options
 local SOCKET_TYPES = lib.socket_types
 local MONITOR_EVENTS = lib.monitor_events
 
-local EAGAIN, ENOTSOCK, ETIMEDOUT, EINVAL =
-    errno.EAGAIN, errno.ENOTSOCK, errno.ETIMEDOUT, errno.EINVAL
+local EAGAIN, ENOTSOCK, ETIMEDOUT, EINVAL, ECANCELED =
+    errno.EAGAIN, errno.ENOTSOCK, errno.ETIMEDOUT, errno.EINVAL, errno.ECANCELED
 
 local FOREVER = 1 / 0
 
@@ -959,12 +959,15 @@ end
 
 local EVENTS = SOCKET_OPTIONS.events
 
+---Whether the socket has a message to receive; nil and the errno when
+---ZMQ_EVENTS fails (ETERM: the context is shut down).
 ---@param sock zmq.Socket
----@return boolean
+---@return boolean|nil readable
+---@return integer? code
 local function readable(sock)
-    local ev = lib.getopt(ud_of(sock), EVENTS.id, EVENTS.type)
+    local ev, code = lib.getopt(ud_of(sock), EVENTS.id, EVENTS.type)
     if ev == nil then
-        return false
+        return nil, code
     end
     return bit.band(ev --[[@as integer]], POLLIN) ~= 0 -- an int option
 end
@@ -981,15 +984,21 @@ local POLL_USAGE = 'zmq.poll(sockets[, timeout])'
 ---(notify() in lib/wait.c). The waiters always end by the deadline (sock_wait
 ---in lib/wait.c), or by cancellation, which this function does to those left
 ---in any case, its own cancellation included.
+---Returns the errno of a wait that failed otherwise (ETERM), if any.
 ---@param sockets zmq.Socket[]
 ---@param deadline number
+---@return integer? code
 local function wait_any(sockets, deadline)
     local cond = fiber.cond()
     local waiters = {}
+    local failure
     for i, s in ipairs(sockets) do
         waiters[i] = fiber.new(function()
             -- Raises when the socket is closed: poll() then raises too.
-            pcall(c_wait, ud_of(s), deadline, POLLIN, 0)
+            local ok, wok, code = pcall(c_wait, ud_of(s), deadline, POLLIN, 0)
+            if ok and not wok and code ~= ETIMEDOUT and code ~= ECANCELED then
+                failure = failure or code
+            end
             cond:signal()
         end)
     end
@@ -1005,13 +1014,16 @@ local function wait_any(sockets, deadline)
     if not ok then
         error(err, 0)
     end
+    return failure --[[@as integer?]]
 end
 
 ---Wait until any of `sockets` has a message to receive, at most `timeout`
----seconds: the array of those that have one, empty on timeout.
+---seconds: the array of those that have one, empty on timeout; nil and
+---the error when a socket fails (ETERM: its context is shut down).
 ---@param sockets zmq.Socket[]
 ---@param timeout? number
----@return zmq.Socket[]
+---@return zmq.Socket[]|nil ready
+---@return zmq.Error? err
 local function poll(sockets, timeout)
     if type(sockets) ~= 'table' or #sockets == 0 then
         usage_error(2, 'Usage: %s: sockets must be a non-empty array', POLL_USAGE)
@@ -1026,23 +1038,36 @@ local function poll(sockets, timeout)
     while true do
         local ready = {}
         for _, s in ipairs(sockets) do
-            if readable(s) then
+            local yes, code = readable(s)
+            if yes == nil then
+                return fail('zmq_poll', code)
+            end
+            if yes then
                 ready[#ready + 1] = s
             end
         end
         if #ready > 0 or clock.monotonic() >= deadline then
             return ready
         end
+        -- A failure of the wait other than these is returned: going round
+        -- would not yield (the wait fails at once again).
+        local code
         if #sockets == 1 then
             -- readable() was the call into the socket right before: the
             -- fiber can wait for ZMQ_FD itself.
-            local ok, code = c_wait(ud_of(sockets[1] --[[@as zmq.Socket]]),
+            local ok
+            ok, code = c_wait(ud_of(sockets[1] --[[@as zmq.Socket]]),
                 deadline, POLLIN, 0)
-            if not ok and code == ENOTSOCK then
+            if ok or code == ETIMEDOUT or code == ECANCELED then
+                code = nil
+            elseif code == ENOTSOCK then
                 error('zmq: socket is closed', 2)
             end
         else
-            wait_any(sockets, deadline)
+            code = wait_any(sockets, deadline)
+        end
+        if code ~= nil then
+            return fail('zmq_poll', code)
         end
         -- c_wait() fails at once in a cancelled fiber: do not spin.
         fiber.testcancel()
@@ -1065,7 +1090,11 @@ local function proxy(frontend, backend, capture)
     end
     local pair = { frontend, backend }
     while true do
-        for _, s in ipairs(poll(pair)) do
+        local ready, perr = poll(pair)
+        if ready == nil then
+            return nil, perr --[[@as zmq.Error]]
+        end
+        for _, s in ipairs(ready) do
             local other = s == frontend and backend or frontend
             local parts, err = s:recv_multipart(0)
             if parts ~= nil then
