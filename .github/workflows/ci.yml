@@ -397,6 +397,48 @@ jobs:
       - name: Build the system product
         run: tt package build --product system
 
+  # The vendored build with CMake 3.15, the oldest vendor/CMakeLists.txt and
+  # tt take, from PyPI: its commands are those of 3.15, and libzmq, which
+  # asks for the policies of 2.8.12, still compiles with hidden visibility
+  # (CMP0063), which CMake 4 gives it anyway.
+  cmake-minimum:
+    needs: tt
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          submodules: true
+          persist-credentials: false
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: tt-${{ runner.os }}-${{ runner.arch }}
+          path: ${{ runner.temp }}/tt
+      - name: Set up tt
+        run: |
+          chmod +x "$RUNNER_TEMP/tt/tt"
+          echo "$RUNNER_TEMP/tt" >> "$GITHUB_PATH"
+
+      - name: Install CMake 3.15
+        run: |
+          python3 -m venv "$RUNNER_TEMP/cmake"
+          "$RUNNER_TEMP/cmake/bin/pip" install --quiet 'cmake==3.15.3'
+          echo "$RUNNER_TEMP/cmake/bin" >> "$GITHUB_PATH"
+
+      - name: Install Tarantool 3.9
+        run: tt binary install tarantool 3.9 --yes
+
+      - name: Build
+        run: |
+          cmake --version | head -n 1
+          tt package build
+          grep -q -- -fvisibility=hidden \
+            _build/component/libzmq/libzmq/CMakeFiles/objects.dir/flags.make
+
+      - name: Test
+        run: tt test
+
   # The suite 20 times over in one process, each group's tests in a random
   # order; the seed is printed for a rerun with --shuffle group:<seed>.
   flaky:
@@ -441,7 +483,7 @@ jobs:
   # builds.
   pack:
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
-    needs: [tt, test, macos, sanitizers, warnings, flaky]
+    needs: [tt, test, macos, sanitizers, warnings, cmake-minimum, flaky]
     runs-on: ubuntu-latest
     container: ubuntu:22.04
     timeout-minutes: 30

@@ -28,6 +28,12 @@ set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 set(CMAKE_C_VISIBILITY_PRESET hidden)
 set(CMAKE_CXX_VISIBILITY_PRESET hidden)
 set(CMAKE_VISIBILITY_INLINES_HIDDEN ON)
+# For the static library of libzmq too: its cmake_minimum_required(2.8.12)
+# leaves CMP0063 (CMake 3.3) unset, and the OLD behaviour of it ignores the
+# visibility presets for static and object libraries. CMake 4 sets the
+# policies of 3.5 for libzmq (CMAKE_POLICY_VERSION_MINIMUM below); CMake 3
+# does not, and without this compiled libzmq with default visibility.
+set(CMAKE_POLICY_DEFAULT_CMP0063 NEW)
 # The module is linked with --gc-sections: what it does not reach of
 # libzmq is left out.
 if(NOT APPLE)
@@ -110,7 +116,11 @@ foreach(target objects libzmq-static)
 endforeach()
 
 # lib/libzmq.a: the library of libzmq-static, or, with LTO, one object of
-# all of it, optimized as a whole.
+# all of it, optimized as a whole. The commands are those of CMake 3.15, the
+# minimum (-E remove, not -E rm of 3.17). One partition: the balanced
+# partitioning of GCC 11 (Ubuntu 22.04) fails the incremental link of the
+# hidden symbols of libzmq with an internal compiler error
+# (add_symbol_to_partition_1); libzmq is small enough for one.
 set(zmq_archive "${CMAKE_BINARY_DIR}/lib/libzmq.a")
 if(ZMQ_VENDOR_LTO)
   set(zmq_object "${CMAKE_BINARY_DIR}/lib/zmq-lto.o")
@@ -118,9 +128,9 @@ if(ZMQ_VENDOR_LTO)
     OUTPUT "${zmq_archive}"
     COMMAND "${CMAKE_COMMAND}" -E make_directory "${CMAKE_BINARY_DIR}/lib"
     COMMAND "${CMAKE_CXX_COMPILER}" -r -nostdlib -fPIC -O3 -flto=auto
-            -flinker-output=nolto-rel -o "${zmq_object}"
+            -flto-partition=one -flinker-output=nolto-rel -o "${zmq_object}"
             -Wl,--whole-archive "$<TARGET_FILE:libzmq-static>" -Wl,--no-whole-archive
-    COMMAND "${CMAKE_COMMAND}" -E rm -f "${zmq_archive}"
+    COMMAND "${CMAKE_COMMAND}" -E remove -f "${zmq_archive}"
     COMMAND "${CMAKE_AR}" qc "${zmq_archive}" "${zmq_object}"
     COMMAND "${CMAKE_RANLIB}" "${zmq_archive}"
     DEPENDS libzmq-static
