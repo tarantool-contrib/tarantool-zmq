@@ -1,7 +1,20 @@
 local t = require('luatest')
 local zmq = require('zmq')
 
-local helper = { zmq = zmq }
+---@class test.helper
+---@field ETERM integer ETERM of libzmq (ZMQ_HAUSNUMERO + 53): not an errno of the system
+local helper = {
+    zmq = zmq,
+    ETERM = 156384765,
+}
+
+---What the threads of the process share of a context (zmq.lib, internal).
+---@param ctx zmq.Context
+---@return {name: string?, refs: integer, shut_down: boolean}
+function helper.ctx_info(ctx)
+    local lib = require('zmq.lib') --[[@as zmq.lib]]
+    return assert(lib.ctx_info(rawget(ctx, 1) --[[@as userdata]]))
+end
 
 local seq = 0
 

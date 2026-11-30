@@ -64,6 +64,19 @@
 
 ---@class zmq.ContextOpts: zmq.ContextOptions
 ---@field linger? number the linger of its new sockets, seconds; 1 by default, -1 forever
+---@field name? string the context of this name, shared by every thread of the process
+
+---The counters of one side of a proxy.
+---@class zmq.ProxySideStats
+---@field messages_in number frames received
+---@field bytes_in number
+---@field messages_out number frames sent
+---@field bytes_out number
+
+---ProxyThread:stats().
+---@class zmq.ProxyStats
+---@field frontend zmq.ProxySideStats
+---@field backend zmq.ProxySideStats
 
 ---Socket options, by the name of the ZMQ_ constant in lower case:
 ---`socket.opts.sndhwm = 1000`, `socket.opts.last_endpoint`. Intervals are
@@ -150,6 +163,7 @@
 
 ---@class zmq.Context
 ---@field opts zmq.ContextOptions
+---@field name string? the name of a shared context
 
 ---@class zmq.OptionDef
 ---@field id integer
@@ -160,18 +174,26 @@
 ---The C core: functions of contexts and sockets that take the userdata
 ---(or its wrapper table), and return nil and the errno on failure.
 ---@class zmq.lib
----@field context fun(): userdata|nil, integer?
+---@field context fun(name: string?, settings: integer[], linger: number?, default_linger: number): userdata|nil, integer?, integer?
 ---@field ctx_socket fun(ctx: userdata, type: integer): userdata|nil, integer?
 ---@field ctx_term fun(ctx: userdata, linger_ms?: integer): true
 ---@field ctx_shutdown fun(ctx: userdata): true|nil, integer?
 ---@field ctx_is_closed fun(ctx: userdata): boolean
 ---@field ctx_get fun(ctx: userdata, id: integer): integer|nil, integer?
 ---@field ctx_set fun(ctx: userdata, id: integer, value: integer|string): true|nil, integer?
+---@field ctx_info fun(ctx: userdata): {name: string?, refs: integer, shut_down: boolean}?
+---@field ctx_linger fun(ctx: userdata): number
+---@field proxy fun(frontend: userdata, backend: userdata, capture: userdata?): userdata|nil, integer?
+---@field proxy_command fun(p: userdata, command: "pause"|"resume"): true|nil, integer?
+---@field proxy_stats fun(p: userdata): number?, number|integer?, number?, number?, number?, number?, number?, number?
+---@field proxy_stop fun(p: userdata): true|nil, integer?
+---@field proxy_is_running fun(p: userdata): boolean
+---@field unique fun(): integer
 ---@field bind fun(s: userdata, endpoint: string): true|nil, integer?
 ---@field connect fun(s: userdata, endpoint: string): true|nil, integer?
 ---@field unbind fun(s: userdata, endpoint: string): true|nil, integer?
 ---@field disconnect fun(s: userdata, endpoint: string): true|nil, integer?
----@field wait fun(s: userdata, deadline: number): true|nil, integer?
+---@field wait fun(s: userdata, deadline: number, interest: 1|2, backoff: number, checked?: boolean): true|nil, number|integer
 ---@field getopt fun(s: userdata, id: integer, type: string): integer|string|nil, integer?
 ---@field setopt fun(s: userdata, id: integer, type: string, value: integer|string): true|nil, integer?
 ---@field meta fun(s: userdata, property: string): string?

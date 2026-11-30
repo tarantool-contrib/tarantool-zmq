@@ -90,12 +90,12 @@ for projects that depend on the rock.
 
 | | |
 |---|---|
-| `zmq.context([opts])` | a context; `opts` are context options (`io_threads`, `max_sockets`, `ipv6`, ...) and `linger`, the linger of its new sockets: 1 s by default, `-1` forever |
-| `zmq.socket(type[, opts])`, `zmq.default_context()` | a socket of the default context, made on first use |
+| `zmq.context([opts])` | a context; `opts` are context options (`io_threads`, `max_sockets`, `ipv6`, ...), `linger`, the linger of its new sockets: 1 s by default, `-1` forever, and `name`: the context of that name, shared by every thread of the process (see Threads) |
+| `zmq.socket(type[, opts])`, `zmq.default_context()` | a socket of the default context: the context named `default`, opened on first use in each thread |
 | `ctx:socket(type[, opts])` | `'pub'`, `'sub'`, `'req'`, `'rep'`, `'push'`, `'pull'`, `'dealer'`, `'router'`, `'pair'`, `'xpub'`, `'xsub'`, `'stream'`; `opts` are socket options plus `bind`, `connect`, `subscribe` (a string or an array). A failed bind or connect closes the socket and returns `nil, err` |
-| `ctx.opts.<name>` | context options |
-| `ctx:term([linger])` | closes the sockets (with `linger` s if given) and waits, yielding, for their queues to drain |
-| `ctx:shutdown()`, `ctx:is_closed()` | `zmq_ctx_shutdown`: waits on its sockets fail with ETERM |
+| `ctx.opts.<name>`, `ctx.name` | context options; the name of a shared context |
+| `ctx:term([linger])` | closes the sockets of this thread in it (with `linger` s if given) and stops the proxy threads made of them; when no other thread uses the context, waits, yielding, for the queues to drain |
+| `ctx:shutdown()`, `ctx:is_closed()` | `zmq_ctx_shutdown`: waits on its sockets fail with ETERM, in every thread; the name opens a new context from then on |
 | `sock:bind(ep)`, `sock:connect(ep[, timeout])`, `sock:unbind(ep)`, `sock:disconnect(ep)` | `true` or `nil, err` |
 | `sock:send(data[, timeout \| {timeout =, more =}])` | one frame |
 | `sock:recv([timeout \| {timeout =, meta =}])` | one frame; with `meta = true` also its metadata: `Socket-Type`, `Routing-Id`, `Peer-Address`, `User-Id` |
@@ -105,6 +105,8 @@ for projects that depend on the rock.
 | `sock:monitor([events])` | a monitor of the connections of the socket: `mon:recv([timeout])` gives `{event = 'connected', value = fd, endpoint = ...}`; `mon:close()` |
 | `zmq.poll(sockets[, timeout])` | waits until any of the sockets has a message to receive: the array of those that have one, empty on timeout |
 | `zmq.proxy(frontend, backend[, capture])` | forwards messages both ways (copies to `capture`) in the calling fiber until a socket fails: run it in a fiber of its own |
+| `zmq.proxy_thread(frontend, backend[, capture])` | the same in a native thread of its own (`zmq_proxy_steerable`): a `zmq.ProxyThread`. The sockets, of one context, are handed over to it: their objects are closed |
+| `proxy:pause()`, `proxy:resume()`, `proxy:stats()`, `proxy:stop()`, `proxy:is_running()` | `stats()`: `{frontend = {messages_in =, bytes_in =, messages_out =, bytes_out =}, backend = {...}}`; `stop()` waits, yielding, for the thread to end, and fails with the error that ended the proxy before, if any (ETERM: the context was shut down). A proxy that is garbage-collected stops |
 | `zmq.curve_keypair()`, `zmq.curve_public(secret)` | CURVE keys, Z85 |
 | `zmq.z85_encode(data)`, `zmq.z85_decode(text)` | |
 | `zmq._VERSION`, `zmq.libzmq_version`, `zmq.strerror(errno)`, `zmq.has(capability)` | |
@@ -112,15 +114,62 @@ for projects that depend on the rock.
 
 Notes:
 
-* Any number of fibers may use one socket.
+* Any number of fibers may use one socket. A socket belongs to the thread
+  (Lua state) that made it: it cannot be passed to another thread.
 * A socket keeps its context alive. A context that is garbage-collected
   closes its remaining sockets with linger 0 (dropping what they queued) and
   terminates in a background thread; call `ctx:term()` to deliver queued
-  messages.
+  messages. The linger of the sockets bounds `ctx:term()`: it is 1 s unless
+  set (libzmq's own default, `-1`, waits forever for a peer that is gone).
 * `ZMQ_RCVTIMEO`/`ZMQ_SNDTIMEO` are not used: pass timeouts to the calls.
 * `bind` to a host name resolves it in the calling thread.
 * A fiber cancelled while it waits gets ECANCELED; `zmq.poll()` raises
   FiberIsCancelled.
+* A socket closed while fibers wait on it: they get ENOTSOCK; the zmq socket
+  is closed once the last of them is out.
+* A send that fails although the socket reports POLLOUT (a ROUTER with
+  `router_mandatory` to a full peer: POLLOUT means any peer) is tried again
+  after a backoff of 1 ms doubling to 50 ms, yielding.
+* `zmq.proxy_thread()` on libzmq 4.3.5, whose `zmq_proxy_steerable` swaps
+  PAUSE and RESUME and answers every command: the module sends the swapped
+  command there and drops the answers.
+
+## Threads
+
+Tarantool 3.8+ runs application threads (`threads.groups` in the config,
+the Lua module `experimental.threads` in 3.8 and 3.9, `threads` later), each
+with a Lua state, fibers and an event loop of its own. The module works in
+each of them as in tx: `require('zmq')` in a thread loads it for that
+thread, its sockets wait in the event loop of that thread.
+
+Contexts are shared by name: `zmq.context({name = 'bus'})` in tx and in a
+thread is one zmq context, so its `inproc://` endpoints connect them;
+`zmq.socket()` uses the context named `default`, shared the same way.
+
+```lua
+-- tx
+local ctx = zmq.context({ name = 'bus' })
+local pull = assert(ctx:socket('pull', { bind = 'inproc://events' }))
+
+-- an application thread (threads.eval / a module it loads)
+local ctx = zmq.context({ name = 'bus' })
+local push = assert(ctx:socket('push', { connect = 'inproc://events' }))
+push:send('hello')
+```
+
+* Each thread has its own context object of a shared context, with its own
+  sockets: `ctx:term()` closes the sockets of that thread only and lets its
+  reference go; the zmq context terminates (in a background thread) when the
+  last thread lets it go (or garbage-collects it), and the name opens a new
+  context from then on.
+* Context options are those of the zmq context, for every thread: a new
+  named context gets the options given before any other thread can open
+  it; options given to an existing one are set again (the last one wins).
+  `linger` is of the shared context too. `io_threads` takes effect only
+  before the first socket of the context.
+* `ctx:shutdown()` is for every thread: their waits fail with ETERM.
+* `zmq.proxy_thread()` runs in a native thread, outside of every event
+  loop: a broker between threads that costs no fiber of any of them.
 
 ## Changes from 0.1
 
@@ -139,7 +188,9 @@ Notes:
 * `recv([timeout | {timeout =, meta =}])` returns the whole frame (was
   `recv([len[, timeout]])`); `send` takes `{more = true}`;
   `send_multipart`/`recv_multipart` are new.
-* New: `zmq.poll`, `zmq.proxy`, `sock:monitor`, the CURVE and Z85 helpers.
+* New: `zmq.poll`, `zmq.proxy`, `sock:monitor`, the CURVE and Z85 helpers;
+  `zmq.proxy_thread`; contexts shared by name between the threads of the
+  process (the default context among them); application threads.
 * `zmq.Message` (`msg_new`, `msg_send`, `msg_recv`) is removed.
 * `ctx:shutdown()` is `zmq_ctx_shutdown`; `ctx:term()` frees the context.
 * Fixed: a heap overflow in `msg_new`, `send` blocking the tx thread or
@@ -176,6 +227,26 @@ The in-process and `callcost.lua` rows are of the current API; the TCP
 rows were measured before its rework, which left the hot path as it was.
 TCP throughput varies run to run by 2x on this VM for both columns; the
 round trip is bound by the event loop: each hop is one `epoll_wait`.
+
+### Between tx and an application thread
+
+`bench/threads.sh [RUNS [COUNT]]` starts an instance with one application
+thread and measures, with 16 B messages: the rate of a PUSH in the thread
+to a PULL in tx (default HWM of 1000), the round trip of a REQ in tx to a
+REP in the thread, over `inproc://` of a shared context and over `ipc://`;
+and `threads.call` of an echo function (in a row, and from 64 fibers at
+once). Tarantool 3.9.0, libzmq 4.3.5, the same noisy 5-vCPU VM; the median
+of 5 runs, the range of the runs in brackets.
+
+| Scenario | rate | round trip |
+|---|---|---|
+| `inproc://`, named context | 6.7 M msg/s (3.0 - 7.6) | 30 us (27 - 32) |
+| `ipc://` | 2.8 M msg/s (2.5 - 4.0) | 82 us (75 - 144) |
+| `threads.call` | 0.07 M calls/s, 64 fibers (0.065 - 0.078) | 85 us (81 - 212) |
+
+`threads.call` goes through IPROTO (net.box over a socket pair), which is
+what makes it ~100 times slower per message than a socket of a shared
+context.
 
 ## License
 
