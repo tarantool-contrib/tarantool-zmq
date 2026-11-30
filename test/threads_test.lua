@@ -449,3 +449,31 @@ g.test_recv_race_with_other_thread = function(cg)
         ctx:term(0)
     end)
 end
+
+-- Review round 2, item 2, across threads: a proxy of tx, paused, and its
+-- context shut down by a thread: the proxy ends (it went on before), and
+-- stop() gives ETERM.
+g.test_paused_proxy_shutdown_from_thread = function(cg)
+    cg.server:exec(function()
+        local zmq = require('zmq')
+        local ctx = zmq.context({ name = 'paused-proxy', linger = 0 })
+        local proxy = assert(zmq.proxy_thread(
+            assert(ctx:socket('pull', { bind = 'inproc://paused-in' })),
+            assert(ctx:socket('push', { bind = 'inproc://paused-out' }))))
+        proxy:pause()
+        require('fiber').sleep(0.05)
+        _G.in_thread(1, [[
+            local ctx = require('zmq').context({ name = 'paused-proxy' })
+            ctx:shutdown()
+            ctx:term(0)
+        ]])
+        t.helpers.retrying({ timeout = 1 }, function()
+            t.assert_not(proxy:is_running(), 'the paused proxy runs on')
+        end)
+        local ok, err = proxy:stop()
+        t.assert_equals(ok, nil)
+        ---@cast err -nil
+        t.assert_equals(err.code, 156384765) -- ETERM
+        ctx:term(0)
+    end)
+end

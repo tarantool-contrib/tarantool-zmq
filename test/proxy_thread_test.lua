@@ -333,12 +333,109 @@ g.test_term_waits_for_proxy_linger = function()
     end
 end
 
+-- Review round 2, item 1: the capture is shared by both directions; a
+-- direction yielded its turn in the middle of a message (a burst was 1000
+-- frames), and the other one sent a message to the capture then: the tap
+-- got one message of the frames of both. The boundaries of the messages
+-- on the tap must be those of the messages forwarded.
+g.test_capture_keeps_messages_apart = function(cg)
+    local fe, be = helper.inproc('cap-fe'), helper.inproc('cap-be')
+    local cap_ep = helper.inproc('cap-tap')
+    local front = assert(cg.ctx:socket('pair', { bind = fe }))
+    local back = assert(cg.ctx:socket('pair', { bind = be }))
+    local cap = assert(cg.ctx:socket('push', { bind = cap_ep }))
+    local tap = assert(cg.ctx:socket('pull', { connect = cap_ep }))
+    local a = assert(cg.ctx:socket('pair', { connect = fe }))
+    local b = assert(cg.ctx:socket('pair', { connect = be }))
+    -- Both ways at once, queued before the proxy starts: longer than a
+    -- burst one way, short ones the other.
+    local long_a, long_b = {}, {}
+    for i = 1, 1500 do long_a[i] = 'a' .. i end
+    for i = 1, 1200 do long_b[i] = 'b' .. i end
+    assert(a:send_multipart(long_a, 1))
+    assert(a:send_multipart(long_a, 1))
+    for i = 1, 3 do assert(b:send_multipart({ 'b' .. i, 'tail' }, 1)) end
+    assert(b:send_multipart(long_b, 1))
+    local proxy = assert(zmq.proxy_thread(front, back, cap))
+    t.assert_equals(b:recv_multipart(2), long_a)
+    t.assert_equals(b:recv_multipart(2), long_a)
+    for i = 1, 3 do
+        t.assert_equals(a:recv_multipart(2), { 'b' .. i, 'tail' })
+    end
+    t.assert_equals(a:recv_multipart(2), long_b)
+    local seen = {}
+    for _ = 1, 6 do
+        local m = assert(tap:recv_multipart(2))
+        local tag = table.concat(m, ',')
+        if #m == 1500 and tag == table.concat(long_a, ',') then
+            tag = 'long a'
+        elseif #m == 1200 and tag == table.concat(long_b, ',') then
+            tag = 'long b'
+        end
+        seen[#seen + 1] = tag
+    end
+    table.sort(seen)
+    t.assert_equals(seen, { 'b1,tail', 'b2,tail', 'b3,tail', 'long a', 'long a',
+        'long b' }, 'the tap got messages cut or mixed')
+    t.assert_equals(proxy:stats().capture_dropped, 0)
+    proxy:stop()
+end
+
+-- Item 2: a paused proxy polled its wake-up pipe only, forever: a shutdown
+-- of the context went unnoticed, and stop() said true. It notices it now
+-- (within 100 ms), and stop() gives ETERM.
+g.test_paused_proxy_sees_shutdown = function()
+    local ctx = zmq.context({ linger = 0 })
+    local proxy = pipeline(ctx)
+    proxy:pause()
+    fiber.sleep(0.05)
+    ctx:shutdown()
+    t.helpers.retrying({ timeout = 1 }, function()
+        t.assert_not(proxy:is_running(), 'the paused proxy runs on')
+    end)
+    local ok, err = proxy:stop()
+    t.assert_equals(ok, nil)
+    ---@cast err -nil
+    t.assert_equals(err.code, helper.ETERM)
+    ctx:term(0)
+end
+
+-- A stop() after a shutdown reports it, not a success.
+g.test_stop_after_shutdown = function()
+    local ctx = zmq.context({ linger = 0 })
+    local proxy = pipeline(ctx)
+    proxy:pause()
+    fiber.sleep(0.05)
+    ctx:shutdown()
+    local ok, err = proxy:stop()
+    t.assert_equals(ok, nil, 'stop() reported a success')
+    ---@cast err -nil
+    t.assert_equals(err.code, helper.ETERM)
+    ctx:term(0)
+end
+
+-- Item 3: REQ and REP sockets cannot be proxied (a REP refuses a second
+-- recv before its reply: EFSM, which ended the proxy): refused at once.
+g.test_req_rep_refused = function(cg)
+    for _, stype in ipairs({ 'req', 'rep' }) do
+        local s = assert(cg.ctx:socket(stype))
+        local d = assert(cg.ctx:socket('dealer'))
+        local r = assert(cg.ctx:socket('router'))
+        t.assert_error_msg_contains('REQ and REP sockets cannot be proxied',
+            zmq.proxy_thread, s, d)
+        t.assert_error_msg_contains('REQ and REP sockets cannot be proxied',
+            zmq.proxy_thread, r, s)
+        t.assert_error_msg_contains('REQ and REP sockets cannot be proxied',
+            zmq.proxy_thread, r, d, s)
+        t.assert_not(s:is_closed())
+    end
+end
+
 -- Item 4: a term() whose fiber is cancelled meanwhile returned true before
 -- the proxy ended, leaving the term and the linger to a background thread.
 -- It completes the term (bounded: the stop is prompt, then the linger),
 -- then raises FiberIsCancelled.
 g.test_term_cancelled = function()
-    local fiber = require('fiber')
     local clock = require('clock')
     local ctx = zmq.context({ linger = 0.3 })
     local fe = helper.inproc('cancel-fe')

@@ -11,31 +11,46 @@
  * stops it then (it also swaps PAUSE and RESUME). This loop:
  *  - polls the frontend, the backend and a wake-up pipe of the state, and
  *    reads its flags (stop, pause) at each turn: a stop is never refused,
- *    never lost, and takes effect within a turn;
- *  - forwards a direction only while its destination reports POLLOUT,
- *    with ZMQ_DONTWAIT sends; when one is refused all the same (POLLOUT of
- *    a ROUTER with ROUTER_MANDATORY is any peer), the frame waits, and the
- *    direction retries after a backoff of 1 ms doubling to 50 ms;
- *  - keeps the frames of a message together: once its first frame is
- *    sent, the next ones (in the source already: a message comes whole)
- *    go before anything else of that direction, and a pause takes effect
- *    between messages;
- *  - sends to the capture with ZMQ_DONTWAIT too: a message the capture
- *    does not take (its HWM, which counts messages) is dropped from it and
- *    counted, PS_CAPTURE_DROPPED;
+ *    never lost, and takes effect within a turn. Paused, it still looks at
+ *    its sockets every PAUSED_CHECK ms: a shut down context ends it;
+ *  - forwards a message only when ZMQ_EVENTS says that its source has one
+ *    and its destination takes one, with ZMQ_DONTWAIT sends: no recv nor
+ *    send relies on EAGAIN to learn the state of a socket. When a send is
+ *    refused all the same (POLLOUT of a ROUTER with ROUTER_MANDATORY is any
+ *    peer), the frame waits, and the direction retries after a backoff of
+ *    1 ms doubling to 50 ms;
+ *  - keeps the frames of a message together: a direction finishes the
+ *    message it started before it yields its turn (BURST counts messages;
+ *    the frames after the first are in the source already, and the HWM of
+ *    the destination counts messages, so it takes them), and a pause takes
+ *    effect between messages;
+ *  - sends to the capture with ZMQ_DONTWAIT too, and the capture has one
+ *    owner from the first frame of a message to its last: a message of the
+ *    other direction meanwhile (when the owner is stopped in the middle of
+ *    its message by a refused send) is not captured. Messages the capture
+ *    does not get are dropped from it whole and counted,
+ *    PS_CAPTURE_DROPPED; a capture that refuses a frame in the middle of a
+ *    message (it should not: its HWM counts messages) cannot end it, and
+ *    gets nothing more;
  *  - ends on a failure of a call (ETERM: the context is shut down), which
- *    stop() then returns.
+ *    stop() then returns, also when a stop was asked for meanwhile.
+ * REQ and REP sockets are not for it (their recv and send alternate):
+ * lproxy_new() refuses them.
  */
 
-/** Frames a direction forwards before the loop looks round. */
+/** Messages a direction forwards before the loop looks round. */
 #define BURST 1000
 /* The backoff of a direction whose destination refused a frame, s. */
 #define BACKOFF_MIN 0.001
 #define BACKOFF_MAX 0.05
+/** How often a paused proxy looks at its sockets, ms. */
+#define PAUSED_CHECK 100
 
 /** One direction of the proxy: from src to dst. */
 struct pdir {
 	void *src, *dst;
+	/** 0: frontend to backend, 1: back. */
+	int index;
 	/** The counters, PS_*: frames and bytes in from src, out to dst. */
 	int in, out;
 	/** A frame received and not sent yet, with ZMQ_SNDMORE if more. */
@@ -43,9 +58,18 @@ struct pdir {
 	bool pending, more;
 	/** Frames of a message are on their way: the next follow first. */
 	bool in_msg;
-	/** The capture refused this message: the rest of it is not sent. */
+	/** This message is not captured: the rest of it is not sent. */
 	bool cap_drop;
 	double backoff, retry_at;
+};
+
+/** The capture, shared by the directions. */
+struct pcap {
+	void *s;
+	/** The direction whose message it is in the middle of, or -1. */
+	int owner;
+	/** It refused a frame in the middle of a message: no more of it. */
+	bool broken;
 };
 
 static void
@@ -56,53 +80,104 @@ stat_add(struct zproxy *p, int i, uint64_t n)
 
 /** Copy the frame just received to the capture, never waiting. */
 static void
-capture(struct zproxy *p, struct pdir *d)
+capture(struct zproxy *p, struct pcap *cap, struct pdir *d)
 {
-	if (!d->in_msg)
-		d->cap_drop = false; /* the first frame of a message */
-	if (d->cap_drop)
+	bool first = !d->in_msg;
+	if (first) {
+		/*
+		 * A new message: dropped whole if the capture is in the middle
+		 * of a message of the other direction, or broken.
+		 */
+		d->cap_drop = cap->broken ||
+			      (cap->owner >= 0 && cap->owner != d->index);
+		if (d->cap_drop) {
+			stat_add(p, PS_CAPTURE_DROPPED, 1);
+			return;
+		}
+	} else if (d->cap_drop) {
 		return;
+	}
 	zmq_msg_t c;
 	zmq_msg_init(&c);
 	zmq_msg_copy(&c, &d->msg);
 	int flags = ZMQ_DONTWAIT | (d->more ? ZMQ_SNDMORE : 0);
 	int rc;
-	RETRY_EINTR(rc, zmq_msg_send(&c, p->capture, flags));
-	if (rc >= 0)
+	RETRY_EINTR(rc, zmq_msg_send(&c, cap->s, flags));
+	if (rc >= 0) {
+		cap->owner = d->more ? d->index : -1;
 		return;
+	}
 	zmq_msg_close(&c);
 	/*
 	 * Full (or failed: the capture is an aside, the loop ends on the
 	 * failures of the sockets it forwards): drop the message from it.
-	 * Its HWM counts messages, so it refuses a first frame: a capture
-	 * that takes the first frame of a message takes the rest.
+	 * Its HWM counts messages, so it refuses a first frame. One that
+	 * refuses a later frame has a message it cannot end: given up.
 	 */
 	d->cap_drop = true;
-	stat_add(p, PS_CAPTURE_DROPPED, 1);
+	if (first) {
+		stat_add(p, PS_CAPTURE_DROPPED, 1);
+	} else {
+		cap->broken = true;
+		cap->owner = -1;
+	}
+}
+
+/** ZMQ_EVENTS of s: 0 or more of ZMQ_POLLIN, ZMQ_POLLOUT; -1 on a failure. */
+static int
+events_of(void *s)
+{
+	int events = 0;
+	size_t size = sizeof(events);
+	int rc;
+	RETRY_EINTR(rc, zmq_getsockopt(s, ZMQ_EVENTS, &events, &size));
+	return rc != 0 ? -1 : events;
 }
 
 /**
- * Forward up to BURST frames from d->src to d->dst: the number of frames
- * sent, or -1 with errno and *op. *refused: the destination refused a
- * frame although it reported POLLOUT (it waits in d->msg).
+ * Forward up to BURST messages from d->src to d->dst, finishing the one
+ * started: the number of frames sent, or -1 with errno and *op. Before a
+ * message, ZMQ_EVENTS says whether the source has one and the destination
+ * takes one: *src_want, *dst_want get what to poll for then. *refused:
+ * the destination refused a frame all the same (it waits in d->msg).
  */
 static int
-forward(struct zproxy *p, struct pdir *d, const char **op, bool *refused)
+forward(struct zproxy *p, struct pcap *cap, struct pdir *d, const char **op,
+	short *src_want, short *dst_want, bool *refused)
 {
-	int sent = 0;
+	int sent = 0, msgs = 0;
 	*refused = false;
-	while (sent < BURST) {
-		if (!d->pending) {
-			/* A pause takes effect between messages. */
-			if (!d->in_msg &&
+	for (;;) {
+		if (!d->pending && !d->in_msg) {
+			/* Between messages. */
+			if (msgs >= BURST ||
 			    __atomic_load_n(&p->paused, __ATOMIC_RELAXED))
 				break;
+			int ev = events_of(d->dst);
+			if (ev < 0)
+				goto fail_events;
+			if ((ev & ZMQ_POLLOUT) == 0) {
+				*dst_want |= ZMQ_POLLOUT;
+				break;
+			}
+			ev = events_of(d->src);
+			if (ev < 0)
+				goto fail_events;
+			if ((ev & ZMQ_POLLIN) == 0) {
+				*src_want |= ZMQ_POLLIN;
+				break;
+			}
+		}
+		if (!d->pending) {
 			int rc;
 			RETRY_EINTR(rc, zmq_msg_recv(&d->msg, d->src,
 						     ZMQ_DONTWAIT));
 			if (rc < 0) {
-				if (zmq_errno() == EAGAIN)
+				/* A message comes whole: not in the middle. */
+				if (zmq_errno() == EAGAIN && !d->in_msg) {
+					*src_want |= ZMQ_POLLIN;
 					break;
+				}
 				*op = "zmq_msg_recv";
 				return -1;
 			}
@@ -110,8 +185,8 @@ forward(struct zproxy *p, struct pdir *d, const char **op, bool *refused)
 			d->more = zmq_msg_more(&d->msg);
 			stat_add(p, d->in, 1);
 			stat_add(p, d->in + 1, zmq_msg_size(&d->msg));
-			if (p->capture != NULL)
-				capture(p, d);
+			if (cap->s != NULL)
+				capture(p, cap, d);
 		}
 		size_t size = zmq_msg_size(&d->msg);
 		int flags = ZMQ_DONTWAIT | (d->more ? ZMQ_SNDMORE : 0);
@@ -130,19 +205,13 @@ forward(struct zproxy *p, struct pdir *d, const char **op, bool *refused)
 		d->pending = false;
 		d->in_msg = d->more;
 		sent++;
+		if (!d->more)
+			msgs++;
 	}
 	return sent;
-}
-
-/** ZMQ_EVENTS of s: 0 or more of ZMQ_POLLIN, ZMQ_POLLOUT; -1 on a failure. */
-static int
-events_of(void *s)
-{
-	int events = 0;
-	size_t size = sizeof(events);
-	int rc;
-	RETRY_EINTR(rc, zmq_getsockopt(s, ZMQ_EVENTS, &events, &size));
-	return rc != 0 ? -1 : events;
+fail_events:
+	*op = "zmq_getsockopt";
+	return -1;
 }
 
 static void
@@ -153,6 +222,17 @@ drain(int fd)
 		;
 }
 
+/** -1 with errno and *op when a socket fails (ETERM), 0 otherwise. */
+static int
+check_sockets(struct zproxy *p, const char **op)
+{
+	if (events_of(p->front) < 0 || events_of(p->back) < 0) {
+		*op = "zmq_getsockopt";
+		return -1;
+	}
+	return 0;
+}
+
 /**
  * The loop: 0 when stopped, or -1 with errno and *op on a failure of a
  * call into the sockets.
@@ -160,46 +240,44 @@ drain(int fd)
 static int
 proxy_loop(struct zproxy *p, struct pdir *dirs, const char **op)
 {
+	struct pcap cap = { p->capture, -1, false };
+	for (int i = 0; i < 2; i++)
+		dirs[i].index = i;
 	for (;;) {
+		/* A stop after a shutdown says so: the failure, not a stop. */
 		if (__atomic_load_n(&p->stop, __ATOMIC_ACQUIRE))
-			return 0;
+			return check_sockets(p, op);
 		bool paused = __atomic_load_n(&p->paused, __ATOMIC_RELAXED);
 		short want[2] = { 0, 0 }; /* of the frontend, the backend */
 		double t = now(), wake_at = -1;
-		bool progress = false;
+		bool progress = false, idle = true;
 		for (int i = 0; i < 2; i++) {
 			struct pdir *d = &dirs[i];
 			/* The frontend is dirs[0].src, the backend dirs[1].src. */
 			short *src_want = &want[i], *dst_want = &want[1 - i];
 			if (paused && !d->pending && !d->in_msg)
 				continue;
+			idle = false;
 			if (d->retry_at > t) {
 				if (wake_at < 0 || d->retry_at < wake_at)
 					wake_at = d->retry_at;
 				continue;
 			}
-			int ev = events_of(d->dst);
-			if (ev < 0) {
-				*op = "zmq_getsockopt";
-				return -1;
-			}
-			if ((ev & ZMQ_POLLOUT) == 0) {
-				*dst_want |= ZMQ_POLLOUT;
-				continue;
-			}
-			if (!d->pending) {
-				ev = events_of(d->src);
+			if (d->pending || d->in_msg) {
+				/* In the middle of a message: its destination. */
+				int ev = events_of(d->dst);
 				if (ev < 0) {
 					*op = "zmq_getsockopt";
 					return -1;
 				}
-				if ((ev & ZMQ_POLLIN) == 0) {
-					*src_want |= ZMQ_POLLIN;
+				if ((ev & ZMQ_POLLOUT) == 0) {
+					*dst_want |= ZMQ_POLLOUT;
 					continue;
 				}
 			}
 			bool refused;
-			int sent = forward(p, d, op, &refused);
+			int sent = forward(p, &cap, d, op, src_want, dst_want,
+					   &refused);
 			if (sent < 0)
 				return -1;
 			if (sent > 0)
@@ -213,13 +291,22 @@ proxy_loop(struct zproxy *p, struct pdir *dirs, const char **op)
 					wake_at = d->retry_at;
 			} else if (sent > 0) {
 				d->backoff = 0;
-			} else {
-				/* Nothing to receive after all: wait for it. */
-				*src_want |= ZMQ_POLLIN;
 			}
 		}
 		if (progress)
 			continue;
+		/*
+		 * Paused with nothing on its way, the sockets are not polled:
+		 * a shutdown of the context would go unseen. Look at them now
+		 * and then.
+		 */
+		if (idle) {
+			if (check_sockets(p, op) != 0)
+				return -1;
+			double at = now() + PAUSED_CHECK / 1000.0;
+			if (wake_at < 0 || at < wake_at)
+				wake_at = at;
+		}
 		zmq_pollitem_t items[3] = {
 			{ NULL, p->wake_pipe[0], ZMQ_POLLIN, 0 },
 		};
@@ -442,6 +529,23 @@ lproxy_new(lua_State *L)
 	if (back->ctx != c || (cap != NULL && cap->ctx != c))
 		return luaL_error(L, "zmq: proxy: the sockets must be of one "
 				  "context");
+	/*
+	 * A REQ or a REP alternates recv and send (EFSM otherwise): the loop
+	 * forwards whatever comes, as zmq_proxy does, which is not for them.
+	 */
+	struct zsock *all[3] = { front, back, cap };
+	for (int i = 0; i < 3; i++) {
+		if (all[i] == NULL)
+			continue;
+		int type = 0;
+		size_t size = sizeof(type);
+		int rc;
+		RETRY_EINTR(rc, zmq_getsockopt(all[i]->s, ZMQ_TYPE, &type, &size));
+		if (rc == 0 && (type == ZMQ_REQ || type == ZMQ_REP))
+			return luaL_error(L, "zmq: proxy: REQ and REP sockets "
+					  "cannot be proxied: use ROUTER and "
+					  "DEALER");
+	}
 	/* Their fds are the thread's from now on: none may be watched. */
 	if (front->waiters != NULL || back->waiters != NULL ||
 	    (cap != NULL && cap->waiters != NULL))

@@ -1153,7 +1153,8 @@ local PROXY_THREAD_USAGE = 'zmq.proxy_thread(frontend, backend[, capture])'
 ---to `capture` if given, in a native thread of its own: no fiber, no event
 ---loop is involved. The sockets are the thread's from now on: their
 ---objects are closed. They must be of one context, and no fiber may wait
----on them. A message goes when its destination takes it, its frames
+---on them, nor be REQ or REP sockets (use ROUTER and DEALER). A message
+---goes when its destination takes it, its frames
 ---together; the capture never holds the proxy up: a message it does not
 ---take is dropped from it (stats().capture_dropped).
 ---@param frontend zmq.Socket

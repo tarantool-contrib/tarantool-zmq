@@ -105,7 +105,7 @@ for projects that depend on the rock.
 | `sock:monitor([events])` | a monitor of the connections of the socket: `mon:recv([timeout])` gives `{event = 'connected', value = fd, endpoint = ...}`; `mon:close()` |
 | `zmq.poll(sockets[, timeout])` | waits until any of the sockets has a message to receive: the array of those that have one, empty on timeout; `nil, err` when a socket fails (ETERM: its context is shut down; ENOTSOCK: it is closed while `poll()` waits) |
 | `zmq.proxy(frontend, backend[, capture])` | forwards messages both ways (copies to `capture`) in the calling fiber until a socket fails: run it in a fiber of its own |
-| `zmq.proxy_thread(frontend, backend[, capture])` | the same in a native thread of its own: a `zmq.ProxyThread`. The sockets, of one context, are handed over to it: their objects are closed |
+| `zmq.proxy_thread(frontend, backend[, capture])` | the same in a native thread of its own: a `zmq.ProxyThread`. The sockets, of one context and not REQ or REP (use ROUTER and DEALER), are handed over to it: their objects are closed |
 | `proxy:pause()`, `proxy:resume()`, `proxy:stats()`, `proxy:stop()`, `proxy:is_running()` | `pause()` takes effect between messages; `stats()`: `{frontend = {messages_in =, bytes_in =, messages_out =, bytes_out =}, backend = {...}, capture_dropped =}` (frames and bytes), also once stopped; `stop()` waits, yielding, for the thread to end, and fails with the error that ended the proxy before, if any (ETERM: the context was shut down). A proxy that is garbage-collected stops |
 | `zmq.curve_keypair()`, `zmq.curve_public(secret)` | CURVE keys, Z85 |
 | `zmq.z85_encode(data)`, `zmq.z85_decode(text)` | |
@@ -134,13 +134,28 @@ Notes:
 * `zmq.proxy_thread()` is a loop of the module, not `zmq_proxy_steerable`,
   which in libzmq 4.3.5 sends to the capture and forwards bursts blocking,
   not reading its control meanwhile: a capture or a peer that takes
-  nothing more stalls it for good. The loop forwards a direction only
-  while its destination takes messages (a refused one is tried again after
-  a backoff of 1 to 50 ms), keeps the frames of a message together, and
-  stops within a turn whatever its sockets do. The capture never holds it
-  up: a message it does not take (its HWM) is dropped from it and counted
-  in `stats().capture_dropped`. A message taken from its source and not
-  sent yet when the proxy stops is dropped.
+  nothing more stalls it for good. The loop forwards a message when
+  `ZMQ_EVENTS` says that its source has one and its destination takes one
+  (a send refused all the same is tried again after a backoff of 1 to
+  50 ms), finishes each message it starts before anything else of that
+  direction, and stops within a turn whatever its sockets do; paused, it
+  still notices a shutdown of the context within 100 ms. REQ and REP
+  sockets alternate recv and send, so it refuses them.
+* The capture of a proxy thread never holds it up, and gets whole messages
+  only: a message it does not take (its HWM) is dropped from it, and so is
+  a message of one direction that comes while the capture is in the
+  middle of a message of the other (stopped by a refused send); both are
+  counted in `stats().capture_dropped`. A message taken from its source and
+  not sent yet when the proxy stops is dropped.
+
+## Known issues
+
+* libzmq 4.3.5 loses the last messages over `ipc://` now and then when the
+  sending socket is closed right after its sends, whatever its linger: a
+  thread that sends 20000 messages through a PUSH connected to a PULL and
+  closes it at once loses the tail in 3 to 7 runs of 100, in bare C as
+  through this module. Close a sender once the peer has what it needs
+  (`bench/threads.lua` does).
 
 ## Threads
 
