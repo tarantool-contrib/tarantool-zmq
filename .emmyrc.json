@@ -1,0 +1,15 @@
+{
+  "$schema": "https://raw.githubusercontent.com/EmmyLuaLs/emmylua-analyzer-rust/refs/tags/0.25.1/crates/emmylua_code_analysis/resources/schema.json",
+  "$comment": "tt emmylua writes the Tarantool part (LuaJIT, globals, stubs, .rocks); this adds the project's own. unresolved-require: Tarantool ships no stubs of its built-in modules (fiber, clock, errno, ...), so their require() cannot resolve; zmq.lib resolves through zmq/types.lua. preferred-local-alias: it asks to replace function socket_methods.connect(...) by the local alias of the C method it wraps.",
+  "diagnostics": {
+    "disable": [
+      "unresolved-require",
+      "preferred-local-alias"
+    ]
+  },
+  "workspace": {
+    "ignoreGlobs": [
+      "bench/**"
+    ]
+  }
+}

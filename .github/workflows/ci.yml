@@ -1,0 +1,423 @@
+name: CI
+
+on:
+  push:
+    branches: ['**']
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+  schedule:
+    # Weekly, for the Tarantool master job: master moves without us.
+    - cron: '0 4 * * 1'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+defaults:
+  run:
+    # bash -eo pipefail, not the bare bash -e of an unset shell.
+    shell: bash
+
+env:
+  # tt v3 is unreleased: the build of tt the whole run uses is that of this
+  # commit of the v3 branch of tarantool/tt. Bump it by hand.
+  TT_REF: 57f0307dc37d7ac8e79009896d5f97537b52c301
+  MAGE_VERSION: v1.15.0
+
+jobs:
+  # tt, built once per run for every runner the jobs below use, and cached
+  # by TT_REF across runs. tt is pure Go (CGO_ENABLED=0 for the default TLS
+  # build), so one Linux job cross-compiles all of them; the linker ad-hoc
+  # signs the darwin/arm64 executable, which macOS requires.
+  tt:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Restore tt
+        id: cache
+        uses: actions/cache@v6
+        with:
+          path: ${{ runner.temp }}/tt-bin
+          key: tt-bin-${{ env.TT_REF }}-${{ env.MAGE_VERSION }}
+
+      - name: Fetch tt sources
+        if: steps.cache.outputs.cache-hit != 'true'
+        uses: actions/checkout@v7
+        with:
+          repository: tarantool/tt
+          ref: ${{ env.TT_REF }}
+          path: tt-src
+          # The tags make the version tt reports, which is checked against
+          # [platform].tt; blob:none keeps the clone small.
+          fetch-depth: 0
+          filter: blob:none
+          persist-credentials: false
+
+      - uses: actions/setup-go@v7
+        if: steps.cache.outputs.cache-hit != 'true'
+        with:
+          go-version-file: tt-src/go.mod
+          cache-dependency-path: tt-src/**/go.sum
+
+      - name: Build tt
+        if: steps.cache.outputs.cache-hit != 'true'
+        working-directory: tt-src
+        run: |
+          go install "github.com/magefile/mage@$MAGE_VERSION"
+          for platform in linux/amd64 linux/arm64 darwin/arm64; do
+            GOOS=${platform%/*} GOARCH=${platform#*/} mage build
+            mkdir -p "$RUNNER_TEMP/tt-bin/${platform/\//-}"
+            mv tt "$RUNNER_TEMP/tt-bin/${platform/\//-}/tt"
+          done
+          "$RUNNER_TEMP/tt-bin/linux-amd64/tt" version
+
+      # Named after runner.os and runner.arch, so that a job downloads
+      # tt-${{ runner.os }}-${{ runner.arch }}.
+      - uses: actions/upload-artifact@v7
+        with:
+          name: tt-Linux-X64
+          path: ${{ runner.temp }}/tt-bin/linux-amd64/tt
+          if-no-files-found: error
+          retention-days: 3
+      - uses: actions/upload-artifact@v7
+        with:
+          name: tt-Linux-ARM64
+          path: ${{ runner.temp }}/tt-bin/linux-arm64/tt
+          if-no-files-found: error
+          retention-days: 3
+      - uses: actions/upload-artifact@v7
+        with:
+          name: tt-macOS-ARM64
+          path: ${{ runner.temp }}/tt-bin/darwin-arm64/tt
+          if-no-files-found: error
+          retention-days: 3
+
+  # The supported Tarantool releases (the latest patch of each minor) on
+  # Linux x86_64 and arm64.
+  test:
+    needs: tt
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm]
+        tarantool: ['3.8', '3.9']
+        include:
+          # The checks that need to run once.
+          - os: ubuntu-latest
+            tarantool: '3.9'
+            extras: true
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: tt-${{ runner.os }}-${{ runner.arch }}
+          path: ${{ runner.temp }}/tt
+      - name: Set up tt
+        run: |
+          chmod +x "$RUNNER_TEMP/tt/tt"
+          echo "$RUNNER_TEMP/tt" >> "$GITHUB_PATH"
+
+      # cmake builds the checks rock, a dependency of luatest.
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential pkg-config libzmq3-dev cmake
+
+      - name: Install Tarantool ${{ matrix.tarantool }}
+        run: |
+          tt version
+          tt binary install tarantool '${{ matrix.tarantool }}' --yes
+          .tarantool/bin/tarantool --version
+
+      - name: Build
+        run: tt package build
+
+      - name: Test
+        run: tt test
+
+      - name: EmmyLua check
+        if: matrix.extras
+        run: tt emmylua check
+
+      # Guards against hangs only, not against slowness. Tarantool exits
+      # on SIGTERM from its event loop, so a hang in C needs the SIGKILL.
+      - name: Benchmark smoke
+        if: matrix.extras
+        run: |
+          . .env/activate.sh
+          timeout --kill-after=30 300 bench/smoke.sh
+
+  # macOS arm64 on the tarantool of Homebrew, the only prebuilt one for
+  # macOS (tt binary install builds Tarantool from source off Linux). With
+  # no .tarantool/ in the project tt runs the tarantool on PATH and takes
+  # the headers of its Cellar prefix.
+  macos:
+    needs: tt
+    runs-on: macos-latest
+    timeout-minutes: 20
+    env:
+      HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK: '1'
+      TT_USE_SYSTEM_TARANTOOL: '1'
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: tt-${{ runner.os }}-${{ runner.arch }}
+          path: ${{ runner.temp }}/tt
+      - name: Set up tt
+        run: |
+          chmod +x "$RUNNER_TEMP/tt/tt"
+          echo "$RUNNER_TEMP/tt" >> "$GITHUB_PATH"
+
+      - name: Install Tarantool and libzmq
+        run: |
+          brew install tarantool zeromq pkgconf cmake
+          tt version
+          tarantool --version
+
+      - name: Build
+        run: tt package build
+
+      - name: Test
+        run: tt test
+
+  # Tarantool master, built from source: an early warning, not a gate.
+  tarantool-master:
+    needs: tt
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: tt-${{ runner.os }}-${{ runner.arch }}
+          path: ${{ runner.temp }}/tt
+      - name: Set up tt
+        run: |
+          chmod +x "$RUNNER_TEMP/tt/tt"
+          echo "$RUNNER_TEMP/tt" >> "$GITHUB_PATH"
+
+      # The dynamic build of Tarantool links the OpenSSL, ICU, readline,
+      # ncurses and zlib of the system instead of building them.
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential pkg-config libzmq3-dev cmake \
+            autoconf automake libtool \
+            libssl-dev libicu-dev libreadline-dev libncurses-dev zlib1g-dev
+
+      - name: Install Tarantool master
+        run: |
+          tt binary install tarantool master --dynamic --yes
+          .tarantool/bin/tarantool --version
+
+      - name: Build
+        run: tt package build
+
+      - name: Test
+        run: tt test
+
+  # ASan and UBSan in the module. Tarantool is not instrumented, so the ASan
+  # runtime is preloaded into it; the UBSan one comes in with the module,
+  # which links it.
+  sanitizers:
+    needs: tt
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      # Job-wide: tt test builds the package again, with the CFLAGS it has.
+      CFLAGS: -fsanitize=address,undefined -fno-omit-frame-pointer -g
+      LDFLAGS: -fsanitize=address,undefined
+      # use_sigaltstack=0: with ASan's alternate signal stacks, the exit of
+      # a libzmq I/O thread fails an munmap in ASan and aborts Tarantool.
+      ASAN_OPTIONS: detect_leaks=0:abort_on_error=1:use_sigaltstack=0
+      UBSAN_OPTIONS: halt_on_error=1:print_stacktrace=1
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: tt-${{ runner.os }}-${{ runner.arch }}
+          path: ${{ runner.temp }}/tt
+      - name: Set up tt
+        run: |
+          chmod +x "$RUNNER_TEMP/tt/tt"
+          echo "$RUNNER_TEMP/tt" >> "$GITHUB_PATH"
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential pkg-config libzmq3-dev cmake
+
+      - name: Install Tarantool 3.9
+        run: tt binary install tarantool 3.9 --yes
+
+      - name: Build
+        run: |
+          tt package build
+          # The module must be instrumented, or the run proves nothing.
+          find .rocks/lib -path '*/zmq/*.so' -print -exec ldd {} \; |
+            tee "$RUNNER_TEMP/ldd.txt"
+          grep -q libasan "$RUNNER_TEMP/ldd.txt"
+
+      # --no-capture: luatest captures stderr into a pipe its own process
+      # reads, so a sanitizer report, written as the process aborts, is lost.
+      - name: Test
+        run: |
+          libasan=$(gcc -print-file-name=libasan.so)
+          test -e "$libasan"
+          LD_PRELOAD=$libasan tt test -- --no-capture
+
+  # The module builds without warnings with gcc and clang. -O2 -g stay:
+  # setting CFLAGS drops tt's own, and some warnings need the optimizer.
+  warnings:
+    needs: tt
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        cc: [gcc, clang]
+    env:
+      CC: ${{ matrix.cc }}
+      CFLAGS: -O2 -g -Werror
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: tt-${{ runner.os }}-${{ runner.arch }}
+          path: ${{ runner.temp }}/tt
+      - name: Set up tt
+        run: |
+          chmod +x "$RUNNER_TEMP/tt/tt"
+          echo "$RUNNER_TEMP/tt" >> "$GITHUB_PATH"
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential pkg-config libzmq3-dev cmake \
+            ${{ matrix.cc == 'clang' && 'clang' || '' }}
+          "$CC" --version
+
+      - name: Install Tarantool 3.9
+        run: tt binary install tarantool 3.9 --yes
+
+      - name: Build
+        run: tt package build
+
+  # The suite 20 times over in one process, each group's tests in a random
+  # order; the seed is printed for a rerun with --shuffle group:<seed>.
+  flaky:
+    needs: tt
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: tt-${{ runner.os }}-${{ runner.arch }}
+          path: ${{ runner.temp }}/tt
+      - name: Set up tt
+        run: |
+          chmod +x "$RUNNER_TEMP/tt/tt"
+          echo "$RUNNER_TEMP/tt" >> "$GITHUB_PATH"
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential pkg-config libzmq3-dev cmake
+
+      - name: Install Tarantool 3.9
+        run: tt binary install tarantool 3.9 --yes
+
+      - name: Test 20 times
+        run: tt test -- --repeat-group 20 --shuffle group
+
+  # A tag v* that passed the gates becomes a GitHub Release with the .tt
+  # archive, the binary rock, the source rock and the rockspec.
+  release:
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    needs: [tt, test, macos, sanitizers, warnings, flaky]
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: write
+    steps:
+      # The whole history: the version of the package is git describe's.
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: tt-${{ runner.os }}-${{ runner.arch }}
+          path: ${{ runner.temp }}/tt
+      - name: Set up tt
+        run: |
+          chmod +x "$RUNNER_TEMP/tt/tt"
+          echo "$RUNNER_TEMP/tt" >> "$GITHUB_PATH"
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential pkg-config libzmq3-dev cmake
+
+      - name: Install Tarantool 3.9
+        run: tt binary install tarantool 3.9 --yes
+
+      - name: Pack
+        run: |
+          tt package pack --format tt,rock,rock-src
+          ls -l _build/pack
+          # A version off the tag, of a dirty tree or of commits after it,
+          # is not a release.
+          if ls _build/pack | grep -E 'dirty|[-.]dev\.'; then
+            echo "::error::the packed version is not that of $GITHUB_REF_NAME"
+            exit 1
+          fi
+
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" _build/pack/* --clobber
+          else
+            prerelease=
+            case $TAG in *-*) prerelease=--prerelease ;; esac
+            gh release create "$TAG" _build/pack/* --verify-tag \
+              --title "$TAG" --generate-notes $prerelease
+          fi

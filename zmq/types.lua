@@ -1,0 +1,195 @@
+---@meta zmq.lib
+-- EmmyLua definitions of zmq.lib, the C core (lib.c), internal to the
+-- module, and of the types the public API (zmq/init.lua) takes and gives.
+-- Never loaded at run time: it describes them to the analyzer, for this
+-- module and for the projects that use it.
+
+---A failure of libzmq: a box.error of type "ZMQError".
+---@class zmq.Error: BoxErrorObject
+---@field type "ZMQError"
+---@field message string "<op>: <strerror>"
+---@field code integer the errno: errno.ETIMEDOUT, errno.EAGAIN, ...
+---@field op string the libzmq call: "zmq_send", "zmq_bind", ...
+
+---@class zmq.SendOpts
+---@field timeout? number seconds to wait; `nil` waits forever, `0` does not wait
+---@field more? boolean more frames of the same message follow (ZMQ_SNDMORE)
+
+---@class zmq.RecvOpts
+---@field timeout? number seconds to wait; `nil` waits forever, `0` does not wait
+---@field meta? boolean also return the metadata of the message
+
+---@alias zmq.SocketType
+---| "pair"
+---| "pub"
+---| "sub"
+---| "req"
+---| "rep"
+---| "dealer"
+---| "router"
+---| "pull"
+---| "push"
+---| "xpub"
+---| "xsub"
+---| "stream"
+
+---@alias zmq.MonitorEvent
+---| "connected"
+---| "connect_delayed"
+---| "connect_retried"
+---| "listening"
+---| "bind_failed"
+---| "accepted"
+---| "accept_failed"
+---| "closed"
+---| "close_failed"
+---| "disconnected"
+---| "monitor_stopped"
+---| "handshake_failed_no_detail"
+---| "handshake_succeeded"
+---| "handshake_failed_protocol"
+---| "handshake_failed_auth"
+
+---An event of socket:monitor().
+---@class zmq.MonitorRecord
+---@field event zmq.MonitorEvent|integer
+---@field value integer an fd, an errno or an interval, by the event
+---@field endpoint string
+
+---The options of context:socket(): socket options and what to do.
+---@class zmq.SocketOpts: zmq.SocketOptions
+---@field bind? string|string[] endpoints to bind
+---@field connect? string|string[] endpoints to connect
+---@field subscribe? string|string[] prefixes to subscribe to (sub)
+
+---@class zmq.ContextOpts: zmq.ContextOptions
+---@field linger? number the linger of its new sockets, seconds; 1 by default, -1 forever
+
+---Socket options, by the name of the ZMQ_ constant in lower case:
+---`socket.opts.sndhwm = 1000`, `socket.opts.last_endpoint`. Intervals are
+---seconds (-1 keeps its meaning of libzmq), flags are booleans. Reading a
+---write-only option, writing a read-only one, an unknown name or a value of
+---the wrong type raises an error; so does a failure of zmq_setsockopt.
+---@class zmq.SocketOptions
+---@field affinity? integer
+---@field routing_id? string
+---@field subscribe? string write-only
+---@field unsubscribe? string write-only
+---@field rate? integer
+---@field recovery_ivl? number seconds
+---@field sndbuf? integer
+---@field rcvbuf? integer
+---@field rcvmore? boolean read-only
+---@field events? integer read-only
+---@field type? integer read-only
+---@field linger? number seconds, -1 forever
+---@field reconnect_ivl? number seconds, -1 never
+---@field reconnect_ivl_max? number seconds
+---@field backlog? integer
+---@field maxmsgsize? integer bytes, -1 no limit
+---@field sndhwm? integer
+---@field rcvhwm? integer
+---@field multicast_hops? integer
+---@field last_endpoint? string read-only
+---@field router_mandatory? boolean write-only
+---@field tcp_keepalive? integer -1, 0 or 1
+---@field tcp_keepalive_cnt? integer
+---@field tcp_keepalive_idle? integer seconds, as libzmq takes it
+---@field tcp_keepalive_intvl? integer seconds, as libzmq takes it
+---@field immediate? boolean
+---@field xpub_verbose? boolean write-only
+---@field router_raw? boolean write-only
+---@field ipv6? boolean
+---@field mechanism? integer read-only
+---@field plain_server? boolean
+---@field plain_username? string
+---@field plain_password? string
+---@field curve_server? boolean
+---@field curve_publickey? string Z85 (40 characters) or 32 bytes
+---@field curve_secretkey? string Z85 (40 characters) or 32 bytes
+---@field curve_serverkey? string Z85 (40 characters) or 32 bytes
+---@field probe_router? boolean write-only
+---@field req_correlate? boolean write-only
+---@field req_relaxed? boolean write-only
+---@field conflate? boolean write-only
+---@field zap_domain? string
+---@field router_handover? boolean write-only
+---@field tos? integer
+---@field connect_routing_id? string write-only
+---@field handshake_ivl? number seconds
+---@field socks_proxy? string
+---@field xpub_nodrop? boolean write-only
+---@field xpub_manual? boolean write-only
+---@field xpub_welcome_msg? string write-only
+---@field stream_notify? boolean write-only
+---@field invert_matching? boolean
+---@field heartbeat_ivl? number seconds, write-only
+---@field heartbeat_ttl? number seconds, write-only
+---@field heartbeat_timeout? number seconds, write-only
+---@field xpub_verboser? boolean write-only
+---@field connect_timeout? number seconds
+---@field tcp_maxrt? number seconds
+---@field thread_safe? boolean read-only
+---@field multicast_maxtpdu? integer
+---@field bindtodevice? string
+
+---Context options.
+---@class zmq.ContextOptions
+---@field io_threads? integer
+---@field max_sockets? integer
+---@field socket_limit? integer read-only
+---@field thread_priority? integer write-only
+---@field thread_sched_policy? integer write-only
+---@field ipv6? boolean
+---@field blocky? boolean
+---@field max_msgsz? integer
+---@field msg_t_size? integer read-only
+
+---@class zmq.Socket
+---@field opts zmq.SocketOptions
+
+---@class zmq.Context
+---@field opts zmq.ContextOptions
+
+---@class zmq.OptionDef
+---@field id integer
+---@field type "int"|"bool"|"ms"|"int64"|"uint64"|"string"|"binary"|"key"
+---@field readable boolean
+---@field writable boolean
+
+---The C core: functions of contexts and sockets that take the userdata
+---(or its wrapper table), and return nil and the errno on failure.
+---@class zmq.lib
+---@field context fun(): userdata|nil, integer?
+---@field ctx_socket fun(ctx: userdata, type: integer): userdata|nil, integer?
+---@field ctx_term fun(ctx: userdata, linger_ms?: integer): true
+---@field ctx_shutdown fun(ctx: userdata): true|nil, integer?
+---@field ctx_is_closed fun(ctx: userdata): boolean
+---@field ctx_get fun(ctx: userdata, id: integer): integer|nil, integer?
+---@field ctx_set fun(ctx: userdata, id: integer, value: integer|string): true|nil, integer?
+---@field bind fun(s: userdata, endpoint: string): true|nil, integer?
+---@field connect fun(s: userdata, endpoint: string): true|nil, integer?
+---@field unbind fun(s: userdata, endpoint: string): true|nil, integer?
+---@field disconnect fun(s: userdata, endpoint: string): true|nil, integer?
+---@field wait fun(s: userdata, deadline: number): true|nil, integer?
+---@field getopt fun(s: userdata, id: integer, type: string): integer|string|nil, integer?
+---@field setopt fun(s: userdata, id: integer, type: string, value: integer|string): true|nil, integer?
+---@field meta fun(s: userdata, property: string): string?
+---@field monitor fun(s: userdata, endpoint: string?, events?: integer): true|nil, integer?
+---@field close fun(s: userdata, linger_ms?: integer): true
+---@field is_closed fun(s: userdata): boolean
+---@field version fun(): string
+---@field strerror fun(errno: integer): string
+---@field has fun(capability: string): boolean
+---@field z85_encode fun(data: string): string
+---@field z85_decode fun(text: string): string|nil, integer?
+---@field curve_keypair fun(): string|nil, string|integer
+---@field curve_public fun(secret: string): string|nil, integer?
+---@field socket_options table<string, zmq.OptionDef>
+---@field context_options table<string, zmq.OptionDef>
+---@field socket_types table<string, integer>
+---@field monitor_events table<string, integer>
+---@field ffi table<string, lightuserdata> the fast path: addresses of tntzmq_* of lib.c
+local lib = {}
+
+return lib

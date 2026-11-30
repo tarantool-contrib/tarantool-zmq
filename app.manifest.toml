@@ -1,0 +1,40 @@
+manifest_version = "0.1"
+
+[package]
+name = "zmq"
+description = "ZeroMQ bindings for Tarantool with fiber-aware (non-blocking) I/O"
+license = "BSD-2-Clause"
+license_files = ["LICENSE"]
+repository = "https://github.com/tarantool-contrib/tarantool-zmq"
+generate_version_lua = true
+
+[platform]
+tarantool = ">=3.8.0,<4.0.0"
+tt = ">=3.0.0"
+platforms = ["linux-amd64", "linux-arm64", "darwin-arm64"]
+
+[dependencies]
+
+[dev_dependencies]
+luatest = "*"
+emmylua = { version = "0.30.0pre1", registry = "https://raw.githubusercontent.com/tarantool-contrib/rocks-repo/index/" }
+
+# Lua part: require('zmq'), require('zmq.internal').
+[components.lua]
+path = "zmq"
+include = ["*.lua"]
+
+# C core: require('zmq.lib').
+[components.native]
+path = "zmq"
+
+[components.native.build]
+backend = "lua-c"
+module = "lib"
+sources = ["lib.c"]
+pkg_config = ["libzmq >= 4.3"]
+cflags = ["-Wall", "-Wextra"]
+
+[components.native.build.platforms.linux]
+# dladdr()/dlopen(): in libc since glibc 2.34, in libdl before.
+libraries = ["dl"]
