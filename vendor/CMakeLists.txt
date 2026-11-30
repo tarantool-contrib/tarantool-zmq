@@ -53,14 +53,65 @@ else()
   set(ZMQ_VENDOR_LTO OFF)
 endif()
 
-# libsodium, out of the source, into sodium/ of the build tree. Its
+# libsodium, out of the source, into sodium-<id>/ of the build tree. Its
 # configure takes the flags given here alone, not those of the
 # environment, and the compiler of CMake, through the launcher CMake has
 # (ccache in CI). The sources of the checkout are newer than configure for
 # make (git gives them the time of the checkout): AM_MAINTAINER_MODE of
 # libsodium keeps the autotools from being run again.
+#
+# ExternalProject runs configure once and keeps its stamps whatever the
+# sources become, and tt keeps the build tree: the tree of a build is named
+# after the sources, <id> the commit of the checkout of vendor/libsodium
+# (with -dirty for local changes), or, with no git there (the source rock),
+# a hash of its configure, which names the version. Another libsodium is
+# built in a tree of its own, from configure on; the trees of other ones
+# are removed. make runs at every build (BUILD_ALWAYS), with the dependency
+# tracking of libsodium, so a change of a source of the same checkout is
+# built too; up to date it changes nothing, its install (install -C) leaves
+# the headers, which libzmq compiles with, as they are, and the library is
+# copied out only when it changed.
 include(ExternalProject)
-set(sodium_prefix "${CMAKE_BINARY_DIR}/sodium")
+set(sodium_src "${CMAKE_CURRENT_SOURCE_DIR}/libsodium")
+set(sodium_id "")
+find_package(Git QUIET)
+if(GIT_FOUND AND EXISTS "${sodium_src}/.git")
+  execute_process(
+    COMMAND "${GIT_EXECUTABLE}" -C "${sodium_src}" describe --always --dirty --abbrev=12 --match=NONE
+    OUTPUT_VARIABLE sodium_id OUTPUT_STRIP_TRAILING_WHITESPACE
+    RESULT_VARIABLE sodium_git ERROR_QUIET)
+  if(NOT sodium_git EQUAL 0)
+    set(sodium_id "")
+  else()
+    # cmake --build configures again when the checkout moves: its HEAD,
+    # and its index, which a checkout rewrites.
+    execute_process(
+      COMMAND "${GIT_EXECUTABLE}" -C "${sodium_src}" rev-parse --absolute-git-dir
+      OUTPUT_VARIABLE sodium_gitdir OUTPUT_STRIP_TRAILING_WHITESPACE ERROR_QUIET)
+    foreach(file HEAD index)
+      if(EXISTS "${sodium_gitdir}/${file}")
+        set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${sodium_gitdir}/${file}")
+      endif()
+    endforeach()
+  endif()
+endif()
+if(sodium_id STREQUAL "")
+  set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${sodium_src}/configure")
+  file(SHA256 "${sodium_src}/configure" sodium_id)
+  string(SUBSTRING "${sodium_id}" 0 12 sodium_id)
+  set(sodium_id "src-${sodium_id}")
+endif()
+message(STATUS "libsodium of vendor/libsodium: ${sodium_id}")
+set(sodium_prefix "${CMAKE_BINARY_DIR}/sodium-${sodium_id}")
+file(GLOB sodium_old LIST_DIRECTORIES true "${CMAKE_BINARY_DIR}/sodium-*")
+foreach(dir ${sodium_old})
+  if(NOT dir STREQUAL sodium_prefix)
+    file(REMOVE_RECURSE "${dir}")
+  endif()
+endforeach()
+set(sodium_build "${sodium_prefix}/build")
+set(sodium_install "${sodium_prefix}/install")
+set(sodium_lib "${sodium_build}/src/libsodium/.libs/libsodium.a")
 set(sodium_cc "${CMAKE_C_COMPILER}")
 if(CMAKE_C_COMPILER_LAUNCHER)
   string(REPLACE ";" " " sodium_cc "${CMAKE_C_COMPILER_LAUNCHER};${CMAKE_C_COMPILER}")
@@ -72,21 +123,27 @@ endif()
 if(CMAKE_OSX_DEPLOYMENT_TARGET)
   string(APPEND sodium_cflags " -mmacosx-version-min=${CMAKE_OSX_DEPLOYMENT_TARGET}")
 endif()
-# The build and the install are make's, $(MAKE) of the jobs of the build
-# of tt under a Makefile generator.
+# The build is make's, $(MAKE) of the jobs of the build of tt under a
+# Makefile generator; the install, of the headers (those of the sources
+# and version.h, which configure writes) into one tree, make install.
+find_program(ZMQ_VENDOR_MAKE NAMES gmake make)
+if(NOT ZMQ_VENDOR_MAKE)
+  message(FATAL_ERROR "no make, which builds libsodium")
+endif()
 ExternalProject_Add(sodium
-  SOURCE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/libsodium"
-  BINARY_DIR "${CMAKE_BINARY_DIR}/sodium-build"
-  INSTALL_DIR "${sodium_prefix}"
-  CONFIGURE_COMMAND "<SOURCE_DIR>/configure" "--prefix=<INSTALL_DIR>"
-    "--libdir=<INSTALL_DIR>/lib" --disable-shared --enable-static --with-pic
-    --enable-minimal --disable-pie --disable-dependency-tracking
-    --disable-maintainer-mode
+  PREFIX "${sodium_prefix}"
+  SOURCE_DIR "${sodium_src}"
+  BINARY_DIR "${sodium_build}"
+  CONFIGURE_COMMAND "<SOURCE_DIR>/configure" "--prefix=${sodium_install}"
+    "--libdir=${sodium_install}/lib" --disable-shared --enable-static
+    --with-pic --enable-minimal --disable-pie --disable-maintainer-mode
     "CC=${sodium_cc}" "CFLAGS=${sodium_cflags}" "CPPFLAGS=" "LDFLAGS=" "LIBS="
-  BUILD_BYPRODUCTS "${sodium_prefix}/lib/libsodium.a")
+  BUILD_ALWAYS ON
+  INSTALL_COMMAND "${ZMQ_VENDOR_MAKE}" install "INSTALL=install -C"
+  BUILD_BYPRODUCTS "${sodium_lib}")
 # For find_package(sodium) of libzmq (vendor/cmake/Findsodium.cmake).
-set(SODIUM_INCLUDE_DIRS "${sodium_prefix}/include" CACHE PATH "" FORCE)
-set(SODIUM_LIBRARIES "${sodium_prefix}/lib/libsodium.a" CACHE FILEPATH "" FORCE)
+set(SODIUM_INCLUDE_DIRS "${sodium_install}/include" CACHE PATH "" FORCE)
+set(SODIUM_LIBRARIES "${sodium_lib}" CACHE FILEPATH "" FORCE)
 list(INSERT CMAKE_MODULE_PATH 0 "${CMAKE_CURRENT_SOURCE_DIR}/cmake")
 
 macro(zmq_off)
@@ -146,8 +203,8 @@ endif()
 set(sodium_archive "${CMAKE_BINARY_DIR}/lib/libsodium.a")
 add_custom_command(
   OUTPUT "${sodium_archive}"
-  COMMAND "${CMAKE_COMMAND}" -E copy "${sodium_prefix}/lib/libsodium.a" "${sodium_archive}"
-  DEPENDS sodium "${sodium_prefix}/lib/libsodium.a"
+  COMMAND "${CMAKE_COMMAND}" -E copy_if_different "${sodium_lib}" "${sodium_archive}"
+  DEPENDS sodium "${sodium_lib}"
   VERBATIM)
 add_custom_target(zmq ALL DEPENDS "${zmq_archive}" "${sodium_archive}")
 

@@ -177,6 +177,26 @@ jobs:
           . .env/activate.sh
           timeout --kill-after=30 300 bench/smoke.sh
 
+      # An incremental build follows the libsodium of the checkout: another
+      # tag of the submodule is built and linked, and so is the pinned one
+      # again (vendor/CMakeLists.txt names the build tree of libsodium after
+      # its commit).
+      - name: Rebuild on a libsodium update
+        if: matrix.extras
+        run: |
+          linked() {
+            strings _build/link/default/libzmq/libsodium.a | grep -xE '1\.0\.[0-9]+' | sort -u
+          }
+          pinned=$(git -C vendor/libsodium rev-parse HEAD)
+          want=$(linked)
+          git -C vendor/libsodium fetch --quiet --depth 1 origin tag 1.0.21-RELEASE
+          git -C vendor/libsodium checkout --quiet 1.0.21-RELEASE
+          tt package build
+          [ "$(linked)" = 1.0.21 ] || { echo "::error::linked libsodium $(linked), not 1.0.21"; exit 1; }
+          git -C vendor/libsodium checkout --quiet "$pinned"
+          tt package build
+          [ "$(linked)" = "$want" ] || { echo "::error::linked libsodium $(linked), not $want"; exit 1; }
+
       # The product of the libzmq of the system. tt test builds the default
       # product, so the suite runs by the luatest of .rocks.
       - name: Test the system product
