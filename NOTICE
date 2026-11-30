@@ -1,0 +1,23 @@
+tarantool-zmq is BSD-2-Clause (LICENSE).
+
+The module zmq/lib.so of the binary rock, the default product of
+app.manifest.toml, has these libraries linked in, built from the
+submodules of this repository:
+
+* libzmq 4.3.5, vendor/libzmq: Mozilla Public License 2.0
+  (vendor/libzmq/LICENSE). Copyright the libzmq authors
+  (https://github.com/zeromq/libzmq/blob/v4.3.5/AUTHORS). Unmodified; its
+  source is https://github.com/zeromq/libzmq at the tag v4.3.5, and the
+  source rock of tarantool-zmq carries it too.
+
+* libsodium 1.0.22, vendor/libsodium: ISC License
+  (vendor/libsodium/LICENSE). Copyright (c) 2013-2026 Frank Denis.
+  Unmodified; its source is https://github.com/jedisct1/libsodium at the
+  tag 1.0.22-RELEASE.
+
+On Linux the module also has parts of the GNU C++ library (libstdc++) of
+the compiler that built it linked in, under the GCC Runtime Library
+Exception, which asks for no notice.
+
+The product system of app.manifest.toml links the libzmq of the system
+instead, and none of the above.

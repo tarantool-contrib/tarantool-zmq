@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # What a build of zmq needs besides tt and Tarantool: CMake, a C and a C++
-# compiler and make, which build the libzmq of its submodule vendor/libzmq.
+# compiler and make, which build the libzmq and the libsodium of its
+# submodules vendor/libzmq and vendor/libsodium (libsodium by its generated
+# configure: no autotools).
 # Run by bash in the root of rocks-repo before the package is checked out,
 # ARCH naming the target.
 #

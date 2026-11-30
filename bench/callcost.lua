@@ -23,6 +23,8 @@ ffi.cdef[[
     int zmq_bind(void *s, const char *addr);
     int zmq_connect(void *s, const char *addr);
     int zmq_setsockopt(void *s, int option, const void *optval, size_t len);
+    int zmq_close(void *s);
+    int zmq_ctx_term(void *ctx);
 ]]
 local Z = ffi.load('libzmq.so.5')
 local payload = string.rep('x', size)
@@ -43,6 +45,10 @@ local function c_module()
     return t
 end
 
+-- The time per message that went through: a send ZMQ_DONTWAIT refuses
+-- (EAGAIN) is not waited for nor counted, and a batch receives what it
+-- sent, so the loop measures what it moved rather than asserting it moved
+-- everything.
 local function ffi_tuned()
     local ctx = Z.zmq_ctx_new()
     local pull, push = Z.zmq_socket(ctx, 7), Z.zmq_socket(ctx, 8)
@@ -53,28 +59,36 @@ local function ffi_tuned()
     assert(Z.zmq_connect(push, 'inproc://cost2') == 0)
     local msg = ffi.new('zmq_msg_t')
     Z.zmq_msg_init(msg)
-    local got, sent = 0, 0
+    local moved = 0
     local t0 = clock.monotonic()
     for _ = 1, rounds do
+        local sent = 0
         for _ = 1, batch do
             if Z.zmq_send(push, payload, #payload, 1) >= 0 then sent = sent + 1 end
         end
-        for _ = 1, batch do
-            if Z.zmq_msg_recv(msg, pull, 1) >= 0 then
-                got = got + #ffi.string(Z.zmq_msg_data(msg), Z.zmq_msg_size(msg))
+        for _ = 1, sent do
+            if Z.zmq_msg_recv(msg, pull, 1) < 0 then break end
+            if #ffi.string(Z.zmq_msg_data(msg), Z.zmq_msg_size(msg)) == size then
+                moved = moved + 1
             end
         end
     end
     local t = clock.monotonic() - t0
-    assert(sent == rounds * batch)
-    return t
+    Z.zmq_msg_close(msg)
+    Z.zmq_setsockopt(push, 17, zero, 4) -- ZMQ_LINGER
+    Z.zmq_close(push)
+    Z.zmq_close(pull)
+    Z.zmq_ctx_term(ctx)
+    assert(moved > 0, 'no message went through')
+    return t, moved
 end
 
 local n = rounds * batch
 for _ = 1, 2 do
     common.report({ bench = 'callcost', impl = 'c', size = size,
         ns_per_send_recv = c_module() / n * 1e9 })
+    local t, moved = ffi_tuned()
     common.report({ bench = 'callcost', impl = 'ffi', size = size,
-        ns_per_send_recv = ffi_tuned() / n * 1e9 })
+        ns_per_send_recv = t / moved * 1e9 })
 end
 os.exit(0)

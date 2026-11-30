@@ -4,7 +4,7 @@ manifest_version = "0.1"
 name = "zmq"
 description = "ZeroMQ bindings for Tarantool with fiber-aware (non-blocking) I/O"
 license = "BSD-2-Clause"
-license_files = ["LICENSE"]
+license_files = ["LICENSE", "NOTICE", "vendor/libzmq/LICENSE", "vendor/libsodium/LICENSE"]
 repository = "https://github.com/tarantool-contrib/tarantool-zmq"
 generate_version_lua = true
 
@@ -24,9 +24,10 @@ emmylua = { version = "0.30.0pre1", registry = "https://raw.githubusercontent.co
 path = "zmq"
 include = ["*.lua"]
 
-# libzmq of the submodule vendor/libzmq: libzmq.a, of position-independent
-# code and with no optional dependency, and zmq.h, for the module below to
-# link in (vendor/CMakeLists.txt). Neither is installed nor packed.
+# libzmq of the submodule vendor/libzmq, with CURVE by the libsodium of
+# vendor/libsodium: libzmq.a and libsodium.a, of position-independent code
+# and with no other dependency, and zmq.h, for the module below to link in
+# (vendor/CMakeLists.txt). None is installed nor packed.
 [components.libzmq]
 path = "vendor"
 include = []
@@ -37,12 +38,14 @@ build_type = "Release"
 targets = ["zmq"]
 output = [
     { path = "lib/libzmq.a", to = "link" },
+    { path = "lib/libsodium.a", to = "link" },
     { path = "include/zmq.h", to = "link" },
 ]
 
-# C core: require('zmq.lib'), with libzmq linked in: the module needs the C
-# library alone (static = true checks it), and exports luaopen_zmq_lib
-# alone (lib.map), so its libzmq is never another module's.
+# C core: require('zmq.lib'), with libzmq and libsodium linked in: the
+# module needs the C library alone (static = true checks it), and exports
+# luaopen_zmq_lib alone (lib.map), so its libzmq and libsodium are never
+# another module's.
 [components.native]
 path = "zmq"
 
@@ -53,7 +56,7 @@ sources = ["lib.c"]
 link = ["libzmq"]
 # libzmq.a, then what it needs: a library named here keeps its place in
 # the link, after the archive that needs it.
-libraries = ["zmq"]
+libraries = ["zmq", "sodium"]
 cflags = ["-Wall", "-Wextra"]
 static = true
 
