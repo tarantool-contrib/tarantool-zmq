@@ -183,7 +183,8 @@ server:stop()
 frame per message, after the ROUTER's envelope, `[id, method, args]` and
 `[id, true, results]` / `[id, false, error]`, MP_ARRAYs, errors as
 Tarantool's MP_ERROR extension, ids any MP_UINT >= 1, which the server sends
-back as they came). Messages that are not exactly that, one body frame
+back as they came; the wire type is checked on the raw frame, so an id sent
+as an MP_INT or an MP_FLOAT is no id, though it decodes to the same number). Messages that are not exactly that, one body frame
 holding one value with nothing after it, with arrays that are MP_ARRAYs, are
 dropped; a request with a valid id but not of that shape gets an
 `ER_ILLEGAL_PARAMS` error reply.
@@ -211,7 +212,8 @@ dropped; a request with a valid id but not of that shape gets an
   for the reply or to send (the client goes on).
 
 When several of these meet in one call, the cancellation of the calling
-fiber comes first; then a reply the client has accepted, which wins over a
+fiber comes first, always (it is checked after every send and wait, and when
+the call ends); then a reply the client has accepted, which wins over a
 failure of a resend and over the client closing; then that failure or the
 closing; a timeout last.
 

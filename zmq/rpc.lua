@@ -18,7 +18,11 @@
 --   reply    [id, true, results]      server -> client, the method returned
 --            [id, false, error]       server -> client, it failed
 --
---   id       an MP_UINT >= 1, up to UINT64_MAX, unique per client; the
+--   id       an MP_UINT >= 1, up to UINT64_MAX, unique per client: on the
+--            wire a positive fixint (0x01-0x7f) or uint 8/16/32/64 (0xcc-
+--            0xcf), in an array of a fixarray, array 16 or array 32
+--            header. The type is checked on the raw frame: an MP_INT or an
+--            MP_FLOAT, which decode to the same Lua number, is no id. The
 --            server sends it back as it came (msgpack decodes the big ones
 --            as uint64_t cdata). zmq.rpc.client numbers its calls from 1;
 --            a retry resends the request with its id;
@@ -48,7 +52,9 @@
 -- dropped; one to an earlier send of the same call is its reply, also
 -- when it comes while the resend waits for room in a full queue. The order
 -- when several things happen to a call: the cancellation of the calling
--- fiber raises first (FiberIsCancelled); then a reply the reader accepted
+-- fiber raises first (FiberIsCancelled; checked after every send and wait
+-- and once more when the call ends, so it holds whatever the socket
+-- reports); then a reply the reader accepted
 -- wins over a failure of a resend and over the client being closed; then
 -- the failure or the closing; a timeout last.
 
@@ -89,6 +95,30 @@ local function is_array(value)
 end
 
 local UINT64 = ffi.typeof('uint64_t')
+
+---Whether a frame is, by its first bytes, an MP_ARRAY whose first element
+---(the id) is an MP_UINT: a positive fixint or uint 8/16/32/64. The wire
+---type is the protocol, not the Lua value: an MP_FLOAT 1.0 or an MP_INT 1
+---decode as the number 1 too.
+---@param frame string
+---@return boolean
+local function has_uint_id(frame)
+    local head = frame:byte(1)
+    local at
+    if head == nil then
+        return false
+    elseif head >= 0x90 and head <= 0x9f then -- fixarray
+        at = 2
+    elseif head == 0xdc then -- array 16
+        at = 4
+    elseif head == 0xdd then -- array 32
+        at = 6
+    else
+        return false
+    end
+    local marker = frame:byte(at)
+    return marker ~= nil and (marker <= 0x7f or (marker >= 0xcc and marker <= 0xcf))
+end
 
 ---Whether a decoded value is an id: an MP_UINT >= 1, which msgpack decodes
 ---as a number, or as a uint64_t cdata from about 1e14 up to UINT64_MAX.
@@ -248,6 +278,10 @@ end
 ---@param frame string
 ---@return string?
 local function handle_request(methods, frame)
+    if not has_uint_id(frame) then
+        log.warn('zmq.rpc: server: a request without an MP_UINT id, dropped')
+        return nil
+    end
     local ok, req = pcall(mp.decode, frame)
     if not ok or not is_array(req) or not is_id(req[1]) then
         log.warn('zmq.rpc: server: a request it cannot decode, dropped')
@@ -398,6 +432,9 @@ end
 ---@param frame string
 ---@return any[]?
 local function reply_of_frame(frame)
+    if not has_uint_id(frame) then
+        return nil
+    end
     local ok, rep = pcall(mp.decode, frame)
     if not ok or not is_array(rep) or #rep ~= 3 or not is_id(rep[1]) then
         return nil
@@ -524,14 +561,16 @@ local function send_request(state, w, frame, deadline)
     while true do
         local left = deadline - clock.monotonic()
         local ok, err = sock:send(frame, math.max(0, math.min(left, SEND_SLICE)))
+        -- The cancellation first, whatever the send says: when the socket
+        -- closes in the same tick, the core reports ENOTSOCK, not ECANCELED.
+        fiber.testcancel()
         if ok then
             return true
         end
         ---@cast err zmq.Error
         local code = err.code
         if code == ECANCELED then
-            fiber.testcancel()
-            return nil, err
+            return nil, err -- not cancelled: testcancel() did not raise
         elseif ENDS[code] then
             return nil, CLOSED
         elseif code ~= ETIMEDOUT then
@@ -595,6 +634,7 @@ local function exchange(state, w, frame, timeout, attempts)
                 else
                     w.cond:wait(left)
                 end
+                fiber.testcancel()
             end
         end
         if w.reply ~= nil then
@@ -669,6 +709,9 @@ function Client:call(method, args, opts)
     state.waiters[id] = nil
     -- Nothing signals the cond any more: no waiter has it.
     free_conds[#free_conds + 1] = w.cond
+    -- The documented order, whatever happened inside: a cancelled fiber
+    -- gets FiberIsCancelled, not a reply, an error or a timeout.
+    fiber.testcancel()
     if not ok then
         error(reply, 0) -- the fiber was cancelled
     end

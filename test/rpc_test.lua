@@ -468,6 +468,7 @@ g.test_bad_replies = function(cg)
     t.assert(req)
     ---@cast req string[]
     local rid, id = req[1], msgpack.decode(req[2])[1]
+    t.assert_equals(id, 1) -- the frames by hand below are for id 1
     for _, bad in ipairs({
         { rid, msgpack.encode({ id, true, { 'trailing' } }) .. 'junk' },
         { rid, msgpack.encode({ id, true, { 'part 1' } }), msgpack.encode({ id, true, { 'part 2' } }) },
@@ -482,6 +483,9 @@ g.test_bad_replies = function(cg)
         { rid, msgpack.encode({ id, false, 'a string' }) },
         { rid, msgpack.encode(setmetatable({ id, true, { 'map' } }, AS_MAP)) },
         { rid, msgpack.encode({ ffi.cast('uint64_t', -1), true, { 'big id' } }) },
+        -- Ids that decode as 1 but are no MP_UINT: an MP_FLOAT, an MP_INT.
+        { rid, '\x93\xca\x3f\x80\x00\x00\xc3' .. msgpack.encode({ 'float id' }) },
+        { rid, '\x93\xd0\x01\xc3' .. msgpack.encode({ 'int id' }) },
     }) do
         assert(router:send_multipart(bad))
     end
@@ -546,7 +550,14 @@ end
 -- Re-check 3: a reply the reader accepted wins over a failure of the
 -- resend that comes after it (here: the context terminates while the
 -- resend waits for room in the queue).
-g.test_reply_wins_over_send_error = function()
+---One run of the case: the reader takes the reply while the resend waits
+---for room, then the context terminates. Whether the run hit the case (the
+---call had not completed, its resend was not out at the close), and the
+---result of the call.
+---@return boolean exercised
+---@return boolean ok
+---@return any res
+local function reply_then_close()
     local ctx = zmq.context()
     local ep = helper.inproc('reply-wins')
     local router = assert(ctx:socket('router', { bind = ep, rcvhwm = 1 }))
@@ -563,15 +574,90 @@ g.test_reply_wins_over_send_error = function()
     fiber.sleep(0.25) -- the retry waits for room now
     assert(router:send_multipart({ 'client', msgpack.encode({ 1, true, { 'good' } }) }))
     ---@diagnostic disable-next-line: access-invisible
-    local w = client.state.waiters[1]
+    local waiters = client.state.waiters
+    local w = waiters[1]
     t.assert(w, 'the call waits')
-    while w.reply == nil do
+    local deadline = fiber.clock() + 2
+    while w.reply == nil and fiber.clock() < deadline do
         fiber.yield()
     end
-    ctx:term(0) -- before the resend sees the reply
+    t.assert(w.reply ~= nil, 'the reader took the reply')
+    -- The call has not completed, and its resend is not out: the queue is
+    -- still full. Nothing yields from here to the close.
+    local exercised = waiters[1] == w and f:status() ~= 'dead' and
+        client.socket:send('probe', 0) == nil
+    ctx:term(0)
     local ok, res = f:join(2)
-    t.assert(ok, res)
-    t.assert_equals(res, 'good')
+    return exercised, ok, res
+end
+
+g.test_reply_wins_over_send_error = function()
+    -- The resend sees the reply by itself at the end of its 10 ms slice; a
+    -- run where that happens right before the close does not show the case:
+    -- run it again.
+    for _ = 1, 3 do
+        local exercised, ok, res = reply_then_close()
+        t.assert(ok, res)
+        t.assert_equals(res, 'good')
+        if exercised then
+            return
+        end
+    end
+    t.fail('the call completed before the close each time: the case was not run')
+end
+
+-- Re-check 3, 1: the cancellation of the calling fiber comes first, also
+-- when the socket closes in the same tick (the core then reports ENOTSOCK,
+-- not ECANCELED, to the blocked send).
+g.test_cancel_wins_over_close = function(cg)
+    for _, cancel_first in ipairs({ true, false }) do
+        local _, client = hwm_pair(cg, { timeout = 5 })
+        fill(client)
+        local f = spawn(function() return client:call('blocked') end)
+        fiber.sleep(0.02)
+        if cancel_first then
+            f:cancel()
+            client:close()
+        else
+            client:close()
+            f:cancel()
+        end
+        local ok, err = f:join(2)
+        t.assert_not(ok)
+        t.assert(box.error.is(err), tostring(err))
+        t.assert_equals(err.type, 'FiberIsCancelled')
+    end
+end
+
+-- Re-check 3, 2: the id is an MP_UINT on the wire, whatever it decodes to.
+g.test_request_id_types = function(cg)
+    local server = setup(cg)
+    local dealer = assert(cg.ctx:socket('dealer', { connect = server.endpoint }))
+    local tail = msgpack.encode('record') .. msgpack.encode({ 'x' })
+    local zeros = ('\0'):rep(7)
+    for _, id in ipairs({
+        '\xca\x3f\x80\x00\x00', -- MP_FLOAT 1.0
+        '\xcb\x3f\xf0' .. ('\0'):rep(6), -- MP_DOUBLE 1.0
+        '\xd0\x01', '\xd1\x00\x01', '\xd2\x00\x00\x00\x01', '\xd3' .. zeros .. '\x01', -- MP_INT 1
+        '\xff', '\xd0\xff', -- MP_INT -1
+    }) do
+        assert(dealer:send('\x93' .. id .. tail))
+    end
+    t.assert_equals(dealer:recv(0.05), nil)
+    t.assert_equals(cg.recorded, 0, 'no request with an id of another type ran')
+    -- MP_UINT of every width, in an array of every header.
+    for _, frame in ipairs({
+        '\x93\x01' .. tail, '\x93\xcc\x01' .. tail, '\x93\xcd\x00\x01' .. tail,
+        '\x93\xce\x00\x00\x00\x01' .. tail, '\x93\xcf' .. zeros .. '\x01' .. tail,
+        '\xdc\x00\x03\x01' .. tail, '\xdd\x00\x00\x00\x03\x01' .. tail,
+    }) do
+        assert(dealer:send(frame))
+        local reply = msgpack.decode(dealer:recv(1))
+        t.assert(reply[1] == 1)
+        t.assert_equals(reply[2], true)
+        t.assert_equals(reply[3], { 'x' })
+    end
+    t.assert_equals(cg.recorded, 7)
 end
 
 -- Review 6: a client dropped without close() is collected, and its socket
