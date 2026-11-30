@@ -231,7 +231,44 @@ lctx_new(lua_State *L)
 	free(name_copy);
 	c->sh = sh;
 	c->ctx = sh->ctx;
+	lua_getfield(L, LUA_REGISTRYINDEX, CTX_LIVE);
+	lua_pushlightuserdata(L, c);
+	lua_pushvalue(L, -3);
+	lua_rawset(L, -3);
+	lua_pop(L, 1);
 	return 1;
+}
+
+/** Make the table CTX_LIVE of the state, if there is none yet. */
+void
+ctx_live_init(lua_State *L)
+{
+	lua_getfield(L, LUA_REGISTRYINDEX, CTX_LIVE);
+	bool exists = lua_istable(L, -1);
+	lua_pop(L, 1);
+	if (exists)
+		return;
+	lua_newtable(L);
+	lua_createtable(L, 0, 1);
+	lua_pushliteral(L, "v");
+	lua_setfield(L, -2, "__mode");
+	lua_setmetatable(L, -2);
+	lua_setfield(L, LUA_REGISTRYINDEX, CTX_LIVE);
+}
+
+/**
+ * Whether the context @a c of this state is garbage: collected, or to be
+ * finalized in the collection that runs the caller, a finalizer.
+ */
+bool
+ctx_is_garbage(lua_State *L, struct zctx *c)
+{
+	lua_getfield(L, LUA_REGISTRYINDEX, CTX_LIVE);
+	lua_pushlightuserdata(L, c);
+	lua_rawget(L, -2);
+	bool garbage = lua_isnil(L, -1);
+	lua_pop(L, 2);
+	return garbage;
 }
 
 int

@@ -50,6 +50,27 @@ function helper.pair(ctx, atype, btype)
     return a, b
 end
 
+---The threads of the process but the coio pool of Tarantool (it grows on
+---demand), and its open fds; nil where there is no /proc (macOS).
+---@return {threads: integer, fds: integer}?
+function helper.os_resources()
+    local fio = require('fio')
+    local tasks = fio.listdir('/proc/self/task')
+    if tasks == nil then
+        return nil
+    end
+    local threads = 0
+    for _, task in ipairs(tasks) do
+        local f = io.open('/proc/self/task/' .. task .. '/comm')
+        local name = f and f:read('*l')
+        if f then f:close() end
+        if name ~= nil and name ~= 'coio' then
+            threads = threads + 1
+        end
+    end
+    return { threads = threads, fds = #fio.listdir('/proc/self/fd') }
+end
+
 ---Assert `err` is a ZMQError of `op` with errno `code`.
 ---@param err any
 ---@param op string

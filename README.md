@@ -117,10 +117,11 @@ Notes:
 * Any number of fibers may use one socket. A socket belongs to the thread
   (Lua state) that made it: it cannot be passed to another thread.
 * A socket keeps its context alive. A context that is garbage-collected
-  closes its remaining sockets with linger 0 (dropping what they queued) and
-  terminates in a background thread; call `ctx:term()` to deliver queued
-  messages. The linger of the sockets bounds `ctx:term()`: it is 1 s unless
-  set (libzmq's own default, `-1`, waits forever for a peer that is gone).
+  closes its remaining sockets, and those collected with it, with linger 0
+  (dropping what they queued) and terminates in a background thread; call
+  `ctx:term()` to deliver queued messages. The linger of the sockets bounds
+  `ctx:term()`: it is 1 s unless set (libzmq's own default, `-1`, waits
+  forever for a peer that is gone).
 * `ZMQ_RCVTIMEO`/`ZMQ_SNDTIMEO` are not used: pass timeouts to the calls.
 * `bind` to a host name resolves it in the calling thread.
 * A fiber cancelled while it waits gets ECANCELED; `zmq.poll()` raises

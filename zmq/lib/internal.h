@@ -91,6 +91,13 @@
 #define CTX_MT "zmq.context"
 #define SOCK_MT "zmq.socket"
 #define PROXY_MT "zmq.proxy"
+/**
+ * A table of the registry of each state: the zctx (light userdata) -> its
+ * userdata, weak values. Lua clears a value that is garbage, finalizer
+ * pending included, before any finalizer runs: a finalizer finds there
+ * whether the context goes in the same collection.
+ */
+#define CTX_LIVE "zmq.contexts"
 
 /* Wait forever: what TIMEOUT_INFINITY of Tarantool is, not in module.h. */
 #define TIMEOUT_INFINITY (365.0 * 86400 * 100)
@@ -330,6 +337,12 @@ lctx_new(lua_State *L);
 
 ZMQ_HIDDEN int
 lctx_gc(lua_State *L);
+
+ZMQ_HIDDEN void
+ctx_live_init(lua_State *L);
+
+ZMQ_HIDDEN bool
+ctx_is_garbage(lua_State *L, struct zctx *c);
 
 ZMQ_HIDDEN int
 lctx_term(lua_State *L);

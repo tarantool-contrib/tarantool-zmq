@@ -371,6 +371,50 @@ ggc.test_gc_with_pending_messages = function()
     t.assert(clock.monotonic() - start < 5)
 end
 
+-- Contexts collected with their sockets (the sockets first, as the newer
+-- objects) or terminated give back their threads (libzmq's I/O thread and
+-- reaper, the thread of a collected one's term) and their fds: with the
+-- queued messages of the sockets kept, the term of a collected context
+-- waited for them forever (linger -1), in a thread of its own.
+ggc.test_contexts_free_threads = function()
+    collectgarbage()
+    collectgarbage()
+    t.skip_if(helper.os_resources() == nil, 'no /proc')
+    local function resources()
+        return helper.os_resources() --[[@as {threads: integer, fds: integer}]]
+    end
+    local base = resources()
+    -- Back to the baseline, or below (the threads of a term before it).
+    local function settled()
+        local deadline = clock.monotonic() + 5
+        local now = resources()
+        while (now.threads > base.threads or now.fds > base.fds) and
+                clock.monotonic() < deadline do
+            fiber.sleep(0.01)
+            now = resources()
+        end
+        t.assert_le(now.threads, base.threads, 'threads')
+        t.assert_le(now.fds, base.fds, 'fds')
+    end
+    for _ = 1, 10 do
+        local ctx = zmq.context({ linger = -1 })
+        local s = assert(ctx:socket('push', { connect = 'tcp://127.0.0.1:1' }))
+        s:send('pending', 0)
+        assert(ctx:socket('pull', { bind = helper.inproc('gc') }))
+    end
+    t.assert_gt(resources().threads, base.threads)
+    collectgarbage()
+    collectgarbage()
+    settled()
+    for _ = 1, 10 do
+        local ctx = zmq.context({ linger = -1 })
+        local s = assert(ctx:socket('push', { connect = 'tcp://127.0.0.1:1' }))
+        s:send('pending', 0)
+        ctx:term(0)
+    end
+    settled()
+end
+
 ggc.test_socket_keeps_context = function()
     local ep = helper.inproc('keep')
     local a = assert(zmq.context():socket('pair'))

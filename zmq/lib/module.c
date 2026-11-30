@@ -212,6 +212,7 @@ luaopen_zmq_lib(lua_State *L)
 	register_type(L, CTX_MT, lctx_gc);
 	register_type(L, SOCK_MT, lsock_gc);
 	register_type(L, PROXY_MT, lproxy_gc);
+	ctx_live_init(L);
 	lua_newtable(L);
 	luaL_register(L, NULL, funcs);
 	push_opt_table(L, socket_opts);
