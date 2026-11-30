@@ -354,3 +354,189 @@ g.test_usage = function(cg)
     t.assert_equals(c2.socket.opts.linger, 0)
     c2:close()
 end
+
+-- {{{ Regressions of the review of 8970a74
+
+---Run `fn` in a joinable fiber.
+---@param fn function
+---@return any
+local function spawn(fn)
+    local f = fiber.new(fn)
+    f:set_joinable(true)
+    return f
+end
+
+---A ROUTER the test answers by hand, and a client of it whose sends block
+---once a couple of requests are queued (sndhwm 1, rcvhwm 1).
+---@param cg table
+---@param copts table
+---@return zmq.Socket router
+---@return zmq.rpc.Client client
+local function hwm_pair(cg, copts)
+    local ep = helper.inproc('hwm')
+    local router = assert(cg.ctx:socket('router', { bind = ep, rcvhwm = 1 }))
+    copts.connect = ep
+    copts.context = cg.ctx
+    copts.options = { sndhwm = 1, routing_id = 'client' }
+    return router, assert(rpc.client(copts))
+end
+
+---Fill the queue of the client with calls nobody answers.
+---@param client zmq.rpc.Client
+local function fill(client)
+    for _ = 1, 10 do
+        fiber.create(function()
+            pcall(client.call, client, 'fill', {}, { timeout = 30 })
+        end)
+    end
+    fiber.sleep(0.02)
+end
+
+-- Review 1: the reply to the first attempt comes while the send of the
+-- retry is blocked on the high-water mark.
+g.test_reply_during_blocked_retry = function(cg)
+    local router, client = hwm_pair(cg, { timeout = 0.2, retries = 1 })
+    -- The router reads nothing: the queue of the client stays full.
+    local f = spawn(function() return client:call('m') end)
+    -- The call goes first, before the fillers: its id is 1.
+    ---@diagnostic disable-next-line: access-invisible
+    while client.seq < 1 do
+        fiber.sleep(0.001)
+    end
+    fill(client)
+    -- The first attempt times out at 0.2 s; its retry blocks until 0.4 s.
+    fiber.sleep(0.3)
+    assert(router:send_multipart({ 'client', msgpack.encode({ 1, true, { 'good' } }) }))
+    local ok, res = f:join(2)
+    t.assert(ok, res)
+    t.assert_equals(res, 'good')
+end
+
+-- Found with review 1: a send that fails on the full queue may take the
+-- wake-up of the reader for a reply that came in (libzmq processes its
+-- commands then, the ZMQ_FD edge is gone, and the core wakes the other
+-- fibers on a successful try only). A blocked call wakes the reader.
+g.test_reply_edge_taken_by_failed_send = function(cg)
+    local router, client = hwm_pair(cg, { timeout = 0.5 })
+    local f = spawn(function() return client:call('m') end)
+    ---@diagnostic disable-next-line: access-invisible
+    while client.seq < 1 do
+        fiber.sleep(0.001)
+    end
+    fill(client)
+    fiber.sleep(0.05)
+    assert(router:send_multipart({ 'client', msgpack.encode({ 1, true, { 'good' } }) }))
+    -- Before the event loop sees the edge: a send that fails takes it.
+    t.assert_equals(client.socket:send('x', 0), nil)
+    local ok, res = f:join(2)
+    t.assert(ok, res)
+    t.assert_equals(res, 'good')
+end
+
+-- Review 3: cancelling a call blocked in its send is a cancellation, not
+-- the client closing.
+g.test_cancel_blocked_send = function(cg)
+    local _, client = hwm_pair(cg, { timeout = 5 })
+    fill(client)
+    local f = spawn(function() return client:call('blocked') end)
+    fiber.sleep(0.02)
+    f:cancel()
+    local ok, err = f:join(2)
+    t.assert_not(ok)
+    t.assert(box.error.is(err), tostring(err))
+    t.assert_equals(err.type, 'FiberIsCancelled')
+    t.assert_not(client:is_closed())
+end
+
+-- Review 4: replies that are not one frame of [id, boolean, results or
+-- error] with nothing after it are dropped, and leave the waiter alone.
+g.test_bad_replies = function(cg)
+    local ep = helper.inproc('bad-replies')
+    local router = assert(cg.ctx:socket('router', { bind = ep }))
+    local client = assert(rpc.client({ connect = ep, context = cg.ctx, timeout = 2 }))
+    local f = spawn(function() return client:call('m') end)
+    local req = router:recv_multipart(1)
+    t.assert(req)
+    ---@cast req string[]
+    local rid, id = req[1], msgpack.decode(req[2])[1]
+    for _, bad in ipairs({
+        { rid, msgpack.encode({ id, true, { 'trailing' } }) .. 'junk' },
+        { rid, msgpack.encode({ id, true, { 'part 1' } }), msgpack.encode({ id, true, { 'part 2' } }) },
+        { rid, msgpack.encode({ id, true, 42 }) },
+        { rid, msgpack.encode({ id, 'yes', { 'not a boolean' } }) },
+        { rid, msgpack.encode({ id }) },
+        { rid, msgpack.encode({ id, true, { 'long' }, 'extra' }) },
+    }) do
+        assert(router:send_multipart(bad))
+    end
+    assert(router:send_multipart({ rid, msgpack.encode({ id, true, { 'good' } }) }))
+    local ok, res = f:join(3)
+    t.assert(ok, res)
+    t.assert_equals(res, 'good')
+end
+
+-- Review 4: requests that are not one frame of [id, method, args] with
+-- nothing after it do not run.
+g.test_bad_requests = function(cg)
+    local server = setup(cg)
+    local dealer = assert(cg.ctx:socket('dealer', { connect = server.endpoint }))
+    assert(dealer:send(msgpack.encode({ 1, 'count', { 'trailing' } }) .. 'junk'))
+    assert(dealer:send_multipart({ msgpack.encode({ 2, 'count', { 'multipart' } }), 'x' }))
+    assert(dealer:send(msgpack.encode({ 'id', 'count', { 'id' } })))
+    assert(dealer:send(msgpack.encode({ 0, 'count', { 'zero' } })))
+    t.assert_equals(dealer:recv(0.05), nil)
+    -- An id, but not [id, method, args]: an error reply to that id, and the
+    -- method does not run.
+    assert(dealer:send(msgpack.encode({ 3, 'count', { 'long' }, 'extra' })))
+    assert(dealer:send(msgpack.encode({ 4, 'count' })))
+    assert(dealer:send(msgpack.encode({ 5, 'count', 'not an array' })))
+    for id = 3, 5 do
+        local reply = msgpack.decode(dealer:recv(1))
+        t.assert_equals(reply[1], id)
+        t.assert_equals(reply[2], false)
+        t.assert_equals(reply[3].code, box.error.ILLEGAL_PARAMS)
+    end
+    t.assert_equals(cg.calls, {})
+end
+
+-- Review 6: a client dropped without close() is collected, and its socket
+-- closed, while messages keep coming faster than the tick of the reader.
+g.test_collected_under_traffic = function(cg)
+    local ep = helper.inproc('gc')
+    local router = assert(cg.ctx:socket('router', { bind = ep }))
+    ---@return zmq.Socket
+    local function abandoned_client_socket()
+        local client = assert(rpc.client({
+            connect = ep, context = cg.ctx, options = { routing_id = 'gone' },
+        }))
+        return client.socket
+    end
+    local sock = abandoned_client_socket()
+    local sender = fiber.create(function()
+        while true do
+            router:send_multipart({ 'gone', 'noise' })
+            fiber.sleep(0.01)
+        end
+    end)
+    collectgarbage()
+    collectgarbage()
+    local deadline = fiber.clock() + 0.5
+    while not sock:is_closed() and fiber.clock() < deadline do
+        fiber.sleep(0.01)
+    end
+    sender:cancel()
+    t.assert(sock:is_closed(), 'the socket of the collected client is closed')
+end
+
+-- Review 7: workers and retries must be finite.
+g.test_infinite_counts = function(cg)
+    t.assert_error_msg_contains('workers must be an integer >= 1', rpc.server,
+        { bind = helper.inproc('inf'), methods = {}, context = cg.ctx, workers = math.huge })
+    t.assert_error_msg_contains('retries must be an integer >= 0', rpc.client,
+        { connect = helper.inproc('inf'), context = cg.ctx, retries = math.huge })
+    local _, client = setup(cg)
+    t.assert_error_msg_contains('retries must be an integer >= 0', client.call, client,
+        'add', { 1, 2 }, { retries = math.huge })
+end
+
+-- }}}

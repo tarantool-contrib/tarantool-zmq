@@ -540,3 +540,96 @@ g.test_serve_usage = function(cg)
 end
 
 -- }}}
+
+-- {{{ Regressions of the review of 8970a74
+
+-- Review 2: a codec that cannot encode nil, nor the default error reply,
+-- does not leave REP owing a reply: the last resort is an empty frame.
+g.test_serve_rep_codec_without_nil = function(cg)
+    local strings_only = {
+        encode = function(v)
+            if type(v) ~= 'string' then
+                error('strings only')
+            end
+            return v
+        end,
+        decode = function(s) return s end,
+    }
+    local rep, req = pair(cg.ctx, 'rep', 'req', { codec = strings_only })
+    local server = rep:serve(function(msg)
+        if msg == 'nil' then
+            return nil
+        end
+        return 're: ' .. msg
+    end, { decode = true })
+    assert(req:send('nil'))
+    t.assert_equals(req:recv(1), '')
+    assert(req:send('b'))
+    t.assert_equals(req:recv(1), 're: b')
+    server:stop()
+end
+
+-- Found with review 2: a REP that owes a reply it does not know (taken by
+-- hand) fails with EFSM in the server, which stops, instead of retrying
+-- with fiber.yield() and starving the event loop.
+g.test_serve_rep_efsm_stops = function(cg)
+    local rep, req = pair(cg.ctx, 'rep', 'req')
+    assert(req:send('taken by hand'))
+    t.assert_equals(rep:recv(1), 'taken by hand')
+    local server = rep:serve(function(msg) return msg end)
+    wait_for(function() return not server:is_running() end, 2)
+    -- The socket is the caller's again, and still owes its reply.
+    assert(rep:send('by hand'))
+    t.assert_equals(req:recv(1), 'by hand')
+end
+
+-- Review 5: on ROUTER with decode, box.NULL is a value to reply with; only
+-- nil sends nothing.
+g.test_serve_router_null_reply = function(cg)
+    local router, dealer = pair(cg.ctx, 'router', 'dealer')
+    local server = router:serve(function(v)
+        if v == 'fail' then
+            error('x')
+        end
+        return v -- an MP_NIL comes in as box.NULL
+    end, { decode = true, on_error = function() return box.NULL end })
+    assert(dealer:send_value(box.NULL))
+    local v, err = dealer:recv_value(1)
+    t.assert_equals(err, nil)
+    t.assert(v == box.NULL and type(v) == 'cdata', 'a box.NULL reply')
+    assert(dealer:send_value('fail'))
+    v, err = dealer:recv_value(1)
+    t.assert_equals(err, nil)
+    t.assert(v == box.NULL and type(v) == 'cdata', 'the box.NULL of on_error')
+    server:stop()
+end
+
+-- Review 7: workers must be finite.
+g.test_serve_infinite_workers = function(cg)
+    local pull = assert(cg.ctx:socket('pull'))
+    t.assert_error_msg_contains('workers must be an integer >= 1',
+        pull.serve, pull, function() end, { workers = math.huge })
+    t.assert_error_msg_contains('workers must be an integer >= 1',
+        pull.serve, pull, function() end, { workers = 0 / 0 })
+end
+
+-- Review: the msgpack codec does not depend on msgpack.cfg of the
+-- application: a box.error stays one.
+g.test_codec_msgpack_cfg = function(cg)
+    local a, b = pair(cg.ctx, 'pair', 'pair')
+    local old = msgpack.cfg.encode_error_as_ext
+    msgpack.cfg({ encode_error_as_ext = false })
+    local ok, err = pcall(function()
+        assert(a:send_value(box.error.new({ type = 'MyError', reason = 'kept' })))
+        local v = b:recv_value(1)
+        t.assert(box.error.is(v), 'a box.error')
+        t.assert_equals(v.type, 'MyError')
+        t.assert_equals(v.message, 'kept')
+    end)
+    msgpack.cfg({ encode_error_as_ext = old })
+    if not ok then
+        error(err, 0)
+    end
+end
+
+-- }}}

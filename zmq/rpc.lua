@@ -27,31 +27,43 @@
 --
 -- A failure is a box.error as the method raised it; another error value
 -- is a ClientError ER_PROC_LUA with its tostring() as the message, an
--- unknown method ER_NO_SUCH_PROC, as with net.box. Requests the server
--- cannot decode are dropped (and logged): there is no id to answer.
+-- unknown method ER_NO_SUCH_PROC, as with net.box.
+--
+-- Strictness. A message is one frame holding one msgpack value and nothing
+-- after it. A request that is not one, or has no id (an integer >= 1), is
+-- dropped and logged: there is no id to answer; one with an id that is not
+-- [id, string, array] gets an ER_ILLEGAL_PARAMS error reply. A reply that
+-- is not [id, true, array] or [id, false, error] is dropped and logged, and
+-- leaves the call waiting for a good one.
 --
 -- Timeouts, retries. A call waits `timeout` seconds for its reply; then,
 -- with `retries`, sends the request again (Lazy Pirate) and waits again.
 -- A request may then run more than once: retries are for idempotent
 -- methods only. A reply that comes after its call has given up is
--- dropped; one to an earlier send of the same call is its reply.
+-- dropped; one to an earlier send of the same call is its reply, also
+-- when it comes while the resend waits for room in a full queue.
 
 local fiber = require('fiber')
 local errno = require('errno')
 local log = require('log')
-local msgpack = require('msgpack')
 local clock = require('clock') --[[@as {monotonic: fun(): number}]]
+local codec = require('zmq.codec')
 local serve = require('zmq.serve')
 
 ---@type zmq.lib
 local lib = require('zmq.lib')
 
-local ETIMEDOUT = errno.ETIMEDOUT
+local ETIMEDOUT, ECANCELED = errno.ETIMEDOUT, errno.ECANCELED
 
--- A serializer of its own: the wire format needs errors as MP_ERROR,
--- whatever msgpack.cfg of the application says.
-local mp = msgpack.new()
-mp.cfg({ encode_error_as_ext = true })
+-- The msgpack codec of zmq/codec.lua: a serializer of its own, so errors
+-- are MP_ERROR whatever msgpack.cfg of the application says, and a frame is
+-- one value with nothing after it.
+local mp = codec.msgpack
+
+-- How long a send waits at a time when the queue of the socket is full, so
+-- that a reply to an earlier attempt of the call, which may come meanwhile,
+-- is seen.
+local SEND_SLICE = 0.01
 
 -- How often the reader of a client checks whether the client was
 -- garbage-collected without close().
@@ -137,8 +149,7 @@ end
 ---@param name string
 ---@param usage string
 local function check_count(value, name, usage)
-    if value ~= nil and (type(value) ~= 'number' or value < 0 or
-                         value ~= math.floor(value)) then
+    if value ~= nil and not serve.is_integer(value, 0) then
         usage_error(3, 'Usage: %s: %s must be an integer >= 0', usage, name)
     end
 end
@@ -199,12 +210,12 @@ end
 ---@return string?
 local function handle_request(methods, frame)
     local ok, req = pcall(mp.decode, frame)
-    if not ok or type(req) ~= 'table' or type(req[1]) ~= 'number' then
+    if not ok or type(req) ~= 'table' or not serve.is_integer(req[1], 1) then
         log.warn('zmq.rpc: server: a request it cannot decode, dropped')
         return nil
     end
     local id, method, args = req[1], req[2], req[3]
-    if type(method) ~= 'string' or (args ~= nil and type(args) ~= 'table') then
+    if #req ~= 3 or type(method) ~= 'string' or type(args) ~= 'table' then
         return mp.encode({ id, false, box.error.new(box.error.ILLEGAL_PARAMS,
             'zmq.rpc: a request is [id, method, args]') })
     end
@@ -212,7 +223,7 @@ local function handle_request(methods, frame)
     if fn == nil then
         return mp.encode({ id, false, box.error.new(box.error.NO_SUCH_PROC, method) })
     end
-    local n = args and #args or 0
+    local n = #args
     if n > 0 then
         ---@cast args any[]
         for i = 1, n do
@@ -244,7 +255,7 @@ function M.server(opts)
         usage_error(2, 'Usage: %s: methods must be a table of functions', SERVER_USAGE)
     end
     local workers = opts.workers or DEFAULT_WORKERS
-    if type(workers) ~= 'number' or workers < 1 or workers ~= math.floor(workers) then
+    if not serve.is_integer(workers, 1) then
         usage_error(2, 'Usage: %s: workers must be an integer >= 1', SERVER_USAGE)
     end
     local ctx = context_of(opts.context, SERVER_USAGE)
@@ -342,32 +353,53 @@ local function close_state(state)
     end
 end
 
+---The reply in a frame: [id, true, results] or [id, false, error], one
+---msgpack value with nothing after it; nil if it is not one.
+---@param frame string
+---@return any[]?
+local function reply_of_frame(frame)
+    local ok, rep = pcall(mp.decode, frame)
+    if not ok or type(rep) ~= 'table' or #rep ~= 3 or
+       not serve.is_integer(rep[1], 1) then
+        return nil
+    end
+    local status = rep[2]
+    if status == true then
+        if type(rep[3]) ~= 'table' then
+            return nil
+        end
+    elseif status ~= false or rep[3] == nil then
+        return nil
+    end
+    return rep
+end
+
 ---Receive the replies and hand each to its call.
 ---@param state zmq.rpc.ClientState
 ---@param ref {client: zmq.rpc.Client?} weak
 local function reader(state, ref)
     local sock, waiters = state.socket, state.waiters
-    while not state.closed and not sock:is_closed() do
-        local frame, err = sock:recv(READER_TICK)
-        if frame ~= nil then
-            local ok, rep = pcall(mp.decode, frame)
-            if ok and type(rep) == 'table' then
-                local w = waiters[rep[1]]
+    -- The weak reference is checked on each message too: a peer may send
+    -- more often than the tick.
+    while not state.closed and not sock:is_closed() and ref.client ~= nil do
+        local parts, err = sock:recv_multipart(READER_TICK)
+        if parts ~= nil then
+            ---@cast parts string[]
+            local rep = #parts == 1 and reply_of_frame(parts[1] --[[@as string]]) or nil
+            if rep ~= nil then
+                local id = rep[1] --[[@as integer]]
+                local w = waiters[id]
                 if w ~= nil and w.reply == nil then
                     w.reply = rep
                     w.cond:signal()
                 end
                 -- No waiter: the reply of a call that timed out. Dropped.
             else
-                log.warn('zmq.rpc: client: a reply it cannot decode, dropped')
-            end
-        elseif err.code == ETIMEDOUT then
-            if ref.client == nil then
-                break
+                log.warn('zmq.rpc: client: a reply that is not one, dropped')
             end
         elseif ENDS[err.code] then
             break
-        else
+        elseif err.code ~= ETIMEDOUT then -- a timeout: the loop checks the client
             log.error('zmq.rpc: client: %s', tostring(err))
             fiber.sleep(0.01)
         end
@@ -430,6 +462,49 @@ local function timeout_error(method, attempts)
     }) --[[@as zmq.Error]]
 end
 
+local CLOSED = 'zmq: rpc client is closed'
+
+---Send the frame of a request, waiting for room in the queue of the socket
+---until `deadline`, or until a reply to the call comes (from an earlier
+---attempt) or the client closes: true when sent, false when not.
+---Cancelling the fiber raises FiberIsCancelled, as in the wait for the
+---reply.
+---@param state zmq.rpc.ClientState
+---@param w zmq.rpc.Waiter
+---@param frame string
+---@param deadline number
+---@return boolean|nil sent
+---@return zmq.Error|string|nil err a string: the client was closed
+local function send_request(state, w, frame, deadline)
+    local sock = state.socket
+    while true do
+        local left = deadline - clock.monotonic()
+        local ok, err = sock:send(frame, math.max(0, math.min(left, SEND_SLICE)))
+        if ok then
+            return true
+        end
+        ---@cast err zmq.Error
+        local code = err.code
+        if code == ECANCELED then
+            fiber.testcancel()
+            return nil, err
+        elseif ENDS[code] then
+            return nil, CLOSED
+        elseif code ~= ETIMEDOUT then
+            return nil, err
+        end
+        -- A try that failed made libzmq process its commands: it may have
+        -- taken the ZMQ_FD edge of a reply that came, and the core wakes
+        -- the other fibers waiting on the socket only after a try that
+        -- succeeds. Reading an option wakes them (lib.c: touched()), the
+        -- reader among them; the senders woken fail again and wake no one.
+        local _ = sock.opts.events
+        if w.reply ~= nil or state.closed or left <= SEND_SLICE then
+            return false
+        end
+    end
+end
+
 ---Send the request and wait for its reply, resending on timeout.
 ---@param state zmq.rpc.ClientState
 ---@param w zmq.rpc.Waiter
@@ -441,22 +516,22 @@ end
 local function exchange(state, w, frame, timeout, attempts)
     local sock = state.socket
     for _ = 1, attempts do
+        -- A reply to an earlier attempt, come while this one was sent.
+        if w.reply ~= nil then
+            return w.reply
+        end
         -- The socket closes before the reader sees it when its context
         -- terminates.
         if state.closed or sock:is_closed() then
-            return nil, 'zmq: rpc client is closed'
+            return nil, CLOSED
         end
         local deadline = clock.monotonic() + timeout
-        local ok, err = sock:send(frame, timeout)
-        if not ok then
-            ---@cast err zmq.Error
-            if err.code ~= ETIMEDOUT then
-                if ENDS[err.code] then
-                    return nil, 'zmq: rpc client is closed'
-                end
-                return nil, err
-            end
-        else
+        local sent, err = send_request(state, w, frame, deadline)
+        if err ~= nil then
+            -- The cast: EmmyLua 0.30.0pre1 counts 3 values here otherwise.
+            return nil, err --[[@as zmq.Error|string]]
+        end
+        if sent then
             while w.reply == nil and not state.closed do
                 local left = deadline - clock.monotonic()
                 if left <= 0 then
@@ -468,13 +543,13 @@ local function exchange(state, w, frame, timeout, attempts)
                     w.cond:wait(left)
                 end
             end
-            if w.reply ~= nil then
-                return w.reply
-            end
+        end
+        if w.reply ~= nil then
+            return w.reply
         end
     end
     if state.closed then
-        return nil, 'zmq: rpc client is closed'
+        return nil, CLOSED
     end
     return nil, nil
 end
@@ -534,7 +609,7 @@ function Client:call(method, args, opts)
     end
     local id = self.seq + 1
     self.seq = id
-    local frame = mp.encode({ id, method, args or {} })
+    local frame = mp.encode({ id, method, args or {} }) -- raises if it cannot
     local w = { cond = table.remove(free_conds) or serve.cond() }
     state.waiters[id] = w
     local ok, reply, err = pcall(exchange, state, w, frame, timeout, retries + 1)

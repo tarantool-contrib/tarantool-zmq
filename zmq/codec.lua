@@ -38,12 +38,18 @@ local json = require('json')
 
 local M = {}
 
----msgpack.decode() reads one value off the front of the data; a frame is
----one value and nothing else.
+-- A serializer of its own: what a value becomes does not depend on
+-- msgpack.cfg of the application (a box.error stays a box.error, as the
+-- MP_ERROR extension). zmq/rpc.lua uses it too.
+local mp = msgpack.new()
+mp.cfg({ encode_error_as_ext = true })
+
+---mp.decode() reads one value off the front of the data; a frame is one
+---value and nothing else.
 ---@param data string
 ---@return any
 local function msgpack_decode(data)
-    local value, pos = msgpack.decode(data)
+    local value, pos = mp.decode(data)
     if pos ~= #data + 1 then
         error(('%d bytes after the value'):format(#data + 1 - pos), 0)
     end
@@ -51,7 +57,7 @@ local function msgpack_decode(data)
 end
 
 ---@type zmq.Codec
-M.msgpack = { name = 'msgpack', encode = msgpack.encode, decode = msgpack_decode }
+M.msgpack = { name = 'msgpack', encode = mp.encode, decode = msgpack_decode }
 ---@type zmq.Codec
 M.json = { name = 'json', encode = json.encode, decode = json.decode }
 

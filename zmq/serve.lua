@@ -9,7 +9,8 @@
 --   router  handler(body, envelope) -> reply, sent back with the envelope:
 --           the frames up to and including the first empty one (the
 --           delimiter of REQ and of DEALERs that add one), or the routing
---           id alone if there is no empty frame; a nil reply sends nothing;
+--           id alone if there is no empty frame; a nil reply sends nothing
+--           (nil itself: box.NULL is a value, which the codec encodes);
 --   pull, sub, dealer
 --           handler(msg), the result is ignored.
 --
@@ -21,12 +22,18 @@
 -- empty frame (with `decode`, the codec's encoding of nil).
 --
 -- Errors. A handler that raises, a frame the codec cannot decode, a reply
--- that cannot be sent: the server goes on; `on_error(err, msg, envelope)`
--- is called. On rep and router, the reply to a request whose handler
--- raised is what on_error returns, treated as the handler's reply would
--- be. The default on_error logs the error and returns
--- `{error = tostring(err)}` with `decode` (inside an array with
--- `multipart`), nil without: so an empty frame on rep, no reply on router.
+-- that cannot be encoded, a reply that cannot be sent: the server goes on;
+-- `on_error(err, msg, envelope)` is called. On rep and router, the reply to
+-- a request that failed before its reply was sent is what on_error
+-- returns, treated as the handler's reply would be (after a failed send
+-- its result is ignored: there is nothing to send it to). The default
+-- on_error logs the error and returns `{error = tostring(err)}` with
+-- `decode` (inside an array with `multipart`), nil without: so an empty
+-- frame on rep, no reply on router. When on_error's result cannot be
+-- encoded either, rep replies with an empty frame, past the codec, and
+-- router sends nothing: a REP socket never stays owing a reply. A REP
+-- that fails with EFSM all the same (another fiber used it) stops the
+-- server.
 
 local fiber = require('fiber')
 local errno = require('errno')
@@ -37,6 +44,7 @@ local codec = require('zmq.codec')
 local lib = require('zmq.lib')
 
 local ETERM = 156384765 -- ZMQ_HAUSNUMERO + 53, not an errno of the system
+local EFSM = 156384763 -- ZMQ_HAUSNUMERO + 51
 local ETIMEDOUT = errno.ETIMEDOUT
 
 -- The failures that end a loop: the socket is closed, its context
@@ -77,6 +85,15 @@ local KINDS = {
 ---@field broadcast fun(self: zmq.Cond)
 
 local M = {}
+
+---Whether `value` is a finite integer >= `min`.
+---@param value any
+---@param min integer
+---@return boolean
+function M.is_integer(value, min)
+    return type(value) == 'number' and value >= min and value < math.huge and
+        value == math.floor(value)
+end
 
 ---A new fiber.cond().
 ---@return zmq.Cond
@@ -247,7 +264,8 @@ local function message_handler(sock, kind, handler, opts)
     ---@param reply any
     ---@return string[]?
     local function reply_frames(reply)
-        if reply == nil then
+        -- Not `reply == nil`: box.NULL is a value, the codec's to encode.
+        if type(reply) == 'nil' then
             if is_router then
                 return nil
             end
@@ -315,8 +333,10 @@ local function message_handler(sock, kind, handler, opts)
         if not ok then
             ok, frames = pcall(reply_frames, report(on_error, frames, msg, envelope))
             if not ok then
+                -- The last resort, which no codec can fail: REP owes a
+                -- reply, ROUTER does not.
                 log.error('zmq: serve: the reply of on_error: %s', tostring(frames))
-                frames = reply_frames(nil)
+                frames = not is_router and { '' } or nil
             end
         end
         if frames == nil then
@@ -342,6 +362,8 @@ local function message_handler(sock, kind, handler, opts)
             if ENDS[err.code] then
                 return false
             end
+            -- There is nothing to send another reply to: the result of
+            -- on_error is not one here.
             report(on_error, err, msg, envelope)
         end
         return true
@@ -398,7 +420,8 @@ end
 ---@param server zmq.Server
 ---@param handle fun(parts: string[]): boolean
 ---@param on_error fun(err: any, msg: any, envelope?: string[]): any
-local function worker(server, handle, on_error)
+---@param is_rep boolean
+local function worker(server, handle, on_error, is_rep)
     local sock = server.socket
     local idle = server.idle
     local turn = server.turn
@@ -420,8 +443,17 @@ local function worker(server, handle, on_error)
                 if ENDS[err.code] then
                     break
                 end
+                if is_rep and err.code == EFSM then
+                    -- REP owes a reply it cannot know: someone else used
+                    -- the socket. Serving it can go no further.
+                    log.error('zmq: serve: %s: the server stops', tostring(err))
+                    server.running = false
+                    break
+                end
                 report(on_error, err)
-                fiber.yield()
+                -- Not fiber.yield(): a failure that repeats would keep the
+                -- event loop from running.
+                fiber.sleep(0.01)
             else
                 ---@cast parts string[]
                 server.busy = server.busy + 1
@@ -429,6 +461,9 @@ local function worker(server, handle, on_error)
                 server.busy = server.busy - 1
                 if not ok then
                     log.error('zmq: serve: %s', tostring(alive))
+                    if is_rep and not sock:is_closed() then
+                        sock:send('') -- REP owes a reply
+                    end
                 elseif not alive then
                     break
                 end
@@ -466,7 +501,7 @@ function M.serve(sock, handler, opts, usage, on_done)
             usage, tostring(stype))
     end
     local workers = opts.workers or 1
-    if type(workers) ~= 'number' or workers < 1 or workers ~= math.floor(workers) then
+    if not M.is_integer(workers, 1) then
         usage_error(3, 'Usage: %s: workers must be an integer >= 1', usage)
     end
     if stype == 'rep' and workers ~= 1 then
@@ -494,7 +529,7 @@ function M.serve(sock, handler, opts, usage, on_done)
         log.error('zmq: serve: %s', tostring(err))
     end
     for _ = 1, workers do
-        local f = fiber.new(worker, server, handle, on_error)
+        local f = fiber.new(worker, server, handle, on_error, stype == 'rep')
         f:name('zmq.serve', { truncate = true })
     end
     return server

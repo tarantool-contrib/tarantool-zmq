@@ -129,7 +129,7 @@ On top of `send`/`recv`, which these leave as they are (`zmq/sugar.lua`,
 
 | | |
 |---|---|
-| `ctx:socket(type, {codec = ...})` | the codec of the socket's values: `'msgpack'` (the default), `'json'` or `{encode = fn, decode = fn}` (`encode` returns a string) |
+| `ctx:socket(type, {codec = ...})` | the codec of the socket's values: `'msgpack'` (the default), `'json'` or `{encode = fn, decode = fn}` (`encode` returns a string). `'msgpack'` is a serializer of the module's own: `msgpack.cfg` of the application does not change it, and a `box.error` stays one (MP_ERROR); a frame is one value with nothing after it |
 | `sock:send_value(value[, timeout \| {timeout =, more =}])` | one frame, the value encoded; a value the codec cannot encode raises |
 | `sock:recv_value([timeout \| {timeout =, meta =}])` | one frame, decoded; a frame the codec cannot decode fails with a `ZMQCodecError` (`err.codec` its name) and is consumed. A nil of msgpack or json is `box.NULL` |
 | `sock:send_values(values[, timeout])`, `sock:recv_values([timeout \| opts])` | the frames of one message, a value each (`box.NULL` for a nil) |
@@ -137,8 +137,8 @@ On top of `send`/`recv`, which these leave as they are (`zmq/sugar.lua`,
 | `sock:serve(handler[, opts])` | serves the messages of a `rep`, `router`, `pull`, `sub` or `dealer` socket in fibers: a `zmq.Server` |
 | `server:stop()`, `server:is_running()` | waiting workers end at once, busy ones once their reply is sent; the socket stays open, the caller's again. A handler may stop its server. Closing the socket stops the server too |
 
-`serve` options: `workers` (fibers that receive and handle, 1 by default;
-must be 1 for `rep`), `decode` (the handler gets values of the socket's
+`serve` options: `workers` (fibers that receive and handle, 1 by default, a
+finite integer; must be 1 for `rep`), `decode` (the handler gets values of the socket's
 codec, and its reply is encoded), `multipart` (the handler gets the array of
 the frames and returns an array; without it a message is one frame and a
 message of more frames is an error), `on_error(err, msg, envelope)`.
@@ -150,17 +150,23 @@ What the handler gets and what happens to its result, by socket type:
 * `router`: `handler(body, envelope)`: `envelope` is the frames up to and
   including the first empty frame (a REQ's or a DEALER's delimiter), or the
   routing id alone when there is none; the result is sent back after the
-  envelope; nil sends nothing.
+  envelope; nil sends nothing (nil only: `box.NULL` is a value, which the
+  codec encodes and sends, as when a handler echoes a msgpack nil).
 * `pull`, `sub`, `dealer`: `handler(msg)`, the result is ignored.
 
 Errors do not stop a server. A handler that raises, a frame the codec cannot
 decode, a message of several frames without `multipart`, a reply that cannot
 be encoded or sent: `on_error(err, msg, envelope)` is called. **On `rep` and
-`router`, the reply to a request that failed is what `on_error` returns**,
-as if the handler had returned it. The default `on_error` logs the error and
-returns `{error = tostring(err)}` with `decode` (`{{error = ...}}` with
-`multipart` too) and nil without: an empty frame on `rep`, no reply on
-`router`. Pass an `on_error` to answer errors in a protocol of your own.
+`router`, the reply to a request that failed before its reply was sent is
+what `on_error` returns**, as if the handler had returned it; after a failed
+send its result is ignored (there is nothing to send it to). The default
+`on_error` logs the error and returns `{error = tostring(err)}` with
+`decode` (`{{error = ...}}` with `multipart` too) and nil without: an empty
+frame on `rep`, no reply on `router`. Pass an `on_error` to answer errors in
+a protocol of your own. If what `on_error` returns cannot be encoded either,
+`rep` replies with an empty frame, past the codec (a REP socket never stays
+owing a reply), and `router` sends nothing. A `rep` server whose socket
+fails with EFSM all the same (another fiber used it) stops.
 
 ```lua
 local rep = assert(zmq.socket('rep', { bind = 'tcp://127.0.0.1:5557', codec = 'json' }))
@@ -175,7 +181,10 @@ server:stop()
 
 `zmq.rpc` (`zmq/rpc.lua`, which documents the wire format: one msgpack frame
 per message, `[id, method, args]` and `[id, true, results]` /
-`[id, false, error]`, errors as Tarantool's MP_ERROR extension).
+`[id, false, error]`, errors as Tarantool's MP_ERROR extension). Messages
+that are not exactly that, one frame and one value with nothing after it,
+are dropped; a request with a valid id but not of that shape gets an
+`ER_ILLEGAL_PARAMS` error reply.
 
 | | |
 |---|---|
@@ -184,7 +193,7 @@ per message, `[id, method, args]` and `[id, true, results]` /
 | `server:stop()`, `server:is_running()` | stops; the socket closes once the methods running have returned, their replies queued |
 | `zmq.rpc.client({connect =, timeout =, retries =, context =, options =})` | a DEALER and a reader fiber; any number of fibers call through one client. `timeout` 1 s and `retries` 0 by default |
 | `client:call(method[, args[, {timeout =, retries =}]])` | the results of the method (a nil, or `box.NULL`, comes back as nil); `args` an array, `box.NULL` for a nil inside it |
-| `client:close()`, `client:is_closed()`, `client.socket` | calls waiting raise `zmq: rpc client is closed` |
+| `client:close()`, `client:is_closed()`, `client.socket` | calls waiting raise `zmq: rpc client is closed`. A client dropped without `close()` is garbage-collected, and its socket closed |
 
 `call` raises on failure, as net.box does:
 
@@ -195,11 +204,15 @@ per message, `[id, method, args]` and `[id, true, results]` /
 * no reply within `timeout`: a `ZMQError` with `err.code == errno.ETIMEDOUT`
   (`err.op` `"zmq_recv"`, `err.method`, `err.attempts`);
 * `zmq: rpc client is closed` when the client is closed, or its context
-  terminated.
+  terminated;
+* FiberIsCancelled when the calling fiber is cancelled, whether it waits
+  for the reply or to send (the client goes on).
 
-A reply that comes after its call gave up is dropped. With `retries`, a call
-that times out is sent again (Lazy Pirate) with the same id, `retries` times
-at most, each attempt waiting `timeout`: **only for idempotent methods** — a
+A reply that comes after its call gave up is dropped. With `retries` (a
+finite integer), a call that times out is sent again (Lazy Pirate) with the
+same id, `retries` times at most, each attempt waiting `timeout`; a reply to
+an earlier attempt that comes while a later one waits, to send (on a full
+queue) or for its reply, is the call's reply: **only for idempotent methods** — a
 request may then run more than once (the first one was slow, not lost; or
 the DEALER queued copies for a server that comes back). A server that is
 down is waited for: the DEALER reconnects to TCP endpoints by itself, so a
