@@ -105,8 +105,8 @@ for projects that depend on the rock.
 | `sock:monitor([events])` | a monitor of the connections of the socket: `mon:recv([timeout])` gives `{event = 'connected', value = fd, endpoint = ...}`; `mon:close()` |
 | `zmq.poll(sockets[, timeout])` | waits until any of the sockets has a message to receive: the array of those that have one, empty on timeout; `nil, err` when a socket fails (ETERM: its context is shut down) |
 | `zmq.proxy(frontend, backend[, capture])` | forwards messages both ways (copies to `capture`) in the calling fiber until a socket fails: run it in a fiber of its own |
-| `zmq.proxy_thread(frontend, backend[, capture])` | the same in a native thread of its own (`zmq_proxy_steerable`): a `zmq.ProxyThread`. The sockets, of one context, are handed over to it: their objects are closed |
-| `proxy:pause()`, `proxy:resume()`, `proxy:stats()`, `proxy:stop()`, `proxy:is_running()` | `stats()`: `{frontend = {messages_in =, bytes_in =, messages_out =, bytes_out =}, backend = {...}}`; `stop()` waits, yielding, for the thread to end, and fails with the error that ended the proxy before, if any (ETERM: the context was shut down). A proxy that is garbage-collected stops |
+| `zmq.proxy_thread(frontend, backend[, capture])` | the same in a native thread of its own: a `zmq.ProxyThread`. The sockets, of one context, are handed over to it: their objects are closed |
+| `proxy:pause()`, `proxy:resume()`, `proxy:stats()`, `proxy:stop()`, `proxy:is_running()` | `pause()` takes effect between messages; `stats()`: `{frontend = {messages_in =, bytes_in =, messages_out =, bytes_out =}, backend = {...}, capture_dropped =}` (frames and bytes), also once stopped; `stop()` waits, yielding, for the thread to end, and fails with the error that ended the proxy before, if any (ETERM: the context was shut down). A proxy that is garbage-collected stops |
 | `zmq.curve_keypair()`, `zmq.curve_public(secret)` | CURVE keys, Z85 |
 | `zmq.z85_encode(data)`, `zmq.z85_decode(text)` | |
 | `zmq._VERSION`, `zmq.libzmq_version`, `zmq.strerror(errno)`, `zmq.has(capability)` | |
@@ -131,9 +131,16 @@ Notes:
   `router_mandatory` to a full peer: POLLOUT means any peer) is tried again
   after a backoff of 1 ms doubling to 50 ms, a sleep that other traffic of
   the socket does not cut short (a close does).
-* `zmq.proxy_thread()` on libzmq 4.3.5, whose `zmq_proxy_steerable` swaps
-  PAUSE and RESUME and answers every command: the module sends the swapped
-  command there and drops the answers.
+* `zmq.proxy_thread()` is a loop of the module, not `zmq_proxy_steerable`,
+  which in libzmq 4.3.5 sends to the capture and forwards bursts blocking,
+  not reading its control meanwhile: a capture or a peer that takes
+  nothing more stalls it for good. The loop forwards a direction only
+  while its destination takes messages (a refused one is tried again after
+  a backoff of 1 to 50 ms), keeps the frames of a message together, and
+  stops within a turn whatever its sockets do. The capture never holds it
+  up: a message it does not take (its HWM) is dropped from it and counted
+  in `stats().capture_dropped`. A message taken from its source and not
+  sent yet when the proxy stops is dropped.
 
 ## Threads
 

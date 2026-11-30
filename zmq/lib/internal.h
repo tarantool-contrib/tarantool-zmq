@@ -168,40 +168,48 @@ struct zsock {
 	void *closing;
 };
 
+/* The counters of a proxy thread: zproxy.stats[]. */
+enum {
+	PS_FRONT_IN, PS_FRONT_IN_BYTES, PS_FRONT_OUT, PS_FRONT_OUT_BYTES,
+	PS_BACK_IN, PS_BACK_IN_BYTES, PS_BACK_OUT, PS_BACK_OUT_BYTES,
+	PS_CAPTURE_DROPPED, PS_COUNT,
+};
+
 /**
- * A proxy thread: zmq_proxy_steerable over sockets handed over to it, and
- * the control PAIR of the state that started it. Freed by the last of the
- * thread and the Lua object (and a fiber waiting for it) to let it go.
+ * A proxy thread: the forwarding loop of proxy.c over sockets handed over
+ * to it. The state steers it with flags and a byte to its wake-up pipe;
+ * nothing of the state is in the context. Freed by the last of the thread
+ * and the Lua object (and a fiber waiting for it) to let it go.
  */
 struct zproxy {
 	/* {{{ Shared with the thread */
 	int refs; /* atomic */
+	/** Atomic: set by the state, read by the thread at each turn. */
+	int stop, paused;
+	/** Atomic: the counters, PS_*. */
+	uint64_t stats[PS_COUNT];
 	pthread_mutex_t mutex;
-	/** Under mutex: the thread ended; err is its errno, 0 if stopped. */
+	/**
+	 * Under mutex: the thread ended (and let its reference to the
+	 * context go); err is its errno, 0 if stopped, op the call failed.
+	 */
 	bool done;
 	int err;
-	/**
-	 * Under mutex: the linger the thread closes the sockets with (< -1:
-	 * as set on them), and the control socket of the state, left to the
-	 * thread to close when the state gave the proxy up before its end.
-	 */
+	const char *op;
+	/** Under mutex: the linger the thread closes the sockets with (< -1:
+	 * as set on them). */
 	int close_linger;
-	void *orphan;
+	/** The state writes a byte to wake_pipe[1]: the loop polls [0]. */
+	int wake_pipe[2];
 	/** The thread writes a byte to [1] when done: a fiber waits on [0]. */
 	int done_pipe[2];
 	struct zshared *sh;
 	/* The sockets of the thread. */
-	void *front, *back, *capture, *peer;
+	void *front, *back, *capture;
 	/* }}} */
 	/* {{{ Of the state */
-	/** The control socket; ctl.s is NULL once closed. */
-	struct zsock ctl;
-	/** TERMINATE is sent. */
+	/** stop() or a term asked for the end. */
 	bool stopping;
-	/** STATISTICS sent and not answered yet. */
-	int stats_pending;
-	/** Commands are swapped and answered: libzmq 4.3.5. */
-	bool v435;
 	struct zctx *owner;
 	struct zproxy *prev, *next;
 	/* }}} */

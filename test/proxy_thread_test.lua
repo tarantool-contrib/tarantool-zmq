@@ -47,7 +47,7 @@ g.test_forward = function(cg)
     end
     assert(producer:send_multipart({ 'a', 'b', 'c' }, 1))
     t.assert_equals(consumer:recv_multipart(1), { 'a', 'b', 'c' })
-    local stats = assert(proxy:stats())
+    local stats = proxy:stats()
     t.assert_equals(stats.frontend.messages_in, 103)
     t.assert_equals(stats.backend.messages_out, 103)
     t.assert_equals(stats.frontend.bytes_in, 9 + 90 * 2 + 3 + 3)
@@ -58,7 +58,8 @@ g.test_forward = function(cg)
     t.assert_str_contains(tostring(proxy), 'stopped')
     t.assert_equals(proxy:stop(), true)
     t.assert_error_msg_contains('proxy is stopped', proxy.pause, proxy)
-    t.assert_error_msg_contains('proxy is stopped', proxy.stats, proxy)
+    -- The counters stay readable.
+    t.assert_equals(proxy:stats().backend.messages_out, 103)
 end
 
 g.test_pause_resume = function(cg)
@@ -70,11 +71,11 @@ g.test_pause_resume = function(cg)
     helper.assert_zmq_error(err, 'zmq_recv', errno.ETIMEDOUT)
     -- Commands keep working while paused, many of them.
     for _ = 1, 50 do
-        assert(proxy:pause())
-        assert(proxy:stats())
+        proxy:pause()
+        proxy:stats()
     end
     for _ = 1, 1500 do
-        assert(proxy:pause())
+        proxy:pause()
     end
     t.assert_equals(proxy:resume(), true)
     t.assert_equals(consumer:recv(1), 'held')
@@ -216,7 +217,10 @@ g.test_shutdown_ends = function()
     end)
     local ok, err = proxy:stop()
     t.assert_equals(ok, nil)
-    helper.assert_zmq_error(err, 'zmq_proxy_steerable', helper.ETERM)
+    -- The call that failed: zmq_poll, zmq_getsockopt, zmq_msg_recv.
+    ---@cast err -nil
+    t.assert_equals(err.code, helper.ETERM)
+    t.assert_str_matches(err.op, 'zmq_.*')
     ctx:term(0)
 end
 
@@ -233,4 +237,98 @@ g.test_stop_does_not_block = function(cg)
     proxy:stop()
     f:cancel()
     t.assert_ge(ticks, 1)
+end
+
+---Wait, yielding, up to `timeout` for `fn` to return in a fiber of its
+---own: its results, or nil when it did not end in time.
+---@param timeout number
+---@param fn fun(): any
+---@return table?
+local function within(timeout, fn)
+    local result = fiber.channel(1)
+    fiber.create(function() result:put({ fn() }) end)
+    return result:get(timeout)
+end
+
+-- Review of e1f02b8, finding 2: zmq_proxy_steerable sends to the capture
+-- socket blocking, and does not read its control meanwhile: a capture that
+-- takes nothing (a PUSH with no peer) stalled the proxy and made stop()
+-- and term() wait forever. A capture that cannot take a message drops it
+-- now, and stats() counts them.
+g.test_capture_full_does_not_stall = function(cg)
+    local cap = assert(cg.ctx:socket('push', { bind = helper.inproc('cap-nopeer') }))
+    local proxy, producer, consumer = pipeline(cg.ctx, cap)
+    for i = 1, 3 do
+        assert(producer:send_multipart({ 'k' .. i, 'v' .. i }, 1))
+    end
+    for i = 1, 3 do
+        t.assert_equals(consumer:recv_multipart(1), { 'k' .. i, 'v' .. i },
+            'the proxy is stalled by its capture')
+    end
+    t.assert_equals(proxy:stats().capture_dropped, 3)
+    t.assert_equals(within(2, function() return proxy:stop() end), { true },
+        'stop() hangs')
+end
+
+-- A backend that takes nothing more (its peer does not read) holds the
+-- messages in the frontend; stop() is prompt all the same, and nothing is
+-- lost or split once the peer reads again.
+g.test_backend_full = function(cg)
+    local fe, be = helper.inproc('full-fe'), helper.inproc('full-be')
+    local front = assert(cg.ctx:socket('pull', { bind = fe, rcvhwm = 10 }))
+    local back = assert(cg.ctx:socket('push', { bind = be, sndhwm = 2 }))
+    local proxy = assert(zmq.proxy_thread(front, back))
+    local producer = assert(cg.ctx:socket('push', { connect = fe, sndhwm = 10 }))
+    local consumer = assert(cg.ctx:socket('pull', { connect = be, rcvhwm = 2 }))
+    local sent = 0
+    while producer:send_multipart({ 'a' .. sent, 'b', 'c' }, 0.1) do
+        sent = sent + 1
+    end
+    t.assert_gt(sent, 4)
+    for i = 0, sent - 1 do
+        t.assert_equals(consumer:recv_multipart(1), { 'a' .. i, 'b', 'c' })
+    end
+    -- Full again, then stopped.
+    while producer:send('x', 0.1) do end
+    t.assert_equals(within(2, function() return proxy:stop() end), { true })
+end
+
+-- Finding 3: a stop() cancelled before TERMINATE was queued made the next
+-- stop() wait for a proxy that kept running. Stopping is a flag now, set
+-- before anything waits.
+g.test_stop_after_cancelled_stop = function(cg)
+    local proxy = pipeline(cg.ctx)
+    local f = fiber.new(function() return proxy:stop() end)
+    f:set_joinable(true)
+    f:cancel()
+    local ok, res, err = f:join()
+    t.assert_equals(ok, true)
+    if res == nil then
+        t.assert_equals(err.code, errno.ECANCELED)
+    end
+    t.assert_equals(within(2, function() return proxy:stop() end), { true })
+    t.assert_not(proxy:is_running())
+end
+
+-- Finding 5: the last ctx:term() returned before the zmq context was
+-- terminated when a proxy thread let its reference go after it said it
+-- was done: the linger of the sockets of the proxy was not waited for.
+g.test_term_waits_for_proxy_linger = function()
+    for _ = 1, 5 do
+        local ctx = zmq.context({ linger = 0.3 })
+        local fe = helper.inproc('linger-fe')
+        local front = assert(ctx:socket('pull', { bind = fe }))
+        -- Never connects: what it is given stays queued, for its linger.
+        local back = assert(ctx:socket('push', { connect = 'tcp://127.0.0.1:1' }))
+        local proxy = assert(zmq.proxy_thread(front, back))
+        local producer = assert(ctx:socket('push', { connect = fe, linger = 0 }))
+        assert(producer:send('x', 1))
+        t.helpers.retrying({ timeout = 2 }, function()
+            t.assert_equals(proxy:stats().backend.messages_out, 1)
+        end)
+        local t0 = require('clock').monotonic()
+        t.assert_equals(ctx:term(), true)
+        t.assert_ge(require('clock').monotonic() - t0, 0.25,
+            'term() did not wait for the linger')
+    end
 end

@@ -1134,10 +1134,12 @@ end
 local PROXY_THREAD_USAGE = 'zmq.proxy_thread(frontend, backend[, capture])'
 
 ---Forward the messages of `frontend` to `backend` and back, and copy each
----to `capture` if given, in a native thread of its own
----(zmq_proxy_steerable): no fiber, no event loop is involved. The sockets
----are the thread's from now on: their objects are closed. They must be
----of one context, and no fiber may wait on them.
+---to `capture` if given, in a native thread of its own: no fiber, no event
+---loop is involved. The sockets are the thread's from now on: their
+---objects are closed. They must be of one context, and no fiber may wait
+---on them. A message goes when its destination takes it, its frames
+---together; the capture never holds the proxy up: a message it does not
+---take is dropped from it (stats().capture_dropped).
 ---@param frontend zmq.Socket
 ---@param backend zmq.Socket
 ---@param capture? zmq.Socket
@@ -1151,72 +1153,49 @@ local function proxy_thread(frontend, backend, capture)
     local pud, code = lib.proxy(ud_of(frontend), ud_of(backend),
         capture ~= nil and ud_of(capture --[[@as zmq.Socket]]) or nil)
     if pud == nil then
-        return fail('zmq_proxy_steerable', code)
+        return fail('zmq_proxy', code)
     end
     return setmetatable({ pud }, proxy_thread_mt) --[[@as zmq.ProxyThread]]
 end
 
----Raise "proxy is stopped" for ENOTSOCK: the control or the thread is
----gone.
----@param code integer?
----@param op string
----@return nil
----@return zmq.Error err
-local function proxy_fail(code, op)
-    if code == ENOTSOCK then
-        error('zmq: proxy is stopped', 3)
-    end
-    return fail(op, code)
-end
-
----Stop forwarding; messages queue in the sockets (up to their HWM).
----@return true|nil ok
----@return zmq.Error? err
+---Stop forwarding, between messages; they queue in the sockets (up to
+---their HWM). Raises when the proxy is stopped.
+---@return true
 function ProxyThread:pause()
-    local ok, code = lib.proxy_command(proxy_ud(self, 'proxy:pause()'), 'pause')
-    if not ok then
-        return proxy_fail(code, 'zmq_send')
-    end
-    return true
+    return lib.proxy_command(proxy_ud(self, 'proxy:pause()'), 'pause')
 end
 
----Forward again.
----@return true|nil ok
----@return zmq.Error? err
+---Forward again. Raises when the proxy is stopped.
+---@return true
 function ProxyThread:resume()
-    local ok, code = lib.proxy_command(proxy_ud(self, 'proxy:resume()'), 'resume')
-    if not ok then
-        return proxy_fail(code, 'zmq_send')
-    end
-    return true
+    return lib.proxy_command(proxy_ud(self, 'proxy:resume()'), 'resume')
 end
 
----The counters of the proxy (STATISTICS), waiting (yielding) for them.
----@return zmq.ProxyStats|nil stats
----@return zmq.Error? err
+---The counters of the proxy, also once it is stopped: frames and bytes
+---of each socket, and the messages the capture dropped.
+---@return zmq.ProxyStats
 function ProxyThread:stats()
-    local v1, v2, v3, v4, v5, v6, v7, v8 =
+    local v1, v2, v3, v4, v5, v6, v7, v8, v9 =
         lib.proxy_stats(proxy_ud(self, 'proxy:stats()'))
-    if v1 == nil then
-        return proxy_fail(v2 --[[@as integer?]], 'zmq_recv')
-    end
     return {
         frontend = { messages_in = v1, bytes_in = v2, messages_out = v3,
             bytes_out = v4 },
         backend = { messages_in = v5, bytes_in = v6, messages_out = v7,
             bytes_out = v8 },
+        capture_dropped = v9,
     }
 end
 
 ---Stop the proxy and wait (yielding, never blocking the thread) until its
 ---thread ends; it closes the sockets as they linger. Fails with the error
----that ended the proxy before, if any (ETERM: the context was shut down).
+---that ended the proxy before, if any (ETERM: the context was shut down),
+---or ECANCELED: the proxy stops all the same, stop() again waits for it.
 ---@return true|nil ok
 ---@return zmq.Error? err
 function ProxyThread:stop()
-    local ok, code = lib.proxy_stop(proxy_ud(self, 'proxy:stop()'))
+    local ok, code, op = lib.proxy_stop(proxy_ud(self, 'proxy:stop()'))
     if not ok then
-        return fail('zmq_proxy_steerable', code)
+        return fail(op or 'zmq_proxy', code)
     end
     return true
 end

@@ -77,6 +77,7 @@
 ---@class zmq.ProxyStats
 ---@field frontend zmq.ProxySideStats
 ---@field backend zmq.ProxySideStats
+---@field capture_dropped number messages the capture socket did not take
 
 ---Socket options, by the name of the ZMQ_ constant in lower case:
 ---`socket.opts.sndhwm = 1000`, `socket.opts.last_endpoint`. Intervals are
@@ -184,9 +185,9 @@
 ---@field ctx_info fun(ctx: userdata): {name: string?, refs: integer, shut_down: boolean}?
 ---@field ctx_linger fun(ctx: userdata): number
 ---@field proxy fun(frontend: userdata, backend: userdata, capture: userdata?): userdata|nil, integer?
----@field proxy_command fun(p: userdata, command: "pause"|"resume"): true|nil, integer?
----@field proxy_stats fun(p: userdata): number?, number|integer?, number?, number?, number?, number?, number?, number?
----@field proxy_stop fun(p: userdata): true|nil, integer?
+---@field proxy_command fun(p: userdata, command: "pause"|"resume"): true
+---@field proxy_stats fun(p: userdata): number, number, number, number, number, number, number, number, number
+---@field proxy_stop fun(p: userdata): true|nil, integer?, string?
 ---@field proxy_is_running fun(p: userdata): boolean
 ---@field unique fun(): integer
 ---@field bind fun(s: userdata, endpoint: string): true|nil, integer?

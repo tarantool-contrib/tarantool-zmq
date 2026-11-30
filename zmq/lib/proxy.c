@@ -1,27 +1,262 @@
 /*
- * zmq.lib: zmq.proxy_thread: zmq_proxy_steerable in a thread of its own.
+ * zmq.lib: zmq.proxy_thread: a forwarding loop in a thread of its own.
  */
 #include "internal.h"
 
 /*
- * zmq_proxy_steerable runs in a thread of its own over the sockets handed
- * over to it; the state steers it through a PAIR over inproc:// of their
- * context. libzmq 4.3.5 swaps PAUSE and RESUME (it compares the command
- * with memcmp() inverted) and answers every command with an empty frame,
- * whatever the control socket; 4.3.4 and older, and its master, answer
- * STATISTICS only (master: and the others on a REP). Hence on 4.3.5 the
- * commands are swapped, and empty frames on the control socket are
- * dropped: before a command when no STATISTICS waits for its answer, and
- * while one waits.
+ * Not zmq_proxy_steerable: in libzmq 4.3.5 it sends to the capture socket
+ * blocking, and forwards a burst of messages with blocking sends after one
+ * check of POLLOUT, not reading its control meanwhile: a capture or a
+ * destination that takes nothing more stalls it for good, and no command
+ * stops it then (it also swaps PAUSE and RESUME). This loop:
+ *  - polls the frontend, the backend and a wake-up pipe of the state, and
+ *    reads its flags (stop, pause) at each turn: a stop is never refused,
+ *    never lost, and takes effect within a turn;
+ *  - forwards a direction only while its destination reports POLLOUT,
+ *    with ZMQ_DONTWAIT sends; when one is refused all the same (POLLOUT of
+ *    a ROUTER with ROUTER_MANDATORY is any peer), the frame waits, and the
+ *    direction retries after a backoff of 1 ms doubling to 50 ms;
+ *  - keeps the frames of a message together: once its first frame is
+ *    sent, the next ones (in the source already: a message comes whole)
+ *    go before anything else of that direction, and a pause takes effect
+ *    between messages;
+ *  - sends to the capture with ZMQ_DONTWAIT too: a message the capture
+ *    does not take (its HWM, which counts messages) is dropped from it and
+ *    counted, PS_CAPTURE_DROPPED;
+ *  - ends on a failure of a call (ETERM: the context is shut down), which
+ *    stop() then returns.
  */
+
+/** Frames a direction forwards before the loop looks round. */
+#define BURST 1000
+/* The backoff of a direction whose destination refused a frame, s. */
+#define BACKOFF_MIN 0.001
+#define BACKOFF_MAX 0.05
+
+/** One direction of the proxy: from src to dst. */
+struct pdir {
+	void *src, *dst;
+	/** The counters, PS_*: frames and bytes in from src, out to dst. */
+	int in, out;
+	/** A frame received and not sent yet, with ZMQ_SNDMORE if more. */
+	zmq_msg_t msg;
+	bool pending, more;
+	/** Frames of a message are on their way: the next follow first. */
+	bool in_msg;
+	/** The capture refused this message: the rest of it is not sent. */
+	bool cap_drop;
+	double backoff, retry_at;
+};
+
+static void
+stat_add(struct zproxy *p, int i, uint64_t n)
+{
+	__atomic_add_fetch(&p->stats[i], n, __ATOMIC_RELAXED);
+}
+
+/** Copy the frame just received to the capture, never waiting. */
+static void
+capture(struct zproxy *p, struct pdir *d)
+{
+	if (!d->in_msg)
+		d->cap_drop = false; /* the first frame of a message */
+	if (d->cap_drop)
+		return;
+	zmq_msg_t c;
+	zmq_msg_init(&c);
+	zmq_msg_copy(&c, &d->msg);
+	int flags = ZMQ_DONTWAIT | (d->more ? ZMQ_SNDMORE : 0);
+	int rc;
+	RETRY_EINTR(rc, zmq_msg_send(&c, p->capture, flags));
+	if (rc >= 0)
+		return;
+	zmq_msg_close(&c);
+	/*
+	 * Full (or failed: the capture is an aside, the loop ends on the
+	 * failures of the sockets it forwards): drop the message from it.
+	 * Its HWM counts messages, so it refuses a first frame: a capture
+	 * that takes the first frame of a message takes the rest.
+	 */
+	d->cap_drop = true;
+	stat_add(p, PS_CAPTURE_DROPPED, 1);
+}
+
+/**
+ * Forward up to BURST frames from d->src to d->dst: the number of frames
+ * sent, or -1 with errno and *op. *refused: the destination refused a
+ * frame although it reported POLLOUT (it waits in d->msg).
+ */
+static int
+forward(struct zproxy *p, struct pdir *d, const char **op, bool *refused)
+{
+	int sent = 0;
+	*refused = false;
+	while (sent < BURST) {
+		if (!d->pending) {
+			/* A pause takes effect between messages. */
+			if (!d->in_msg &&
+			    __atomic_load_n(&p->paused, __ATOMIC_RELAXED))
+				break;
+			int rc;
+			RETRY_EINTR(rc, zmq_msg_recv(&d->msg, d->src,
+						     ZMQ_DONTWAIT));
+			if (rc < 0) {
+				if (zmq_errno() == EAGAIN)
+					break;
+				*op = "zmq_msg_recv";
+				return -1;
+			}
+			d->pending = true;
+			d->more = zmq_msg_more(&d->msg);
+			stat_add(p, d->in, 1);
+			stat_add(p, d->in + 1, zmq_msg_size(&d->msg));
+			if (p->capture != NULL)
+				capture(p, d);
+		}
+		size_t size = zmq_msg_size(&d->msg);
+		int flags = ZMQ_DONTWAIT | (d->more ? ZMQ_SNDMORE : 0);
+		int rc;
+		RETRY_EINTR(rc, zmq_msg_send(&d->msg, d->dst, flags));
+		if (rc < 0) {
+			if (zmq_errno() == EAGAIN) {
+				*refused = true;
+				break;
+			}
+			*op = "zmq_msg_send";
+			return -1;
+		}
+		stat_add(p, d->out, 1);
+		stat_add(p, d->out + 1, size);
+		d->pending = false;
+		d->in_msg = d->more;
+		sent++;
+	}
+	return sent;
+}
+
+/** ZMQ_EVENTS of s: 0 or more of ZMQ_POLLIN, ZMQ_POLLOUT; -1 on a failure. */
+static int
+events_of(void *s)
+{
+	int events = 0;
+	size_t size = sizeof(events);
+	int rc;
+	RETRY_EINTR(rc, zmq_getsockopt(s, ZMQ_EVENTS, &events, &size));
+	return rc != 0 ? -1 : events;
+}
+
+static void
+drain(int fd)
+{
+	char buf[64];
+	while (read(fd, buf, sizeof(buf)) > 0 || errno == EINTR)
+		;
+}
+
+/**
+ * The loop: 0 when stopped, or -1 with errno and *op on a failure of a
+ * call into the sockets.
+ */
+static int
+proxy_loop(struct zproxy *p, struct pdir *dirs, const char **op)
+{
+	for (;;) {
+		if (__atomic_load_n(&p->stop, __ATOMIC_ACQUIRE))
+			return 0;
+		bool paused = __atomic_load_n(&p->paused, __ATOMIC_RELAXED);
+		short want[2] = { 0, 0 }; /* of the frontend, the backend */
+		double t = now(), wake_at = -1;
+		bool progress = false;
+		for (int i = 0; i < 2; i++) {
+			struct pdir *d = &dirs[i];
+			/* The frontend is dirs[0].src, the backend dirs[1].src. */
+			short *src_want = &want[i], *dst_want = &want[1 - i];
+			if (paused && !d->pending && !d->in_msg)
+				continue;
+			if (d->retry_at > t) {
+				if (wake_at < 0 || d->retry_at < wake_at)
+					wake_at = d->retry_at;
+				continue;
+			}
+			int ev = events_of(d->dst);
+			if (ev < 0) {
+				*op = "zmq_getsockopt";
+				return -1;
+			}
+			if ((ev & ZMQ_POLLOUT) == 0) {
+				*dst_want |= ZMQ_POLLOUT;
+				continue;
+			}
+			if (!d->pending) {
+				ev = events_of(d->src);
+				if (ev < 0) {
+					*op = "zmq_getsockopt";
+					return -1;
+				}
+				if ((ev & ZMQ_POLLIN) == 0) {
+					*src_want |= ZMQ_POLLIN;
+					continue;
+				}
+			}
+			bool refused;
+			int sent = forward(p, d, op, &refused);
+			if (sent < 0)
+				return -1;
+			if (sent > 0)
+				progress = true;
+			if (refused) {
+				d->backoff = d->backoff == 0 ? BACKOFF_MIN :
+					     d->backoff * 2 < BACKOFF_MAX ?
+					     d->backoff * 2 : BACKOFF_MAX;
+				d->retry_at = now() + d->backoff;
+				if (wake_at < 0 || d->retry_at < wake_at)
+					wake_at = d->retry_at;
+			} else if (sent > 0) {
+				d->backoff = 0;
+			} else {
+				/* Nothing to receive after all: wait for it. */
+				*src_want |= ZMQ_POLLIN;
+			}
+		}
+		if (progress)
+			continue;
+		zmq_pollitem_t items[3] = {
+			{ NULL, p->wake_pipe[0], ZMQ_POLLIN, 0 },
+		};
+		int n = 1;
+		void *socks[2] = { p->front, p->back };
+		for (int i = 0; i < 2; i++) {
+			if (want[i] == 0)
+				continue;
+			items[n].socket = socks[i];
+			items[n].events = want[i];
+			n++;
+		}
+		long timeout = -1;
+		if (wake_at >= 0) {
+			double ms = (wake_at - now()) * 1000;
+			timeout = ms < 1 ? 1 : (long)ms + 1;
+		}
+		if (zmq_poll(items, n, timeout) < 0) {
+			if (zmq_errno() == EINTR)
+				continue;
+			*op = "zmq_poll";
+			return -1;
+		}
+		if (items[0].revents & ZMQ_POLLIN)
+			drain(p->wake_pipe[0]);
+	}
+}
 
 static void
 proxy_unref(struct zproxy *p)
 {
 	if (__atomic_sub_fetch(&p->refs, 1, __ATOMIC_ACQ_REL) > 0)
 		return;
-	close(p->done_pipe[0]);
-	close(p->done_pipe[1]);
+	for (int i = 0; i < 2; i++) {
+		close(p->done_pipe[i]);
+		close(p->wake_pipe[i]);
+	}
 	pthread_mutex_destroy(&p->mutex);
 	free(p);
 }
@@ -45,36 +280,55 @@ close_with_linger(void *s, int linger)
 	zmq_close(s);
 }
 
+static void
+write_byte(int fd)
+{
+	ssize_t n;
+	do {
+		n = write(fd, "", 1);
+	} while (n < 0 && errno == EINTR);
+	/* EAGAIN: the pipe is full, so readable: what it is for. */
+}
+
 static void *
 proxy_thread_f(void *arg)
 {
 	struct zproxy *p = arg;
-	int rc = zmq_proxy_steerable(p->front, p->back, p->capture, p->peer);
-	int err = rc != 0 ? zmq_errno() : 0;
+	struct pdir dirs[2] = {
+		{ .src = p->front, .dst = p->back,
+		  .in = PS_FRONT_IN, .out = PS_BACK_OUT },
+		{ .src = p->back, .dst = p->front,
+		  .in = PS_BACK_IN, .out = PS_FRONT_OUT },
+	};
+	for (int i = 0; i < 2; i++)
+		zmq_msg_init(&dirs[i].msg);
+	const char *op = NULL;
+	int err = proxy_loop(p, dirs, &op) == 0 ? 0 : zmq_errno();
+	/* A frame taken and not sent: dropped (a message cut short is). */
+	for (int i = 0; i < 2; i++)
+		zmq_msg_close(&dirs[i].msg);
 	pthread_mutex_lock(&p->mutex);
 	int linger = p->close_linger;
 	pthread_mutex_unlock(&p->mutex);
 	close_with_linger(p->front, linger);
 	close_with_linger(p->back, linger);
 	close_with_linger(p->capture, linger);
-	zmq_close(p->peer);
+	/*
+	 * The reference to the context goes before the state learns that the
+	 * thread is done: a state that waits for it, then drops its own, has
+	 * the last one, and its term() waits for the linger of these sockets.
+	 */
+	void *ctx = shared_unref(p->sh);
 	pthread_mutex_lock(&p->mutex);
 	p->done = true;
 	p->err = err;
-	void *orphan = p->orphan;
-	p->orphan = NULL;
+	p->op = op;
 	pthread_mutex_unlock(&p->mutex);
-	if (orphan != NULL)
-		zmq_close(orphan);
-	ssize_t n;
-	do {
-		n = write(p->done_pipe[1], "", 1);
-	} while (n < 0 && errno == EINTR);
-	void *ctx = shared_unref(p->sh);
-	proxy_unref(p);
-	/* The last user of the context: this thread may wait. */
+	write_byte(p->done_pipe[1]);
+	/* The last user of the context (the state gave it up): wait here. */
 	if (ctx != NULL)
 		ctx_term_thread(ctx);
+	proxy_unref(p);
 	return NULL;
 }
 
@@ -92,126 +346,30 @@ proxy_wait_done(struct zproxy *p)
 	return 0;
 }
 
-/**
- * Wait for the control socket like sock_wait, but at most a slice: the
- * end of the thread does not signal it. -1 and errno: ENOTSOCK when the
- * control or the thread is gone, ECANCELED.
- */
-static int
-proxy_ctl_wait(struct zproxy *p, int interest, double *backoff)
-{
-	if (sock_wait(&p->ctl, now() + 0.1, interest, backoff, false) != 0 &&
-	    errno != ETIMEDOUT)
-		return -1;
-	if (proxy_done(p)) {
-		errno = ENOTSOCK;
-		return -1;
-	}
-	return 0;
-}
-
-/** Drop the empty answers of 4.3.5 to the commands sent before. */
+/** Ask the thread to stop: a flag and a wake-up, which cannot be lost. */
 static void
-proxy_drain(struct zproxy *p)
+proxy_request_stop(struct zproxy *p)
 {
-	if (!p->v435 || p->stats_pending > 0 || p->ctl.s == NULL)
-		return;
-	zmq_msg_t m;
-	zmq_msg_init(&m);
-	while (zmq_msg_recv(&m, p->ctl.s, ZMQ_DONTWAIT) >= 0 ||
-	       zmq_errno() == EINTR)
-		;
-	zmq_msg_close(&m);
-	notify(&p->ctl);
+	p->stopping = true;
+	__atomic_store_n(&p->stop, 1, __ATOMIC_RELEASE);
+	write_byte(p->wake_pipe[1]);
 }
 
 /**
- * Send a command to the thread: 0, or -1 and errno (ENOTSOCK: the
- * control or the thread is gone). With @a wait, waits (yielding) while
- * the control socket is full.
- */
-static int
-proxy_send(struct zproxy *p, const char *cmd, bool wait)
-{
-	struct zsock *z = &p->ctl;
-	double backoff = 0;
-	proxy_drain(p);
-	for (;;) {
-		if (z->s == NULL) {
-			errno = ENOTSOCK;
-			return -1;
-		}
-		int rc = zmq_send(z->s, cmd, strlen(cmd), ZMQ_DONTWAIT);
-		int err = zmq_errno();
-		notify(z);
-		if (rc >= 0)
-			return 0;
-		if (err == EINTR)
-			continue;
-		if (err != EAGAIN || !wait) {
-			errno = err;
-			return -1;
-		}
-		if (proxy_ctl_wait(p, ZMQ_POLLOUT, &backoff) != 0)
-			return -1;
-	}
-}
-
-/**
- * Close the control socket of the state, once the thread is done (fibers
- * may still watch it: sock_close). A state that gives the proxy up before
- * its end (a finalizer) leaves the socket to the thread to close: the
- * thread may still answer on it.
- */
-static void
-proxy_ctl_close(struct zproxy *p)
-{
-	if (p->ctl.s == NULL)
-		return;
-	if (proxy_done(p)) {
-		sock_close(&p->ctl);
-		return;
-	}
-	void *s = sock_detach(&p->ctl);
-	pthread_mutex_lock(&p->mutex);
-	bool done = p->done;
-	if (!done)
-		p->orphan = s;
-	pthread_mutex_unlock(&p->mutex);
-	if (done)
-		zmq_close(s);
-}
-
-/**
- * Stop the thread for good: TERMINATE, the sockets closed with @a linger
- * (< -1: as set); with @a wait, wait (yielding) until it ends. The state
- * is done with the control socket then.
+ * Stop the thread for good, the sockets closed with @a linger (< -1: as
+ * set); with @a wait, wait (yielding) until it ends.
  */
 void
 proxy_give_up(struct zproxy *p, int linger, bool wait)
 {
-	if (p->ctl.s == NULL)
-		return;
 	/* The finalizer of the proxy may run while this fiber waits. */
 	__atomic_add_fetch(&p->refs, 1, __ATOMIC_RELAXED);
 	pthread_mutex_lock(&p->mutex);
 	p->close_linger = linger;
 	pthread_mutex_unlock(&p->mutex);
-	if (!p->stopping) {
-		p->stopping = true;
-		/*
-		 * Not waiting, the command may not go when the thread does
-		 * not read its control (1000 commands queued): it is left
-		 * running then.
-		 */
-		proxy_send(p, "TERMINATE", wait);
-	}
-	/*
-	 * Cancelled: the control stays open (fibers may watch it, the thread
-	 * may answer on it), for stop() or the finalizer of the proxy.
-	 */
-	if (!wait || proxy_wait_done(p) == 0)
-		proxy_ctl_close(p);
+	proxy_request_stop(p);
+	if (wait)
+		proxy_wait_done(p);
 	proxy_unref(p);
 }
 
@@ -224,12 +382,12 @@ check_proxy(lua_State *L, int idx)
 	return *pp;
 }
 
-/** A proxy that takes commands: the thread runs, the state steers it. */
+/** A proxy that takes commands: not stopped, not ended. */
 static struct zproxy *
 check_proxy_running(lua_State *L, int idx)
 {
 	struct zproxy *p = check_proxy(L, idx);
-	if (p->ctl.s == NULL || p->stopping || proxy_done(p))
+	if (p->stopping || proxy_done(p))
 		luaL_error(L, "zmq: proxy is stopped");
 	return p;
 }
@@ -250,10 +408,22 @@ proxy_unlink(struct zproxy *p)
 	p->owner = NULL;
 }
 
+static int
+make_pipe(int fds[2])
+{
+	if (pipe(fds) != 0)
+		return -1;
+	for (int i = 0; i < 2; i++) {
+		fcntl(fds[i], F_SETFD, FD_CLOEXEC);
+		fcntl(fds[i], F_SETFL, O_NONBLOCK);
+	}
+	return 0;
+}
+
 /**
- * proxy(frontend, backend[, capture]) -> proxy | nil, errno: start
- * zmq_proxy_steerable over the sockets in a thread; they are its from now
- * on (closed for the state).
+ * proxy(frontend, backend[, capture]) -> proxy | nil, errno: start the
+ * loop over the sockets in a thread; they are its from now on (closed for
+ * the state).
  */
 int
 lproxy_new(lua_State *L)
@@ -275,7 +445,7 @@ lproxy_new(lua_State *L)
 	*pp = NULL;
 	luaL_getmetatable(L, PROXY_MT);
 	lua_setmetatable(L, -2);
-	/* The proxy keeps the context of the state alive: its control. */
+	/* The proxy keeps the context of the state alive, as its sockets did. */
 	push_ud(L, 1);
 	lua_getfenv(L, -1);
 	lua_rawgeti(L, -1, 1);
@@ -286,43 +456,20 @@ lproxy_new(lua_State *L)
 	struct zproxy *p = calloc(1, sizeof(*p));
 	if (p == NULL)
 		return push_errno(L, ENOMEM);
-	if (pipe(p->done_pipe) != 0) {
+	if (make_pipe(p->done_pipe) != 0) {
 		int err = errno;
 		free(p);
 		return push_errno(L, err);
 	}
-	for (int i = 0; i < 2; i++) {
-		fcntl(p->done_pipe[i], F_SETFD, FD_CLOEXEC);
-		fcntl(p->done_pipe[i], F_SETFL, O_NONBLOCK);
+	if (make_pipe(p->wake_pipe) != 0) {
+		int err = errno;
+		close(p->done_pipe[0]);
+		close(p->done_pipe[1]);
+		free(p);
+		return push_errno(L, err);
 	}
 	pthread_mutex_init(&p->mutex, NULL);
-	zmq_msg_init(&p->ctl.rmsg);
 	p->close_linger = -2;
-	int major, minor, patch;
-	zmq_version(&major, &minor, &patch);
-	p->v435 = major == 4 && minor == 3 && patch == 5;
-
-	char endpoint[64];
-	snprintf(endpoint, sizeof(endpoint), "inproc://tarantool-zmq-proxy-%lld",
-		 unique_id());
-	int zero = 0, rc, err = 0;
-	size_t size = sizeof(p->ctl.fd);
-	p->peer = zmq_socket(c->ctx, ZMQ_PAIR);
-	p->ctl.s = p->peer != NULL ? zmq_socket(c->ctx, ZMQ_PAIR) : NULL;
-	if (p->ctl.s == NULL)
-		goto fail;
-	zmq_setsockopt(p->peer, ZMQ_LINGER, &zero, sizeof(zero));
-	zmq_setsockopt(p->ctl.s, ZMQ_LINGER, &zero, sizeof(zero));
-	RETRY_EINTR(rc, zmq_bind(p->peer, endpoint));
-	if (rc != 0)
-		goto fail;
-	RETRY_EINTR(rc, zmq_connect(p->ctl.s, endpoint));
-	if (rc != 0)
-		goto fail;
-	RETRY_EINTR(rc, zmq_getsockopt(p->ctl.s, ZMQ_FD, &p->ctl.fd, &size));
-	if (rc != 0)
-		goto fail;
-
 	p->front = front->s;
 	p->back = back->s;
 	p->capture = cap != NULL ? cap->s : NULL;
@@ -333,14 +480,14 @@ lproxy_new(lua_State *L)
 	pthread_attr_t attr;
 	pthread_attr_init(&attr);
 	pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
-	rc = pthread_create(&t, &attr, proxy_thread_f, p);
+	int rc = pthread_create(&t, &attr, proxy_thread_f, p);
 	pthread_attr_destroy(&attr);
 	if (rc != 0) {
-		void *ctx = shared_unref(p->sh);
 		/* The state holds a reference: never the last. */
-		(void)ctx;
-		errno = rc;
-		goto fail_errno;
+		(void)shared_unref(p->sh);
+		p->refs = 1;
+		proxy_unref(p);
+		return push_errno(L, rc);
 	}
 	/* The thread uses the sockets from now on. */
 	sock_detach(front);
@@ -354,18 +501,6 @@ lproxy_new(lua_State *L)
 		c->proxies->prev = p;
 	c->proxies = p;
 	return 1;
-fail:
-	errno = zmq_errno();
-fail_errno:
-	err = errno;
-	if (p->ctl.s != NULL)
-		zmq_close(p->ctl.s);
-	if (p->peer != NULL)
-		zmq_close(p->peer);
-	zmq_msg_close(&p->ctl.rmsg);
-	p->refs = 1;
-	proxy_unref(p);
-	return push_errno(L, err);
 }
 
 int
@@ -378,14 +513,13 @@ lproxy_gc(lua_State *L)
 	*pp = NULL;
 	proxy_unlink(p);
 	/* Garbage: drop what its sockets queued, never wait. */
-	proxy_give_up(p, 0, false);
-	sock_close_now(&p->ctl);
-	zmq_msg_close(&p->ctl.rmsg);
+	if (!proxy_done(p))
+		proxy_give_up(p, 0, false);
 	proxy_unref(p);
 	return 0;
 }
 
-/** command(proxy, 'pause' | 'resume') -> true | nil, errno */
+/** command(proxy, 'pause' | 'resume') -> true */
 int
 lproxy_command(lua_State *L)
 {
@@ -394,95 +528,47 @@ lproxy_command(lua_State *L)
 	bool pause = strcmp(cmd, "pause") == 0;
 	if (!pause && strcmp(cmd, "resume") != 0)
 		return luaL_error(L, "zmq: unknown proxy command '%s'", cmd);
-	if (p->v435)
-		pause = !pause;
-	if (proxy_send(p, pause ? "PAUSE" : "RESUME", true) != 0)
-		return push_errno(L, errno);
+	__atomic_store_n(&p->paused, pause ? 1 : 0, __ATOMIC_RELAXED);
+	write_byte(p->wake_pipe[1]);
 	return push_true(L);
 }
 
 /**
- * stats(proxy) -> 8 counters | nil, errno: of the frontend, then of the
- * backend: messages received, bytes received, messages sent, bytes sent.
+ * stats(proxy) -> the PS_* counters: of the frontend, then of the
+ * backend, frames received, bytes received, frames sent, bytes sent; the
+ * messages the capture dropped.
  */
 int
 lproxy_stats(lua_State *L)
 {
-	struct zproxy *p = check_proxy_running(L, 1);
-	struct zsock *z = &p->ctl;
-	if (proxy_send(p, "STATISTICS", true) != 0)
-		return push_errno(L, errno);
-	p->stats_pending++;
-	uint64_t values[8];
-	int n = 0;
-	double backoff = 0;
-	zmq_msg_t m;
-	zmq_msg_init(&m);
-	for (;;) {
-		if (z->s == NULL) {
-			errno = ENOTSOCK;
-			goto fail;
-		}
-		int rc = zmq_msg_recv(&m, z->s, ZMQ_DONTWAIT);
-		int err = zmq_errno();
-		notify(z);
-		if (rc < 0) {
-			if (err == EINTR)
-				continue;
-			if (err != EAGAIN) {
-				errno = err;
-				goto fail;
-			}
-			if (proxy_ctl_wait(p, ZMQ_POLLIN, &backoff) != 0)
-				goto fail;
-			continue;
-		}
-		bool more = zmq_msg_more(&m);
-		size_t size = zmq_msg_size(&m);
-		if (n == 0 && size == 0 && !more)
-			continue; /* an answer of 4.3.5 to another command */
-		if (n < 8) {
-			values[n] = 0;
-			memcpy(&values[n], zmq_msg_data(&m),
-			       size < 8 ? size : 8);
-		}
-		n++;
-		if (!more)
-			break;
-	}
-	zmq_msg_close(&m);
-	p->stats_pending--;
-	if (n != 8)
-		return push_errno(L, EPROTO);
-	for (int i = 0; i < 8; i++)
-		lua_pushnumber(L, (double)values[i]);
-	return 8;
-fail:;
-	int err = errno;
-	zmq_msg_close(&m);
-	p->stats_pending--;
-	return push_errno(L, err);
+	struct zproxy *p = check_proxy(L, 1);
+	for (int i = 0; i < PS_COUNT; i++)
+		lua_pushnumber(L, (double)__atomic_load_n(&p->stats[i],
+							  __ATOMIC_RELAXED));
+	return PS_COUNT;
 }
 
 /**
- * stop(proxy) -> true | nil, errno: TERMINATE, then wait (yielding) until
- * the thread ends. The errno is that of zmq_proxy_steerable when the proxy
- * ended by itself on a failure, or ECANCELED.
+ * stop(proxy) -> true | nil, errno, op: stop the thread and wait
+ * (yielding) until it ends. The errno and the call are those of the
+ * failure that ended the proxy by itself, or ECANCELED (the thread stops
+ * all the same).
  */
 int
 lproxy_stop(lua_State *L)
 {
 	struct zproxy *p = check_proxy(L, 1);
-	if (p->ctl.s != NULL && !p->stopping) {
-		p->stopping = true;
-		proxy_send(p, "TERMINATE", true);
-	}
+	if (!p->stopping)
+		proxy_request_stop(p);
 	if (proxy_wait_done(p) != 0)
 		return push_errno(L, errno);
 	proxy_unlink(p);
-	proxy_ctl_close(p);
-	if (p->err != 0)
-		return push_errno(L, p->err);
+	if (p->err != 0) {
+		lua_pushnil(L);
+		lua_pushinteger(L, p->err);
+		lua_pushstring(L, p->op != NULL ? p->op : "zmq_proxy");
+		return 3;
+	}
 	return push_true(L);
 }
 
