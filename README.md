@@ -169,6 +169,11 @@ Notes:
   lingers 0 until then: a socket that saw the shutdown refuses every
   option, and a linger set before would hold the term for as long.)
 * `ZMQ_RCVTIMEO`/`ZMQ_SNDTIMEO` are not used: pass timeouts to the calls.
+* CURVE encrypts, but a CURVE server (`curve_server = true`) authenticates
+  no one by itself: without a ZAP handler in its context, libzmq 4.3.5
+  accepts every client key (PLAIN without one refuses every client). To
+  admit only known keys, serve ZAP on `inproc://zeromq.zap.01` of the
+  context (a helper is planned: #7).
 * `bind` to a host name resolves it in the calling thread.
 * A fiber cancelled while it waits gets ECANCELED; `zmq.poll()` raises
   FiberIsCancelled.
