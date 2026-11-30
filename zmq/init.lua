@@ -965,7 +965,12 @@ local EVENTS = SOCKET_OPTIONS.events
 ---@return boolean|nil readable
 ---@return integer? code
 local function readable(sock)
-    local ev, code = lib.getopt(ud_of(sock), EVENTS.id, EVENTS.type)
+    local ud = ud_of(sock)
+    -- Closed while poll() waited: a failure of poll(), as of a recv.
+    if lib.is_closed(ud) then
+        return nil, ENOTSOCK
+    end
+    local ev, code = lib.getopt(ud, EVENTS.id, EVENTS.type)
     if ev == nil then
         return nil, code
     end
@@ -994,9 +999,12 @@ local function wait_any(sockets, deadline)
     local failure
     for i, s in ipairs(sockets) do
         waiters[i] = fiber.new(function()
-            -- Raises when the socket is closed: poll() then raises too.
+            -- Raises when the socket is closed before this fiber runs:
+            -- ENOTSOCK as when it is closed while the fiber waits.
             local ok, wok, code = pcall(c_wait, ud_of(s), deadline, POLLIN, 0)
-            if ok and not wok and code ~= ETIMEDOUT and code ~= ECANCELED then
+            if not ok then
+                failure = failure or ENOTSOCK
+            elseif not wok and code ~= ETIMEDOUT and code ~= ECANCELED then
                 failure = failure or code
             end
             cond:signal()
@@ -1019,7 +1027,8 @@ end
 
 ---Wait until any of `sockets` has a message to receive, at most `timeout`
 ---seconds: the array of those that have one, empty on timeout; nil and
----the error when a socket fails (ETERM: its context is shut down).
+---the error when a socket fails (ETERM: its context is shut down;
+---ENOTSOCK: it is closed meanwhile). A socket closed already raises.
 ---@param sockets zmq.Socket[]
 ---@param timeout? number
 ---@return zmq.Socket[]|nil ready
@@ -1034,6 +1043,11 @@ local function poll(sockets, timeout)
         end
     end
     check_timeout(timeout, POLL_USAGE)
+    for _, s in ipairs(sockets) do
+        if lib.is_closed(ud_of(s)) then
+            error('zmq: socket is closed', 2)
+        end
+    end
     local deadline = deadline_of(timeout)
     while true do
         local ready = {}
@@ -1060,8 +1074,6 @@ local function poll(sockets, timeout)
                 deadline, POLLIN, 0)
             if ok or code == ETIMEDOUT or code == ECANCELED then
                 code = nil
-            elseif code == ENOTSOCK then
-                error('zmq: socket is closed', 2)
             end
         else
             code = wait_any(sockets, deadline)

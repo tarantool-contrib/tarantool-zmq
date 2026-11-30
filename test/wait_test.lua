@@ -315,3 +315,27 @@ g.test_close_during_backoff = function()
     fiber.create(function() done:put(ctx:term(0)) end)
     t.assert_equals(done:get(2), true)
 end
+
+-- Review round 2, item 5: a socket closed while poll() waits on it gives
+-- nil and ENOTSOCK, as a recv that waits does, whether poll() waits for
+-- one socket or more (with one it raised); poll() of a socket closed
+-- before raises.
+g.test_close_during_poll = function(cg)
+    for _, n in ipairs({ 1, 2 }) do
+        local set = {}
+        for i = 1, n do
+            set[i] = assert(cg.ctx:socket('pull', { bind = helper.inproc('poll-close') }))
+        end
+        local result = fiber.channel(1)
+        fiber.create(function()
+            result:put({ pcall(zmq.poll, set, 2) })
+        end)
+        fiber.yield() -- poll() waits on them now
+        set[n]:close()
+        local r = result:get(1)
+        t.assert_equals(r[1], true, ('%d socket(s): poll raised %s'):format(n, tostring(r[2])))
+        t.assert_equals(r[2], nil)
+        helper.assert_zmq_error(r[3], 'zmq_poll', errno.ENOTSOCK)
+        t.assert_error_msg_contains('socket is closed', zmq.poll, set, 0)
+    end
+end
