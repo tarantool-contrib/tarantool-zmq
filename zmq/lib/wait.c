@@ -215,6 +215,28 @@ sock_close(struct zsock *z)
 }
 
 /**
+ * Give the zmq socket @a s the linger of an explicit close or term, right
+ * before its zmq_close; it lingers 0 until then. Not after a shutdown of
+ * its context: a socket that processed the stop refuses every option
+ * (ETERM) and would keep its linger, and a term would wait for that
+ * forever with -1. ZMQ_EVENTS processes the commands of the socket, the
+ * stop among them, and fails with ETERM once it has.
+ */
+void
+linger_for_close(void *s, int linger)
+{
+	if (linger == 0)
+		return;
+	int events;
+	size_t size = sizeof(events);
+	int rc;
+	RETRY_EINTR(rc, zmq_getsockopt(s, ZMQ_EVENTS, &events, &size));
+	if (rc != 0)
+		return;
+	zmq_setsockopt(s, ZMQ_LINGER, &linger, sizeof(linger));
+}
+
+/**
  * Close the socket now, for a finalizer: no fiber of the state runs again
  * in sock_wait by then (the state is closing when one still is).
  */

@@ -363,13 +363,17 @@ proxy_done(struct zproxy *p)
 	return done;
 }
 
+/**
+ * Close a socket of the thread with @a linger, < -1: @a own, the user's;
+ * after a shutdown of the context, with 0 whatever it is (see
+ * linger_for_close).
+ */
 static void
-close_with_linger(void *s, int linger)
+close_with_linger(void *s, int linger, int own)
 {
 	if (s == NULL)
 		return;
-	if (linger >= -1)
-		zmq_setsockopt(s, ZMQ_LINGER, &linger, sizeof(linger));
+	linger_for_close(s, linger >= -1 ? linger : own);
 	zmq_close(s);
 }
 
@@ -403,9 +407,9 @@ proxy_thread_f(void *arg)
 	pthread_mutex_lock(&p->mutex);
 	int linger = p->close_linger;
 	pthread_mutex_unlock(&p->mutex);
-	close_with_linger(p->front, linger);
-	close_with_linger(p->back, linger);
-	close_with_linger(p->capture, linger);
+	close_with_linger(p->front, linger, p->front_linger);
+	close_with_linger(p->back, linger, p->back_linger);
+	close_with_linger(p->capture, linger, p->capture_linger);
 	/*
 	 * The reference to the context goes before the state learns that the
 	 * thread is done: a state that waits for it, then drops its own, has
@@ -476,7 +480,7 @@ proxy_request_stop(struct zproxy *p)
 
 /**
  * Stop the thread for good, the sockets closed with @a linger (< -1: as
- * set); with @a wait, wait (yielding) until it ends, cancelled or not: a
+ * the user set it on each); with @a wait, wait (yielding) until it ends, cancelled or not: a
  * term that returned before would leave the term to the thread. The stop
  * takes effect at the next message, the close of the sockets does not
  * wait (their linger is for the term of the context).
@@ -612,6 +616,9 @@ lproxy_new(lua_State *L)
 	p->front = front->s;
 	p->back = back->s;
 	p->capture = cap != NULL ? cap->s : NULL;
+	p->front_linger = front->linger;
+	p->back_linger = back->linger;
+	p->capture_linger = cap != NULL ? cap->linger : 0;
 	p->sh = c->sh;
 	shared_ref(p->sh);
 	p->refs = 2; /* the thread and the Lua object */

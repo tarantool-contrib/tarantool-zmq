@@ -63,7 +63,7 @@
 ---@field subscribe? string|string[] prefixes to subscribe to (sub)
 
 ---@class zmq.ContextOpts: zmq.ContextOptions
----@field linger? number the linger of its new sockets, seconds; 1 by default, -1 forever
+---@field linger? number the linger of its new sockets (opts.linger), seconds; 1 by default, -1 forever
 ---@field name? string the context of this name, shared by every thread of the process
 
 ---The counters of one side of a proxy.
@@ -96,7 +96,7 @@
 ---@field rcvmore? boolean read-only
 ---@field events? integer read-only
 ---@field type? integer read-only
----@field linger? number seconds, -1 forever; for close() and ctx:term(), not for a socket the GC collects (0)
+---@field linger? number seconds, -1 forever: for an explicit close() or ctx:term() only, not after a shutdown of the context nor for a socket the GC collects (they drop the queue)
 ---@field reconnect_ivl? number seconds, -1 never
 ---@field reconnect_ivl_max? number seconds
 ---@field backlog? integer
@@ -202,6 +202,7 @@
 ---@field meta fun(s: userdata, property: string): string?
 ---@field monitor fun(s: userdata, endpoint: string?, events?: integer): true|nil, integer?
 ---@field waits fun(s: userdata): number, number the times a fiber slept waiting on the socket, and of them in a backoff (tests)
+---@field native_linger fun(s: userdata): integer|nil, integer? ZMQ_LINGER of the zmq socket itself, ms: 0 until a close (tests)
 ---@field close fun(s: userdata, linger_ms?: integer): true
 ---@field is_closed fun(s: userdata): boolean
 ---@field version fun(): string

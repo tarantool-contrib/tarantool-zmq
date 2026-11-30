@@ -46,6 +46,14 @@
  * context in a detached thread, a proxy thread that is the last user in
  * itself.
  *
+ * Linger: a zmq socket lingers 0 from zmq_socket on. The linger the user
+ * sets is kept in zsock.linger and given to the zmq socket only by an
+ * explicit close or term (in a proxy thread: by its stop or term), right
+ * before zmq_close, and not once the context is shut down: a socket that
+ * processed the stop refuses every option, a linger of -1 set before
+ * would hold zmq_ctx_term forever. The finalizers, lua_close() and a
+ * shutdown drop what the sockets queued.
+ *
  * Failures of libzmq return nil and the errno; zmq/init.lua turns them into
  * errors. Wrong arguments raise.
  */
@@ -58,6 +66,7 @@
 #include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <pthread.h>
 #include <stdbool.h>
 #include <stddef.h>
@@ -166,6 +175,13 @@ struct zsock {
 	 * stays theirs until then. s is NULL meanwhile.
 	 */
 	void *closing;
+	/**
+	 * ZMQ_LINGER as the user set it, ms (-1: forever). The zmq socket
+	 * itself lingers 0 from its start to its close: an explicit close or
+	 * term gives it this one right before zmq_close, unless the context
+	 * is shut down. Anything else drops what it queued.
+	 */
+	int linger;
 };
 
 /* The counters of a proxy thread: zproxy.stats[]. */
@@ -201,8 +217,10 @@ struct zproxy {
 	int err;
 	const char *op;
 	/** Under mutex: the linger the thread closes the sockets with (< -1:
-	 * as set on them). */
+	 * as the user set it on each, front_linger...). */
 	int close_linger;
+	/** ZMQ_LINGER of the sockets as the user set it (zsock.linger). */
+	int front_linger, back_linger, capture_linger;
 	/** The state writes a byte to wake_pipe[1]: the loop polls [0]. */
 	int wake_pipe[2];
 	/** The thread writes a byte to [1] when done: a fiber waits on [0]. */
@@ -292,6 +310,9 @@ sock_close(struct zsock *z);
 ZMQ_HIDDEN void
 sock_close_now(struct zsock *z);
 
+ZMQ_HIDDEN void
+linger_for_close(void *s, int linger);
+
 /* options.c */
 
 extern ZMQ_HIDDEN const struct opt_def socket_opts[];
@@ -347,6 +368,9 @@ ZMQ_HIDDEN int
 lctx_linger(lua_State *L);
 
 ZMQ_HIDDEN int
+ctx_linger_ms(struct zctx *c);
+
+ZMQ_HIDDEN int
 lctx_get(lua_State *L);
 
 ZMQ_HIDDEN int
@@ -383,6 +407,9 @@ lsock_monitor(lua_State *L);
 
 ZMQ_HIDDEN int
 lsock_waits(lua_State *L);
+
+ZMQ_HIDDEN int
+lsock_native_linger(lua_State *L);
 
 ZMQ_HIDDEN int
 lsock_bind(lua_State *L);

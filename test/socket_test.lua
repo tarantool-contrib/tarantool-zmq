@@ -384,17 +384,8 @@ ggc.test_contexts_free_threads = function()
         return helper.os_resources() --[[@as {threads: integer, fds: integer}]]
     end
     local base = resources()
-    -- Back to the baseline, or below (the threads of a term before it).
     local function settled()
-        local deadline = clock.monotonic() + 5
-        local now = resources()
-        while (now.threads > base.threads or now.fds > base.fds) and
-                clock.monotonic() < deadline do
-            fiber.sleep(0.01)
-            now = resources()
-        end
-        t.assert_le(now.threads, base.threads, 'threads')
-        t.assert_le(now.fds, base.fds, 'fds')
+        helper.assert_settled(base)
     end
     for _ = 1, 10 do
         local ctx = zmq.context({ linger = -1 })
@@ -552,4 +543,162 @@ ggc.test_term_flushes = function()
     reader:join()
     t.assert_equals(got, 100)
     ctx:term()
+end
+
+-- The linger of a socket: the zmq socket lingers 0 from its start; the
+-- user's linger is given to it by an explicit close or term only, and not
+-- once its context is shut down (a socket that processed the stop refuses
+-- every option, ETERM, and would keep a linger of -1 for good).
+local gl = t.group('linger')
+
+---A PUSH of `ctx` with a message queued for a peer that never comes.
+---@param ctx zmq.Context
+---@param linger number
+---@return zmq.Socket
+local function pending_push(ctx, linger)
+    local s = assert(ctx:socket('push',
+        { connect = 'tcp://127.0.0.1:1', linger = linger }))
+    assert(s:send('pending', 0))
+    return s
+end
+
+gl.test_option_is_the_users = function()
+    local lib = require('zmq.lib') --[[@as zmq.lib]]
+    local ctx = zmq.context({ linger = 0.7 })
+    local s = assert(ctx:socket('pair'))
+    local opts = s.opts
+    -- Any value, as a user may give it.
+    local function set(name, value) s.opts[name] = value end
+    t.assert_equals(opts.linger, 0.7)
+    t.assert_equals(lib.native_linger(s[1]), 0)
+    set('linger', -1)
+    t.assert_equals(opts.linger, -1)
+    t.assert_equals(lib.native_linger(s[1]), 0)
+    set('linger', 2.5)
+    t.assert_equals(opts.linger, 2.5)
+    t.assert_error_msg_contains("takes seconds",
+        function() set('linger', 'x') end)
+    local ok, code = lib.setopt(s[1], lib.socket_options.linger.id, 'ms', -5)
+    t.assert_equals({ ok, code }, { nil, errno.EINVAL })
+    t.assert_equals(opts.linger, 2.5)
+    local s2 = assert(ctx:socket('pair', { linger = -1 }))
+    t.assert_equals(s2.opts.linger, -1)
+    t.assert_equals(lib.native_linger(s2[1]), 0)
+    local s3 = assert(zmq.default_context():socket('pair'))
+    t.assert_equals(s3.opts.linger, 1)
+    s3:close()
+    ctx:term(0)
+end
+
+-- The case of the review: linger -1, a queued message, a shutdown seen by
+-- the socket (ETERM), then the GC takes it: the last term is prompt, the
+-- threads and fds go.
+gl.test_shutdown_then_collected = function()
+    collectgarbage()
+    collectgarbage()
+    local base = helper.os_resources()
+    t.skip_if(base == nil, 'no /proc')
+    ---@cast base -nil
+    local ctx = zmq.context({ linger = -1 })
+    -- Held in a table, to let go of.
+    ---@type table<integer, any>
+    local held = { pending_push(ctx, -1) }
+    t.assert(ctx:shutdown())
+    t.assert_equals(helper.events_errno(held[1]), helper.ETERM)
+    t.assert_error_msg_contains('Context was terminated',
+        function() held[1].opts.sndhwm = 10 end)
+    held[1] = nil
+    collectgarbage()
+    collectgarbage()
+    local took = helper.term_took(ctx, 0)
+    t.assert_not_equals(took, nil, 'term(0) still waits')
+    t.assert_lt(took, 1)
+    -- And a context collected with such a socket.
+    local ctx2 = zmq.context({ linger = -1 })
+    held[1] = ctx2
+    held[2] = pending_push(ctx2, -1)
+    t.assert(ctx2:shutdown())
+    ctx2 = nil -- luacheck: ignore
+    t.assert_equals(helper.events_errno(held[2]), helper.ETERM)
+    held[1], held[2] = nil, nil
+    collectgarbage()
+    collectgarbage()
+    helper.assert_settled(base)
+end
+
+-- After a shutdown an explicit close, or a term, closes with 0 whatever the
+-- linger: a shutdown drops the queues.
+gl.test_shutdown_then_closed = function()
+    local ctx = zmq.context({ linger = -1 })
+    local closed = pending_push(ctx, -1)
+    pending_push(ctx, -1)
+    local open = pending_push(ctx, -1)
+    t.assert(ctx:shutdown())
+    t.assert(closed:close())
+    -- Not seen by the socket yet: the close finds the stop.
+    t.assert(closed:is_closed())
+    local took = helper.term_took(ctx)
+    t.assert_not_equals(took, nil, 'term() still waits')
+    t.assert_lt(took, 1)
+    t.assert(open:is_closed())
+end
+
+-- An explicit close delivers within its linger to a peer that comes late;
+-- for one that never comes, the term waits for the linger.
+gl.test_close_delivers = function()
+    local probe, ep = helper.tcp_bound(zmq.default_context(), 'pull')
+    probe:close(0)
+    local ctx = zmq.context({ linger = 0 })
+    local push = assert(ctx:socket('push', { connect = ep, linger = 0.3 }))
+    assert(push:send('late', 0))
+    push:close()
+    local start = clock.monotonic()
+    local done = fiber.channel(1)
+    fiber.create(function()
+        ctx:term()
+        done:put(clock.monotonic() - start)
+    end)
+    fiber.sleep(0.1)
+    local ctx2 = zmq.context({ linger = 0 })
+    local pull = assert(ctx2:socket('pull', { bind = ep }))
+    t.assert_equals(pull:recv(1), 'late')
+    local took = done:get(2)
+    t.assert_not_equals(took, nil)
+    t.assert_lt(took, 0.6)
+    ctx2:term()
+
+    ctx = zmq.context({ linger = 0 })
+    push = pending_push(ctx, 0)
+    push:close(0.3)
+    took = helper.term_took(ctx)
+    t.assert_not_equals(took, nil)
+    t.assert_almost_equals(took, 0.3, 0.25)
+end
+
+-- A proxy whose sockets linger -1 with data queued, ended by a shutdown:
+-- its thread closes them with 0, and the term is prompt.
+gl.test_proxy_ended_by_shutdown = function()
+    local ctx = zmq.context({ linger = -1 })
+    local ep = helper.inproc('proxy-in')
+    local front = assert(ctx:socket('pull', { bind = ep }))
+    local back = assert(ctx:socket('push', { connect = 'tcp://127.0.0.1:1' }))
+    local proxy = assert(zmq.proxy_thread(front, back))
+    local src = assert(ctx:socket('push', { connect = ep }))
+    for i = 1, 10 do
+        assert(src:send('m' .. i, 1))
+    end
+    t.helpers.retrying({ timeout = 2 }, function()
+        t.assert_equals(proxy:stats().backend.messages_out, 10)
+    end)
+    t.assert(ctx:shutdown())
+    t.helpers.retrying({ timeout = 2 }, function()
+        t.assert_not(proxy:is_running(), 'the proxy runs on')
+    end)
+    local ok, err = proxy:stop()
+    t.assert_equals(ok, nil)
+    ---@cast err -nil
+    t.assert_equals(err.code, helper.ETERM)
+    local took = helper.term_took(ctx)
+    t.assert_not_equals(took, nil, 'term() still waits')
+    t.assert_lt(took, 1)
 end

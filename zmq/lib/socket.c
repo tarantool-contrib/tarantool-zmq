@@ -21,6 +21,10 @@ lctx_socket(lua_State *L)
 	z->s = zmq_socket(c->ctx, type);
 	if (z->s == NULL)
 		return push_errno(L, zmq_errno());
+	/* See zsock.linger: 0 until a close that delivers. */
+	int zero = 0;
+	zmq_setsockopt(z->s, ZMQ_LINGER, &zero, sizeof(zero));
+	z->linger = ctx_linger_ms(c);
 	size_t size = sizeof(z->fd);
 	int rc;
 	RETRY_EINTR(rc, zmq_getsockopt(z->s, ZMQ_FD, &z->fd, &size));
@@ -43,15 +47,9 @@ lsock_gc(lua_State *L)
 {
 	struct zsock *z = luaL_checkudata(L, 1, SOCK_MT);
 	/*
-	 * Garbage: nobody can send through it any more, so drop what it
-	 * queued, as the finalizer of a context does. Its own linger would
-	 * hold the term of its context for as long, forever with -1, and
-	 * cannot be changed once it is closed.
+	 * Garbage: nobody can send through it any more. It lingers 0 (see
+	 * zsock.linger): what it queued is dropped.
 	 */
-	if (z->s != NULL) {
-		int linger = 0;
-		zmq_setsockopt(z->s, ZMQ_LINGER, &linger, sizeof(linger));
-	}
 	sock_close_now(z);
 	return 0;
 }
@@ -61,10 +59,9 @@ int
 lsock_close(lua_State *L)
 {
 	struct zsock *z = check_sock(L, 1);
-	if (!lua_isnoneornil(L, 2)) {
-		int linger = luaL_checkinteger(L, 2);
-		zmq_setsockopt(z->s, ZMQ_LINGER, &linger, sizeof(linger));
-	}
+	int linger = lua_isnoneornil(L, 2) ? z->linger :
+		     (int)luaL_checkinteger(L, 2);
+	linger_for_close(z->s, linger);
 	sock_close(z);
 	return push_true(L);
 }
@@ -133,6 +130,10 @@ lsock_getopt(lua_State *L)
 	struct zsock *z = check_sock(L, 1);
 	int id = luaL_checkinteger(L, 2);
 	enum opt_type type = check_opt_type(L, 3);
+	if (id == ZMQ_LINGER) {
+		lua_pushinteger(L, z->linger);
+		return 1;
+	}
 	union { int i; int64_t i64; uint64_t u64; char buf[256]; } v;
 	size_t size;
 	switch (type) {
@@ -173,6 +174,14 @@ lsock_setopt(lua_State *L)
 	struct zsock *z = check_sock(L, 1);
 	int id = luaL_checkinteger(L, 2);
 	enum opt_type type = check_opt_type(L, 3);
+	if (id == ZMQ_LINGER) {
+		/* The user's, for a close that delivers: see zsock.linger. */
+		int v = luaL_checkinteger(L, 4);
+		if (v < -1)
+			return push_errno(L, EINVAL);
+		z->linger = v;
+		return push_true(L);
+	}
 	int rc;
 	switch (type) {
 	case T_I64: {
@@ -249,4 +258,20 @@ lsock_monitor(lua_State *L)
 	if (rc != 0)
 		return push_errno(L, zmq_errno());
 	return push_true(L);
+}
+
+/**
+ * native_linger(socket) -> ms | nil, errno: ZMQ_LINGER of the zmq socket
+ * itself, not the user's (see zsock.linger). Internal, for the tests.
+ */
+int
+lsock_native_linger(lua_State *L)
+{
+	struct zsock *z = check_sock(L, 1);
+	int linger;
+	size_t size = sizeof(linger);
+	if (zmq_getsockopt(z->s, ZMQ_LINGER, &linger, &size) != 0)
+		return push_errno(L, zmq_errno());
+	lua_pushinteger(L, linger);
+	return 1;
 }

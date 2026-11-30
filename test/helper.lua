@@ -71,6 +71,56 @@ function helper.os_resources()
     return { threads = threads, fds = #fio.listdir('/proc/self/fd') }
 end
 
+---Wait (5 s at most) until the threads and fds of the process are back to
+---`base` of os_resources(), or below (the threads of a term before it);
+---assert it.
+---@param base {threads: integer, fds: integer}
+function helper.assert_settled(base)
+    local fiber = require('fiber')
+    local clock = require('clock')
+    local deadline = clock.monotonic() + 5
+    local now = helper.os_resources() --[[@as {threads: integer, fds: integer}]]
+    while (now.threads > base.threads or now.fds > base.fds) and
+            clock.monotonic() < deadline do
+        fiber.sleep(0.01)
+        now = helper.os_resources() --[[@as {threads: integer, fds: integer}]]
+    end
+    t.assert_le(now.threads, base.threads, 'threads')
+    t.assert_le(now.fds, base.fds, 'fds')
+end
+
+---Run `ctx:term(linger)` in a fiber: the seconds it took, or nil if it
+---still waits after `timeout` seconds (2 by default).
+---@param ctx zmq.Context
+---@param linger? number
+---@param timeout? number
+---@return number?
+function helper.term_took(ctx, linger, timeout)
+    local fiber = require('fiber')
+    local clock = require('clock')
+    local done = fiber.channel(1)
+    local start = clock.monotonic()
+    fiber.create(function()
+        ctx:term(linger)
+        done:put(clock.monotonic() - start)
+    end)
+    return done:get(timeout or 2)
+end
+
+---The errno of ZMQ_EVENTS of `s` read now, nil if it reads (ETERM once
+---it processed the stop of a shutdown of its context).
+---@param s zmq.Socket
+---@return integer?
+function helper.events_errno(s)
+    local lib = require('zmq.lib') --[[@as zmq.lib]]
+    local value, code = lib.getopt(rawget(s, 1) --[[@as userdata]],
+        lib.socket_options.events.id, 'int')
+    if value ~= nil then
+        return nil
+    end
+    return code
+end
+
 ---Assert `err` is a ZMQError of `op` with errno `code`.
 ---@param err any
 ---@param op string

@@ -609,10 +609,10 @@ function Socket:connect(endpoint, timeout)
     return ok, err
 end
 
----Close the socket; fibers waiting on it fail with ENOTSOCK. `linger`
----(seconds) bounds the time its queued messages have to go, else the
----socket's own linger. Only an explicit close delivers them: a socket the
----GC collects is closed with linger 0.
+---Close the socket; fibers waiting on it fail with ENOTSOCK. Its queued
+---messages have `linger` seconds to go, else `opts.linger`; none once the
+---context is shut down (it closes with linger 0 then). Only an explicit
+---close or term delivers them: a socket the GC collects drops them.
 ---@param linger? number
 ---@return true
 function Socket:close(linger)
@@ -851,7 +851,8 @@ end
 ---Close the sockets of this thread in the context and stop the proxy
 ---threads made of them, then let the context go: when no other thread
 ---uses it, wait (yielding) for the queued messages to go, at most `linger`
----seconds if given (else as the sockets have it), and free it. A fiber
+---seconds if given (else as the sockets have it: `opts.linger`; 0 once the
+---context is shut down), and free it. A fiber
 ---cancelled meanwhile completes the term, then raises FiberIsCancelled.
 ---@param linger? number
 ---@return true
@@ -870,7 +871,9 @@ function Context:term(linger)
 end
 
 ---zmq_ctx_shutdown: the waits on its sockets fail with ETERM, in every
----thread that uses the context; its name is free from now on.
+---thread that uses the context, and their queues are dropped: they close
+---with linger 0 from now on, whatever their linger. Its name is free from
+---now on.
 ---@return true|nil ok
 ---@return zmq.Error? err
 function Context:shutdown()
@@ -1206,7 +1209,8 @@ function ProxyThread:stats()
 end
 
 ---Stop the proxy and wait (yielding, never blocking the thread) until its
----thread ends; it closes the sockets as they linger. Fails with the error
+---thread ends; it closes the sockets with the linger each had when it was
+---handed over (0 once the context is shut down). Fails with the error
 ---that ended the proxy before, if any (ETERM: the context was shut down),
 ---or ECANCELED: the proxy stops all the same, stop() again waits for it.
 ---@return true|nil ok

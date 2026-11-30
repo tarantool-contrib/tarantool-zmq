@@ -72,16 +72,15 @@ unique_id(void)
 
 /**
  * Close every socket of the context still open, with linger @a linger
- * (< -1: as set on the socket).
+ * (< -1: as the user set it on the socket; see linger_for_close).
  */
 static void
 ctx_close_sockets(struct zctx *c, int linger)
 {
 	while (c->socks != NULL) {
-		if (linger >= -1)
-			zmq_setsockopt(c->socks->s, ZMQ_LINGER, &linger,
-				       sizeof(linger));
-		sock_close(c->socks);
+		struct zsock *z = c->socks;
+		linger_for_close(z->s, linger >= -1 ? linger : z->linger);
+		sock_close(z);
 	}
 }
 
@@ -332,6 +331,19 @@ lctx_info(lua_State *L)
 	lua_pushboolean(L, shut_down);
 	lua_setfield(L, -2, "shut_down");
 	return 1;
+}
+
+/** The linger of the new sockets of the context, ms (-1: forever). */
+int
+ctx_linger_ms(struct zctx *c)
+{
+	pthread_mutex_lock(&registry_mutex);
+	double linger = c->sh->linger;
+	pthread_mutex_unlock(&registry_mutex);
+	if (linger < 0)
+		return -1;
+	double ms = linger * 1000 + 0.5;
+	return ms > INT_MAX ? INT_MAX : (int)ms;
 }
 
 /** linger(ctx) -> seconds: the linger of its new sockets. */
