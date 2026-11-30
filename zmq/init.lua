@@ -1110,7 +1110,8 @@ local function socket(stype, opts)
     return default_context():socket(stype, opts)
 end
 
-return {
+-- With the methods of zmq/sugar.lua: codecs, messages(), serve(), zmq.rpc.
+return require('zmq.sugar').install({
     ---The version of the module.
     _VERSION = ok_version and type(version) == 'table' and version.version or nil,
     ---The version of libzmq the module runs with.
@@ -1132,4 +1133,4 @@ return {
     socket_options = SOCKET_OPTIONS,
     context_options = CONTEXT_OPTIONS,
     monitor_events = MONITOR_EVENTS,
-}
+}, Socket, Context)
