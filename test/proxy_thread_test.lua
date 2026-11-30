@@ -499,8 +499,10 @@ end
 -- 1000 messages: after a stop request the proxy went on forwarding. It
 -- looks at it before each message now.
 g.test_stop_between_messages = function(cg)
-    local fe, be = helper.inproc('stop-fe'), helper.inproc('stop-be')
     for _ = 1, 3 do
+        -- Endpoints of each round: the thread closes those of the last
+        -- one asynchronously.
+        local fe, be = helper.inproc('stop-fe'), helper.inproc('stop-be')
         local front = assert(cg.ctx:socket('pull', { bind = fe, rcvhwm = 300000 }))
         local back = assert(cg.ctx:socket('push', { bind = be, sndhwm = 300000 }))
         local producer = assert(cg.ctx:socket('push', { connect = fe, sndhwm = 300000 }))
