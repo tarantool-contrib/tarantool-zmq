@@ -234,7 +234,10 @@ Two steps, each with its own job:
    `UNAUTHENTICATED`, and so is a principal that is not the one ZAP
    admitted the connection as: each principal has an incarnation, a uuid
    that `authz.put` sets when it creates the name and keeps when it
-   replaces it, and ZAP gives it to the connection as `X-Principal-Inc`;
+   replaces it, and ZAP gives it to the connection as `X-Principal-Inc`.
+   Only the `broker_principals` of stage 4 is supported: a row without an
+   incarnation (a space made before stage 4 had them) is refused the same
+   way; drop the space and put its principals again;
    wrong arguments are `BAD_REQUEST`; a request whose
    principal lacks a right of the table of the Wire protocol is
    `FORBIDDEN`. The principal's row is read on each request, as written to

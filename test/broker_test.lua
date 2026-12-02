@@ -881,6 +881,32 @@ g.test_principal_recreated = function(cg)
     t.assert_equals(new:fetch(topic, 0, 0, 10), { { 0, 'a' }, { 1, 'c' } })
 end
 
+-- A principal without an incarnation (a row of the space as it was before
+-- incarnations) is refused: none is not taken as matching none.
+g.test_principal_without_incarnation = function(cg)
+    local name = unique('principal')
+    local public, secret = keypair()
+    cg.server:exec(function(n, k)
+        local s = box.space.broker_principals
+        local format = s:format()
+        rawset(_G --[[@as table]], 'broker_principals_format', format)
+        s:format({ unpack(format, 1, 7) })
+        s:insert({ n, k, true, true, true, true, true })
+    end, { name, public })
+    local ok, res = pcall(function()
+        local _, err = new_client(cg, { keys = { public, secret } }):fetch(unique('t'), 0, 0, 10)
+        t.assert_covers(err, { code = 'UNAUTHENTICATED' })
+    end)
+    cg.server:exec(function(n)
+        local s = box.space.broker_principals
+        s:delete({ n })
+        s:format(rawget(_G --[[@as table]], 'broker_principals_format'))
+    end, { name })
+    if not ok then
+        error(res, 0)
+    end
+end
+
 -- A ZAP handler of new settings that fails to start leaves the old one
 -- running: new connections are still admitted with their principal, and
 -- a corrected apply then succeeds.

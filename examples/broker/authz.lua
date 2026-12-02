@@ -273,7 +273,8 @@ end
 ---in the space. Reads what is written to the WAL only: a right whose write
 ---may yet roll back is not used. The handler reads the keys the same way.
 ---A principal of the name that is not the one ZAP admitted the connection
----as (deleted and created again since) is not known either.
+---as (deleted and created again since), or one without an incarnation, is
+---not known either.
 ---@param meta? table<string, string>
 ---@return broker.Principal?
 ---@return broker.Reply? err
@@ -287,12 +288,16 @@ function M.principal(meta)
         error('authz: there is no space broker_principals', 0)
     end
     local row = get_confirmed(s.index.primary, { user_id })
-    if row == nil or row.incarnation ~= meta[INC] then
+    -- Only the space of stage 4 is supported: a row without an
+    -- incarnation (made before there were any), or a connection that ZAP
+    -- gave none, is refused, never matched as none to none.
+    local inc = row ~= nil and row.incarnation or nil
+    if row == nil or type(inc) ~= 'string' or inc == '' or inc ~= meta[INC] then
         return nil, failure('UNAUTHENTICATED', 'the principal is not known')
     end
     return {
         name = row.name,
-        id = row.incarnation,
+        id = inc,
         produce = row.produce,
         consume = row.consume,
         groups = row.groups,
