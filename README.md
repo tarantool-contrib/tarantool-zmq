@@ -137,6 +137,7 @@ for projects that depend on the rock.
 | `zmq.proxy(frontend, backend[, capture])` | forwards messages both ways (copies to `capture`) in the calling fiber until a socket fails: run it in a fiber of its own |
 | `zmq.proxy_thread(frontend, backend[, capture])` | the same in a native thread of its own: a `zmq.ProxyThread`. The sockets, of one context and not REQ or REP (use ROUTER and DEALER), are handed over to it: their objects are closed. `stop()` and a term close them with the linger each had then (with 0 if the context is shut down by then, when the proxy is garbage-collected, and when it ends by itself on an error) |
 | `proxy:pause()`, `proxy:resume()`, `proxy:stats()`, `proxy:stop()`, `proxy:is_running()` | `pause()` takes effect between messages; `stats()`: `{frontend = {messages_in =, bytes_in =, messages_out =, bytes_out =}, backend = {...}, capture_dropped =}` (frames and bytes), also once stopped; `stop()` waits, yielding, for the thread to end, and fails with the error that ended the proxy before, if any (ETERM: the context was shut down). A proxy that is garbage-collected stops |
+| `zmq.channel(name[, opts])` | a named channel of the process, for fibers and threads: see Channels |
 | `zmq.curve_keypair()`, `zmq.curve_public(secret)` | CURVE keys, Z85 |
 | `zmq.z85_encode(data)`, `zmq.z85_decode(text)` | |
 | `zmq._VERSION`, `zmq.libzmq_version`, `zmq.strerror(errno)`, `zmq.has(capability)` | |
@@ -209,6 +210,18 @@ Notes:
   closes it at once loses the tail in 3 to 7 runs of 100, in bare C as
   through this module. Close a sender once the peer has what it needs
   (`bench/threads.lua` does).
+* libzmq 4.3.5 can hide the newest value of a conflating pipe
+  (`ZMQ_CONFLATE`) until the next one is written: `dbuffer_t::write()` makes
+  a value readable only if its `try_lock()` does not meet the reader. A
+  conflating PUSH sending 20000 values to a PULL that reads meanwhile left
+  the last one unreadable in 6 rounds of 200, in bare C. `latest` channels
+  do not use `ZMQ_CONFLATE` for that reason (see Channels).
+* libzmq 4.3.5 can leave a socket never destroyed, its fd open, when an
+  `inproc://` connect to it runs in one thread while another closes it: in
+  bare C, a PULL connecting while another thread closes the bound PUSH left
+  about one socket in 16 behind (115 fds after 2000 rounds). Close a bound
+  socket only once no thread connects to it any more; channels keep the
+  two apart.
 
 ## Threads
 
@@ -393,6 +406,72 @@ client:close()
 server:stop()
 ```
 
+## Channels
+
+`zmq.channel(name[, opts])` is a channel between fibers and threads (Lua
+states) of the process: channels of one name are one channel in tx and in
+every application thread. It runs over `inproc://` of a context of its own
+and a broker in a native thread of each channel; no fiber of any thread is
+spent on it, and nothing blocks an event loop.
+
+```lua
+-- tx
+local jobs = zmq.channel('jobs')
+for _, job in ipairs(todo) do jobs:put(job) end
+jobs:close()
+
+-- an application thread, any number of fibers
+local jobs = zmq.channel('jobs')
+while true do
+    local job, err = jobs:get()
+    if job == nil then break end   -- err.code == errno.EPIPE: closed, all got
+    process(job)
+end
+```
+
+| | |
+|---|---|
+| `zmq.channel(name[, opts])` | the channel of that name; a new one if there is none, or it is closed and drained. `opts.mode`: `'queue'` (default), `'broadcast'`, `'latest'`; `opts.size`: 1000 by default; `opts.codec`: `'msgpack'` (default: any value msgpack encodes, errors included, whatever `msgpack.cfg` says) or `'raw'` (strings); `opts.prefetch` (queue): 100 by default. Raises when an option given differs from the channel's (the ones left out are the channel's); `nil, err` when its broker or a socket cannot be made |
+| `ch:put(value[, timeout])` | `true`, or `nil, err` (ETIMEDOUT, ECANCELED). Raises `zmq: channel is closed` once the channel is closed, also in a fiber waiting in `put()` then; `nil` and a value the codec cannot encode raise |
+| `ch:get([timeout])` | a value, or `nil, err`: ETIMEDOUT, ECANCELED, or EPIPE once the channel is closed and everything put before is got (also for a fiber waiting in `get()` then) |
+| `ch:subscribe([timeout])` | broadcast and latest: waits until the broker has the subscription of this thread; `true` at once if it has, and with queue; `nil, err` (ETIMEDOUT; EPIPE: closed and drained). The first `get()` calls it |
+| `ch:close()` | closes the channel for sending, in every thread; closing it again does nothing |
+| `ch:is_closed()`, `ch.name`, `ch.mode`, `ch.size`, `ch.codec` | |
+
+Modes:
+
+* `queue`: any number of producers and consumers in any threads; each value
+  goes to one consumer. A thread takes up to `prefetch` values ahead of its
+  `get()` calls (set by its first `zmq.channel()` of the name): they are its
+  to get, and lost if the thread ends. `put()` waits while the channel is
+  full: about `size` values per producer thread when nobody takes them. The
+  values of one producer thread come in the order put.
+* `broadcast`: each value goes to every thread subscribed when the broker
+  forwards it; a value put before a thread's subscription may reach it or
+  not. A subscriber that falls behind by about `size` values loses the
+  values that come meanwhile (PUB semantics: the slowest never holds up the
+  others). `put()` waits only while the broker thread is behind.
+* `latest`: a thread gets the newest value it has not got yet, and waits
+  for a new one otherwise; values in between are skipped. A thread that
+  subscribes gets the newest value at once. `put()` never waits; `size` is
+  ignored. The broker keeps the newest value itself (not a conflating zmq
+  pipe: see Known issues).
+
+Closing is Go-style. `close()` in any thread closes the channel for
+sending: a `put()` that returned `true` is delivered (to a queue consumer,
+the subscribers of a broadcast, as the newest value of a latest), a `put()`
+that raises sent nothing. Consumers in every thread get what was put
+before, then EPIPE. A channel lives until it is closed and drained, with or
+without handles: an unclosed one keeps its broker thread for the life of
+the process. Once drained its name is free, and `zmq.channel(name)` makes a
+new one; a thread that still has values of the old one to get (taken ahead)
+gets the old one from `zmq.channel(name)` until they are got.
+
+A thread has one set of sockets of a channel, shared by its handles and
+fibers and made on first use; they live as long as the channel, so a
+handle that is garbage-collected loses nothing. Every frame carries a kind
+byte (a value, or the welcome of a subscription, or a tick of `latest`).
+
 ## Changes from 0.1
 
 * Tarantool 3.8+, libzmq 4.3+; built only with tt v3 (`app.manifest.toml`):
@@ -417,7 +496,8 @@ server:stop()
   `zmq.proxy_thread`; contexts shared by name between the threads of the
   process (the default context among them); application threads; codecs
   (`send_value`, `recv_value`, ...), `sock:messages()`, `sock:serve()` and
-  `zmq.rpc`.
+  `zmq.rpc`; `zmq.channel`, named channels between fibers and threads
+  (queue, broadcast, latest) with Go-style close.
 * `zmq.Message` (`msg_new`, `msg_send`, `msg_recv`) is removed.
 * `ctx:shutdown()` is `zmq_ctx_shutdown`; `ctx:term()` frees the context.
 * The linger of a socket applies to an explicit close only (`close()`,
