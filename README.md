@@ -510,12 +510,17 @@ the handler fibers and waits up to `timeout` seconds (the handler's
 the number of handler fibers that have not ended. From then on
 the context has no handler, and libzmq 4.3.5 falls back: PLAIN refuses
 every client, **CURVE admits every client key**, NULL with a `zap_domain`
-admits every client. `auth:is_running()` is false once stopped or once its
+admits every client. That is, `stop()` fails open for CURVE: it is not a
+way to lock clients out (use `deny()` for that), and the protected sockets
+must be closed before it. `auth:is_running()` is false once stopped or once its
 socket is closed (a `ctx:term()` in its thread).
 
 `auth:deny()` answers 400 to every new handshake without asking the
-handler, and to a request in progress whose handler then allows it.
-Connections admitted before stay: closing them is the application's job.
+handler, and to a request in progress whose handler then allows it, also
+if `allow()` came in between. It acts where requests are dispatched to the
+handler and where its decision is taken, not at TCP accept: connections
+are still accepted, and their handshakes refused. It revokes nothing:
+sessions admitted before stay, and closing them is the application's job.
 `auth:allow()` asks the handler again.
 
 ZAP admits a connection; it does not authorise what the connection then
