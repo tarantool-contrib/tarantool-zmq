@@ -795,6 +795,44 @@ g.test_validate_uses_the_context_options = function(cg)
     end), 'job')
 end
 
+g.test_app_handler_invalid_for_a_new_type = function(cg)
+    local function config(stype, more)
+        local sockets = { jobs = { type = stype, bind = tcp(cg.ports.a) } }
+        if more then
+            sockets.zz = { type = 'pull', bind = tcp(cg.ports.b) }
+        end
+        return make_config(cg, { p = { sockets = sockets } })
+    end
+    reload_ok(cg, config('pull'))
+    local before = cg.cluster.p:exec(function()
+        local role = require('zmq.role')
+        local got = {}
+        rawset(_G --[[@as table]], 'test_got', got)
+        role.serve('jobs', function(msg) got[#got + 1] = msg end, { workers = 2 })
+        return tostring(role.socket('jobs'))
+    end)
+    -- The handler cannot serve a rep socket: the pull one stays, served,
+    -- and the other socket of the config opens.
+    for _ = 1, 2 do
+        local errs = reload(cg, config('rep', true))
+        t.assert_str_contains(errs.p or '', 'sockets.jobs: ')
+        t.assert_str_contains(errs.p, 'workers must be 1 for a rep socket')
+        t.assert_equals(cg.cluster.p:exec(function()
+            local role = require('zmq.role')
+            local status = role.status()
+            return { tostring(role.socket('jobs')), status.jobs.state, status.zz.state,
+                     role.health_check() }
+        end), { before, 'open', 'open', true })
+    end
+    local push = assert(cg.ctx:socket('push', { connect = tcp(cg.ports.a) }))
+    assert(push:send('one'))
+    t.helpers.retrying({ timeout = 5 }, function()
+        t.assert_equals(cg.cluster.p:exec(function()
+            return rawget(_G --[[@as table]], 'test_got')
+        end), { 'one' })
+    end)
+end
+
 -- What zmq.role builds on for ipc endpoints, in the libzmq of the module
 -- (4.3.5): a path a listener has can be bound again, by another socket or
 -- by the same one, and the close of the old listener leaves the file of the

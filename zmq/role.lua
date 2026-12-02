@@ -1090,23 +1090,48 @@ local function same_key(a, b)
     return true
 end
 
+---Why the handler that app code gave to serve() cannot serve a socket of
+---`spec`; nil when it can, or when there is none.
+---@param name string
+---@param spec zmq.role.SocketSpec
+---@return string?
+local function app_handler_error(name, spec)
+    local h = state.app_handlers[name]
+    if h == nil or spec.handler ~= nil or not SERVABLE[spec.type] then
+        return nil
+    end
+    if spec.type == 'rep' and (h.opts.workers or 1) ~= 1 then
+        return 'the handler of zmq.role.serve() cannot serve it: ' ..
+            'workers must be 1 for a rep socket'
+    end
+    return nil
+end
+
+---Start the server of the open socket, if it is to have one.
 ---@param e zmq.role.Entry
+---@return boolean|nil ok
+---@return string? err
 local function start_server(e)
     if e.sock == nil or e.server ~= nil then
-        return
+        return true
     end
     local s = server_of(e)
     if s == nil then
-        return
+        return true
     end
     local done = { done = false, cond = serve.cond() }
-    e.server = serve.serve(e.sock, s.fn, s.opts, 'zmq.role: serve',
+    local ok, server = pcall(serve.serve, e.sock, s.fn, s.opts, 'zmq.role: serve',
         function()
             done.done = true
             done.cond:broadcast()
         end, e.counters)
+    if not ok then
+        return nil, 'serve: ' .. message_of(server)
+    end
+    e.server = server
     e.server_done = done
     e.server_key = s.key
+    return true
 end
 
 ---Stop the server of the socket and wait, up to stop_timeout, for its busy
@@ -1232,7 +1257,16 @@ local function close_socket(e)
     e.bound, e.peers = {}, {}
 end
 
----Open the socket of the entry and start its server.
+---The server of the socket failed to start: close the socket.
+---@param e zmq.role.Entry
+---@param err string
+local function server_failed(e, err)
+    close_socket(e)
+    e.status, e.error = 'failed', err
+end
+
+---Open the socket of the entry and start its server: open only once the
+---server runs.
 ---@param e zmq.role.Entry
 ---@param rebind? boolean its binds may have been closed just before
 ---@return boolean|nil ok
@@ -1243,7 +1277,11 @@ local function open_entry(e, rebind)
         return nil, err
     end
     adopt(e, opened)
-    start_server(e)
+    local ok, serr = start_server(e)
+    if not ok then
+        server_failed(e, serr --[[@as string]])
+        return nil, serr
+    end
     return true
 end
 
@@ -1565,7 +1603,11 @@ local function reopen(e, spec)
         close_socket(e)
         e.spec = spec
         adopt(e, opened)
-        start_server(e)
+        local ok, serr = start_server(e)
+        if not ok then
+            server_failed(e, serr --[[@as string]])
+            return nil, serr
+        end
         return true
     end
     local old = e.spec
@@ -1628,7 +1670,11 @@ local function update_entry(e, spec)
                 return nil, rerr
             end
         end
-        start_server(e)
+        local sok, serr = start_server(e)
+        if not sok then
+            server_failed(e, serr --[[@as string]])
+            return nil, serr
+        end
     end
     return ok, err
 end
@@ -1723,6 +1769,49 @@ local function new_context(spec)
     return zmq.context(opts)
 end
 
+---Bring the socket `name` to `spec`.
+---@param name string
+---@param spec zmq.role.SocketSpec
+---@param ctx_changed boolean the context was made anew
+---@return boolean|nil ok
+---@return string? err
+local function apply_entry(name, spec, ctx_changed)
+    local e = state.sockets[name]
+    if e == nil then
+        e = new_entry(name, spec)
+        state.sockets[name] = e
+        return ensure(e, false)
+    end
+    if same(e.spec, spec) and not ctx_changed then
+        if e.sock == nil and wanted(spec) then
+            if e.status ~= 'failed' then
+                return ensure(e, false)
+            elseif state.retry_fiber == nil then
+                -- Unchanged, it failed to open outside a change of the
+                -- config (a mode change, a port taken meanwhile): it is
+                -- retried, not reported by apply.
+                ensure(e, true)
+            end
+        end
+        return true
+    end
+    if same(e.spec, spec) then
+        -- The context changed: the socket opens in the new one.
+        return ensure(e, false)
+    end
+    -- A handler of app code that cannot serve the new socket: the change
+    -- waits until the app stops it.
+    local herr = app_handler_error(name, spec)
+    if herr ~= nil then
+        return nil, herr
+    end
+    local ok, err = update_entry(e, spec)
+    if not ok and e.status ~= 'failed' and e.sock == nil then
+        e.status, e.error = 'failed', err --[[@as string]]
+    end
+    return ok, err
+end
+
 ---@param d zmq.role.Desired
 local function apply_desired(d)
     if state.mode == nil then
@@ -1763,32 +1852,10 @@ local function apply_desired(d)
             log.warn('zmq.role: sockets.%s: curve_server = true without a ZAP ' ..
                 'handler: libzmq admits every client key (see README, Role)', name)
         end
-        local e = state.sockets[name]
-        local ok, err
-        if e == nil then
-            e = new_entry(name, spec)
-            state.sockets[name] = e
-            ok, err = ensure(e, false)
-        elseif same(e.spec, spec) and not ctx_changed then
-            ok = true
-            if e.sock == nil and wanted(spec) then
-                if e.status ~= 'failed' then
-                    ok, err = ensure(e, false)
-                elseif state.retry_fiber == nil then
-                    -- Unchanged, it failed to open outside a change of the
-                    -- config (a mode change, a port taken meanwhile): it is
-                    -- retried, not reported by apply.
-                    ensure(e, true)
-                end
-            end
-        elseif same(e.spec, spec) then
-            -- The context changed: the socket opens in the new one.
-            ok, err = ensure(e, false)
-        else
-            ok, err = update_entry(e, spec)
-            if not ok and e.status ~= 'failed' and e.sock == nil then
-                e.status, e.error = 'failed', err
-            end
+        -- What raises fails this socket, not the ones after it.
+        local pok, ok, err = pcall(apply_entry, name, spec, ctx_changed)
+        if not pok then
+            ok, err = nil, message_of(ok)
         end
         if not ok then
             errors[#errors + 1] = ('sockets.%s: %s'):format(name, err)
@@ -2043,7 +2110,11 @@ function M.serve(name, handler, opts)
                     error(('zmq.role: sockets.%s: %s'):format(name, err), 0)
                 end
             end
-            start_server(e)
+            local ok, err = start_server(e)
+            if not ok then
+                server_failed(e, err --[[@as string]])
+                error(('zmq.role: sockets.%s: %s'):format(name, err), 0)
+            end
         end
     end)
     return true
