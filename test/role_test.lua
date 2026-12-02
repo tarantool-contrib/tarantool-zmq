@@ -1195,6 +1195,45 @@ g.test_ipc_failed_restore_is_reported = function(cg)
     end), 'open')
 end
 
+g.test_app_handler_checked_before_a_context_change = function(cg)
+    local function config(context, stype)
+        return make_config(cg, { p = { context = context, sockets = {
+            jobs = { type = stype, bind = tcp(cg.ports.a) },
+            other = { type = 'pull', bind = tcp(cg.ports.b) },
+        } } })
+    end
+    reload_ok(cg, config(nil, 'pull'))
+    local before = cg.cluster.p:exec(function()
+        local role = require('zmq.role')
+        local got = {}
+        rawset(_G --[[@as table]], 'test_got', got)
+        role.serve('jobs', function(msg) got[#got + 1] = msg end, { workers = 2 })
+        return { tostring(role.socket('jobs')), tostring(role.socket('other')),
+                 tostring(role.context()) }
+    end)
+    -- The context changes too: the reload fails before anything closes.
+    local errs = reload(cg, config({ name = 'role-test-preflight' }, 'rep'))
+    t.assert_str_contains(errs.p or '', 'sockets.jobs: ')
+    t.assert_str_contains(errs.p, 'workers must be 1 for a rep socket')
+    t.assert_equals(cg.cluster.p:exec(function()
+        local role = require('zmq.role')
+        return { tostring(role.socket('jobs')), tostring(role.socket('other')),
+                 tostring(role.context()) }
+    end), before)
+    local push = assert(cg.ctx:socket('push', { connect = tcp(cg.ports.a) }))
+    local push2 = assert(cg.ctx:socket('push', { connect = tcp(cg.ports.b) }))
+    assert(push:send('one'))
+    assert(push2:send('two'))
+    t.helpers.retrying({ timeout = 5 }, function()
+        t.assert_equals(cg.cluster.p:exec(function()
+            return rawget(_G --[[@as table]], 'test_got')
+        end), { 'one' })
+    end)
+    t.assert_equals(cg.cluster.p:exec(function()
+        return assert(require('zmq.role').socket('other')):recv(5)
+    end), 'two')
+end
+
 -- What libzmq of the module (4.3.5) does with endpoints bound twice: a
 -- path a listener has can be bound again, by another socket or by the same
 -- one, and the close of the old listener leaves the file of the new one.

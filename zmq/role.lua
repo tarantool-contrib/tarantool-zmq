@@ -1937,19 +1937,31 @@ local function apply_entry(name, spec, ctx_changed)
     return ok, err
 end
 
+---Raise if a handler of app code cannot serve its socket of `d`.
+---@param d zmq.role.Desired
+local function check_app_handlers(d)
+    local errors = {}
+    for _, name in ipairs(open_order(d.sockets, d.sockets)) do
+        local herr = app_handler_error(name, d.sockets[name])
+        if herr ~= nil then
+            errors[#errors + 1] = ('sockets.%s: %s'):format(name, herr)
+        end
+    end
+    if #errors > 0 then
+        error(table.concat(errors, '; '), 0)
+    end
+end
+
 ---@param d zmq.role.Desired
 local function apply_desired(d)
-    if state.mode == nil then
-        state.mode = current_mode()
-    end
-    state.stop_timeout = d.stop_timeout
-    state.on_change = d.on_change
-    metrics_enable(d.metrics)
-
     local old_ctx = state.ctx_spec
     local ctx_changed = state.ctx ~= nil and old_ctx ~= nil and
         (old_ctx.name ~= d.context.name or not same(old_ctx.options, d.context.options))
     if ctx_changed then
+        -- It reopens every socket: a handler of app code that cannot serve
+        -- its new socket fails the whole reload, before anything changes.
+        check_app_handlers(d)
+        state.stop_timeout = d.stop_timeout
         log.warn('zmq.role: the context changed: every socket is reopened')
         for _, e in pairs(state.sockets) do
             close_socket(e)
@@ -1959,6 +1971,12 @@ local function apply_desired(d)
         state.ctx = nil
         ctx:term()
     end
+    if state.mode == nil then
+        state.mode = current_mode()
+    end
+    state.stop_timeout = d.stop_timeout
+    state.on_change = d.on_change
+    metrics_enable(d.metrics)
     if state.ctx == nil then
         state.ctx = new_context(d.context)
     elseif old_ctx ~= nil and old_ctx.linger ~= d.context.linger then
