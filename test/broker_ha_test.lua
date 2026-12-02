@@ -570,3 +570,33 @@ g.test_pending_write_not_duplicate = function(cg)
     t.assert_equals(c:fetch(topic, 0, 0, 10), { { 0, 'm0' }, { 1, 'm1' } })
     t.assert_equals(c:fetch(topic, 1, 0, 10), { { 0, 'n0' }, { 1, 'n1' } })
 end
+
+-- A reply that already says its outcome is unknown (the INTERNAL of a
+-- commit that stopped waiting, injected here) keeps `unknown` when the
+-- last check of the leader fails and replaces it with NOT_LEADER: the
+-- caller of the client gets it unknown.
+g.test_fenced_unknown_kept = function(cg)
+    local topic, producer = unique('t'), unique('p')
+    cg.cluster.a:exec(function(tp)
+        local f = package.loaded.fiber
+        rawset(_G --[[@as table]], 'ha_held', 0)
+        require('ha').test_hooks.before_reply = function(request, reply)
+            if request[3] ~= tp then
+                return
+            end
+            reply.ok, reply.code, reply.unknown = false, 'INTERNAL', true
+            reply.message, reply.offset, reply.duplicate = 'injected: a commit stopped waiting', nil, nil
+            rawset(_G --[[@as table]], 'ha_held', 1)
+            while not box.info.ro do
+                f.sleep(0.01)
+            end
+        end
+    end, { topic })
+    local ca = new_client(cg, 'a')
+    local published = go(ca.publish, ca, topic, 0, producer, 1, 'm0')
+    wait_held(cg, 'a', 1)
+    promote(cg, 'b')
+    local offset, err = unpack(result(published))
+    t.assert_equals(offset, nil)
+    t.assert_covers(err, { code = 'NOT_LEADER', unknown = true })
+end

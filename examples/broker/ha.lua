@@ -225,7 +225,9 @@ end
 ---is not handled. After the operation, right before the reply is returned
 ---(and then sent by serve()), the check is made again: if it fails, the
 ---reply is NOT_LEADER instead, with `unknown = true` for an operation
----that may have changed something, and the instance stops serving.
+---that may have changed something (a write answered `ok`) or whose reply
+---already said that its outcome is unknown (a commit that stopped
+---waiting), and the instance stops serving.
 ---@param request any
 ---@return table?
 function M.handle(request, ...)
@@ -256,7 +258,7 @@ function M.handle(request, ...)
     -- The check: nothing yields from here to the return.
     if not (serving and M.is_leader()) then
         serving = false
-        return not_leader(id, reply.ok == true and not READS[op])
+        return not_leader(id, reply.unknown == true or (reply.ok == true and not READS[op]))
     end
     return reply
 end
