@@ -554,7 +554,8 @@ opened again if the new one fails. A new bind that overlaps an old one of
 the same socket is done the same way. An ipc path is no overlap: libzmq
 4.3.5 binds a path that another listener has (it replaces the file, and new
 clients reach the new listener), and the close of the old listener leaves
-the file, so a reopen on ipc has no gap. Unbinding an endpoint drops the
+the file, so a reopen on ipc has no gap. If the new socket fails after it
+took an ipc path, the old one binds the path again. Unbinding an endpoint drops the
 connections accepted through it.
 
 A reload that fails for some sockets goes on with the others and raises one

@@ -36,7 +36,8 @@
 -- bind twice): then the old one is closed first, and reopened if the new
 -- one fails. An ipc path is no overlap: libzmq 4.3.5 binds a path that
 -- another listener has (it replaces the file), and the close of the old
--- listener leaves the file of the new one (test/role_test.lua).
+-- listener leaves the file of the new one (test/role_test.lua). If the new
+-- socket fails after it took an ipc path, the old one binds it again.
 --
 -- `when: rw | ro` follows box.info.ro, re-read on every on_event of the
 -- role. On a change of the mode the role closes the sockets whose `when`
@@ -1140,12 +1141,14 @@ local function bind_endpoint(sock, ep, rebind)
     return ok, err
 end
 
----Open a socket of `spec`: bound, connected, watched; no server yet.
+---Open a socket of `spec`: bound, connected, watched; no server yet. On a
+---failure, also what it bound before it failed (closed now).
 ---@param name string
 ---@param spec zmq.role.SocketSpec
 ---@param rebind? boolean its binds may have been closed just before
 ---@return {sock: zmq.Socket, bound: table<string, string>, monitor: zmq.Monitor?, peers: table}|nil
 ---@return string? err
+---@return table<string, string>? bound
 local function open_socket(name, spec, rebind)
     local ctx = state.ctx --[[@as zmq.Context]]
     local ok, sock, err = pcall(ctx.socket, ctx, spec.type, socket_opts(spec))
@@ -1173,7 +1176,7 @@ local function open_socket(name, spec, rebind)
             res.monitor:close()
         end
         sock:close(0)
-        return nil, ('%s %s: %s'):format(what, ep, message_of(e))
+        return nil, ('%s %s: %s'):format(what, ep, message_of(e)), res.bound
     end
     for _, ep in ipairs(spec.bind) do
         local bound, berr = bind_endpoint(sock, ep, rebind)
@@ -1503,6 +1506,27 @@ local function needs_reopen(old, new)
         not same(old.options, new.options)
 end
 
+---Bind again the ipc paths of the open socket that a new socket, failed
+---and closed now, took from it: binding a path replaces its file, and the
+---file of the closed one has no listener.
+---@param e zmq.role.Entry
+---@param taken table<string, string> what the new socket bound
+local function restore_ipc(e, taken)
+    local paths = {} ---@type table<string, true>
+    for _, ep in pairs(taken) do
+        paths[ep] = true
+    end
+    for ep, last in pairs(e.bound) do
+        if split_endpoint(ep) == 'ipc' and paths[last] then
+            local ok, err = (e.sock --[[@as zmq.Socket]]):bind(ep)
+            if not ok then
+                log.warn('zmq.role: sockets.%s: bind %s again: %s', e.name, ep,
+                    message_of(err))
+            end
+        end
+    end
+end
+
 ---Reopen the socket with `spec`: the new one first, unless their binds
 ---overlap; then the old one is closed first and reopened if the new one
 ---fails.
@@ -1520,8 +1544,9 @@ local function reopen(e, spec)
         end
     end
     if not overlap then
-        local opened, err = open_socket(e.name, spec)
+        local opened, err, taken = open_socket(e.name, spec)
         if opened == nil then
+            restore_ipc(e, taken or {})
             return nil, err
         end
         close_socket(e)

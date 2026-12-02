@@ -122,7 +122,7 @@ end
 
 g.before_all(function(cg)
     cg.ports = free_ports({ 'iproto', 'ev1', 'ev2', 'a', 'b', 'c', 'rpc', 'wild',
-        'busy', 'pub' })
+        'busy', 'busy2', 'pub' })
     cg.cluster = cluster:new(make_config(cg), nil, { auto_cleanup = false })
     cg.cluster:start()
 end)
@@ -741,6 +741,34 @@ g.test_ipc_reopen_keeps_the_path = function(cg)
     t.assert_equals(cg.cluster.p:exec(function()
         return assert(require('zmq.role').socket('jobs')):recv(5)
     end), 'job')
+end
+
+g.test_ipc_failed_reopen_keeps_the_old_listener = function(cg)
+    t.skip_if(not zmq.has('ipc'), 'no ipc')
+    local busy = assert(cg.ctx:socket('pull', { bind = tcp(cg.ports.busy) }))
+    local ipc = 'ipc://role-test-rollback.ipc'
+    local function jobs(options, binds)
+        return { p = { sockets = { jobs = { type = 'pull', bind = binds,
+            options = options } } } }
+    end
+    reload_ok(cg, make_config(cg, jobs({ rcvhwm = 100 }, { ipc })))
+    local dir, before = unpack(cg.cluster.p:exec(function()
+        return { require('fio').cwd(), tostring(require('zmq.role').socket('jobs')) }
+    end))
+    -- The new socket binds the ipc path, then fails on the tcp port: the
+    -- old one keeps the path.
+    local errs = reload(cg, make_config(cg, jobs({ rcvhwm = 10 }, { ipc, tcp(cg.ports.busy) })))
+    t.assert_str_contains(errs.p or '', 'sockets.jobs: bind ' .. tcp(cg.ports.busy))
+    t.assert_equals(cg.cluster.p:exec(function()
+        return tostring(require('zmq.role').socket('jobs'))
+    end), before)
+    local push = assert(cg.ctx:socket('push',
+        { connect = 'ipc://' .. dir .. '/role-test-rollback.ipc' }))
+    assert(push:send('job'))
+    t.assert_equals(cg.cluster.p:exec(function()
+        return assert(require('zmq.role').socket('jobs')):recv(5)
+    end), 'job')
+    busy:close(0)
 end
 
 -- What zmq.role builds on for ipc endpoints, in the libzmq of the module
