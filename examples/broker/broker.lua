@@ -563,9 +563,10 @@ end
 ---@param path string
 ---@param int boolean
 local function check_positive(v, path, int)
-    if v ~= nil and (type(v) ~= 'number' or v <= 0 or v == math.huge or
-        (int and v ~= math.floor(v))) then
-        error(('broker: %s must be a positive %s'):format(path,
+    -- Written so that NaN fails it: every comparison with NaN is false.
+    if v ~= nil and not (type(v) == 'number' and v > 0 and v < math.huge and
+        (not int or v == math.floor(v))) then
+        error(('broker: %s must be a positive finite %s'):format(path,
             int and 'integer' or 'number'), 0)
     end
 end

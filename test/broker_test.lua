@@ -325,3 +325,44 @@ g.test_retention_lagging_group = function(cg)
     t.assert_equals({ c:publish(topic, 0, producer, 11, 'm11') }, { 11, false })
     t.assert_equals(c:fetch(topic, 0, 11, 10), { { 11, 'm11' } })
 end
+
+-- A retention config with a TTL or an interval that is not a finite
+-- positive number is refused before anything changes: the messages and the
+-- policy in force stay.
+g.test_retention_rejects_bad_config = function(cg)
+    local c = new_client(cg)
+    local topic, producer = unique('t'), unique('p')
+    cg.server:exec(function()
+        require('broker').apply({ retention = { max_messages = 3, interval = 0.05 } })
+    end)
+    t.assert_equals(c:publish_batch(topic, 0, producer, 1, { 'a', 'b', 'c', 'd' }),
+        { 0, 1, 2, 3 })
+    t.helpers.retrying({ timeout = 5 }, function()
+        local _, err = c:fetch(topic, 0, 0, 10)
+        t.assert_covers(err, { code = 'OFFSET_EXPIRED', earliest = 1 })
+    end)
+    local errs = cg.server:exec(function()
+        local broker = require('broker')
+        local res = {}
+        for _, r in ipairs({ { ttl = 0 / 0 }, { ttl = 1 / 0 }, { ttl = -1 },
+            { interval = 0 / 0 }, { interval = 1 / 0 }, { interval = 0 } }) do
+            r.max_messages = 3
+            local ok, err = pcall(broker.apply, { retention = r })
+            table.insert(res, ok and 'accepted' or tostring(err))
+        end
+        local ok, err = pcall(broker.apply, { retention = { max_messages = 0 / 0 } })
+        table.insert(res, ok and 'accepted' or tostring(err))
+        return res
+    end)
+    t.assert_equals(#errs, 7)
+    for _, err in ipairs(errs) do
+        t.assert_str_contains(err, 'must be a positive')
+    end
+    -- The messages kept are still there, and the old policy still applies.
+    fiber.sleep(0.2)
+    t.assert_equals(c:fetch(topic, 0, 1, 10), { { 1, 'b' }, { 2, 'c' }, { 3, 'd' } })
+    t.assert_equals({ c:publish(topic, 0, producer, 5, 'e') }, { 4, false })
+    t.helpers.retrying({ timeout = 5 }, function()
+        t.assert_equals(c:fetch(topic, 0, 2, 10), { { 2, 'c' }, { 3, 'd' }, { 4, 'e' } })
+    end)
+end
