@@ -148,6 +148,19 @@ g.after_each(function(cg)
             if handlers ~= nil then
                 handlers.changes = {}
             end
+            -- Socket methods a test made fail (methods_fail).
+            local saved = rawget(_G --[[@as table]], 'test_saved') --[[@as table?]]
+            if saved ~= nil then
+                rawset(_G --[[@as table]], 'test_saved', nil)
+                local ctx = require('zmq').context({ linger = 0 })
+                local s = assert(ctx:socket('pull'))
+                local methods = getmetatable(s).__index --[[@as table]]
+                s:close(0)
+                ctx:term(0)
+                for method, fn in pairs(saved) do
+                    rawset(methods, method, fn)
+                end
+            end
         end)
     end
     reload_ok(cg, make_config(cg))
@@ -1367,6 +1380,111 @@ g.test_failed_rebind_in_place_is_reported = function(cg)
     end)
     reload_ok(cg, make_config(cg, jobs('tcp://*:' .. cg.ports.a)))
     t.assert_equals(state()[1], 'open')
+end
+
+---Make the methods `names` of the sockets of p fail (on), or restore them.
+---@param cg table
+---@param names string[]
+---@param on boolean
+local function methods_fail(cg, names, on)
+    cg.cluster.p:exec(function(list, fail)
+        local ctx = assert(require('zmq.role').context())
+        local s = assert(ctx:socket('pull'))
+        local methods = getmetatable(s).__index --[[@as table]]
+        s:close(0)
+        local saved = rawget(_G --[[@as table]], 'test_saved') or {}
+        rawset(_G --[[@as table]], 'test_saved', saved)
+        for _, name in ipairs(list) do
+            if fail then
+                saved[name] = saved[name] or methods[name]
+                rawset(methods, name, function()
+                    return nil, { code = require('errno').EINVAL, message = 'test failure' }
+                end)
+            else
+                rawset(methods, name, saved[name])
+            end
+        end
+    end, { names, on })
+end
+
+---The status of socket jobs of p: {state, bind, connect, error, healthy}.
+---@param cg table
+---@return table
+local function jobs_state(cg)
+    return cg.cluster.p:exec(function()
+        local role = require('zmq.role')
+        local st = role.status().jobs
+        local healthy = role.health_check()
+        return { st.state, st.bind, st.connect, st.error or '', healthy }
+    end)
+end
+
+---@param fields table
+---@return table
+local function jobs_cfg(cg, fields)
+    local jobs = { type = 'pull' }
+    for k, v in pairs(fields) do
+        jobs[k] = v
+    end
+    return make_config(cg, { p = { sockets = { jobs = jobs } } })
+end
+
+g.test_in_place_adds_before_it_removes = function(cg)
+    reload_ok(cg, jobs_cfg(cg, { bind = 'inproc://role-test-old' }))
+    -- The connect fails: the bind it was to replace stays.
+    local errs = reload(cg, jobs_cfg(cg, { connect = 'nosuch://fail' }))
+    t.assert_str_contains(errs.p or '', 'sockets.jobs: connect nosuch://fail')
+    local st = jobs_state(cg)
+    t.assert_equals({ st[1], st[2], st[3], st[5] },
+        { 'open', { 'inproc://role-test-old' }, {}, true })
+    t.assert_str_contains(st[4], 'connect nosuch://fail is not in effect')
+    t.assert_str_contains(st[4], 'bind inproc://role-test-old is still in effect')
+end
+
+g.test_in_place_error_stays_while_it_differs = function(cg)
+    local keep = 'inproc://role-test-keep'
+    reload_ok(cg, jobs_cfg(cg, { bind = { keep, tcp(cg.ports.a) } }))
+    -- The new bind and the restore of the old one fail, twice.
+    methods_fail(cg, { 'bind' }, true)
+    for _ = 1, 2 do
+        local errs = reload(cg, jobs_cfg(cg, { bind = { keep, 'tcp://*:' .. cg.ports.a } }))
+        t.assert_str_contains(errs.p or '', 'test failure')
+        local st = jobs_state(cg)
+        t.assert_equals({ st[1], st[2], st[5] }, { 'open', { keep }, true })
+        t.assert_not_equals(st[4], '')
+    end
+    t.assert_str_contains(jobs_state(cg)[4],
+        ('bind tcp://*:%d is not in effect'):format(cg.ports.a))
+    methods_fail(cg, { 'bind' }, false)
+    reload_ok(cg, jobs_cfg(cg, { bind = { keep, 'tcp://*:' .. cg.ports.a } }))
+    t.assert_equals(jobs_state(cg)[4], '')
+end
+
+g.test_in_place_failed_bind_is_in_status = function(cg)
+    local busy = assert(cg.ctx:socket('pull', { bind = tcp(cg.ports.busy) }))
+    reload_ok(cg, jobs_cfg(cg, { bind = tcp(cg.ports.a) }))
+    local errs = reload(cg, jobs_cfg(cg, { bind = { tcp(cg.ports.a), tcp(cg.ports.busy) } }))
+    t.assert_str_contains(errs.p or '', 'bind ' .. tcp(cg.ports.busy))
+    local st = jobs_state(cg)
+    t.assert_equals({ st[1], st[2], st[5] }, { 'open', { tcp(cg.ports.a) }, true })
+    t.assert_str_contains(st[4], ('bind %s is not in effect'):format(tcp(cg.ports.busy)))
+    busy:close(0)
+end
+
+g.test_in_place_failed_removal_is_in_status = function(cg)
+    reload_ok(cg, jobs_cfg(cg, { bind = { tcp(cg.ports.a), tcp(cg.ports.b) },
+        connect = tcp(cg.ports.c) }))
+    methods_fail(cg, { 'unbind', 'disconnect' }, true)
+    local errs = reload(cg, jobs_cfg(cg, { bind = tcp(cg.ports.a) }))
+    methods_fail(cg, { 'unbind', 'disconnect' }, false)
+    t.assert_str_contains(errs.p or '', 'test failure')
+    local st = jobs_state(cg)
+    t.assert_equals({ st[1], st[2], st[3], st[5] },
+        { 'open', { tcp(cg.ports.a), tcp(cg.ports.b) }, { tcp(cg.ports.c) }, true })
+    t.assert_str_contains(st[4], ('bind %s is still in effect'):format(tcp(cg.ports.b)))
+    t.assert_str_contains(st[4], ('connect %s is still in effect'):format(tcp(cg.ports.c)))
+    reload_ok(cg, jobs_cfg(cg, { bind = tcp(cg.ports.a) }))
+    t.assert_equals(jobs_state(cg), { 'open', { tcp(cg.ports.a) }, {}, '', true })
 end
 
 -- What libzmq of the module (4.3.5) does with endpoints bound twice: a
