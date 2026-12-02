@@ -464,6 +464,57 @@ g.test_close_wakes_waiters = function(cg)
     t.assert_equals(full:get(1), 'x')
 end
 
+-- Several fibers of a state parked in get or subscribe when the channel
+-- ends: the first to see the end lets the channel go in the state, and
+-- every other one gets EPIPE too, in every mode.
+g.test_close_wakes_every_parked_getter = function(cg)
+    for _, mode in ipairs({ 'queue', 'broadcast', 'latest' }) do
+        local ch = assert(zmq.channel(new_name(cg, 'parked-' .. mode),
+            { mode = mode }))
+        assert(ch:subscribe(1))
+        local results = fiber.channel(10)
+        for _ = 1, 6 do
+            fiber.create(function()
+                local v, err = ch:get(2)
+                results:put({ v, err and err.code })
+            end)
+        end
+        fiber.sleep(0.05)
+        ch:close()
+        for _ = 1, 6 do
+            t.assert_equals(results:get(3), { nil, errno.EPIPE }, mode)
+        end
+        -- A timeout is still a timeout before the end.
+        local other = assert(zmq.channel(new_name(cg, 'parked-to-' .. mode),
+            { mode = mode }))
+        assert(other:subscribe(1))
+        t.assert_equals(code_of(other:get(0.01)), errno.ETIMEDOUT)
+    end
+    -- Parked in subscribe (the broker held up): subscribed or the end.
+    for _, mode in ipairs({ 'broadcast', 'latest' }) do
+        local name = new_name(cg, 'parked-sub-' .. mode)
+        local ch = assert(zmq.channel(name, { mode = mode }))
+        t.assert(lib.chan_test_delay(name, 0.2))
+        fiber.sleep(0.01)
+        local results = fiber.channel(10)
+        for _ = 1, 4 do
+            fiber.create(function()
+                local ok, err = ch:subscribe(2)
+                results:put({ ok, err and err.code })
+            end)
+        end
+        fiber.sleep(0.02)
+        ch:close()
+        for _ = 1, 4 do
+            local r = results:get(3)
+            if r[1] ~= true then
+                t.assert_equals(r, { nil, errno.EPIPE }, mode)
+            end
+        end
+        t.assert_equals(code_of(ch:get(1)), errno.EPIPE)
+    end
+end
+
 -- Puts racing a close: each one that returned true is got, once.
 g.test_put_races_close = function(cg)
     for round = 1, 20 do

@@ -709,6 +709,10 @@ local function get_latest(att, timeout)
         local ok, wcode = lib.chan_wait(s, att.ud, deadline, POLLIN, backoff,
             true, DRAINED)
         if not ok then
+            -- Closed by another getter of this state that saw the end.
+            if wcode == ENOTSOCK and is_drained(att) then
+                return ended(att, op)
+            end
             return fail(op, wcode)
         end
         backoff = wcode --[[@as number]]
