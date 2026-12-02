@@ -564,6 +564,56 @@ g.test_socket_closed_while_stalled = function(cg)
     t.assert_equals(err.session_end, 'closed')
 end
 
+-- A CREDIT past what the server sent plus the window breaks the protocol:
+-- the session ends.
+g.test_credit_out_of_range_ends_session = function(cg)
+    local flow, ep = new_flow(cg)
+    local d = raw_dealer(cg, ep, 'liar')
+    fiber.sleep(0.1)
+    assert(d:send(control('\1', 'epoch--1', 1)))
+    t.assert_equals(recv_control(d), 1)
+    t.assert(flow:send('liar', 'x', 1))
+    local result = fiber.channel(1)
+    fiber.create(function() result:put({ flow:send('liar', 'y') }) end)
+    -- Sent 1, window 1: 2 at most.
+    assert(d:send(control('\2', 'epoch--1', 5)))
+    local r = result:get(5)
+    t.assert_not_equals(r, nil, 'the sender woke')
+    local err = failure(r[1], r[2])
+    t.assert_equals(err.code, errno.ECONNRESET)
+    t.assert_equals(err.session_end, 'protocol')
+    t.assert_equals(find_session(flow, 'liar'), nil)
+    t.assert_equals(cg.ended[1].reason, 'protocol')
+    t.assert_equals(d:recv(1), '\0epoch--1x')
+    local kind, epoch, reason = recv_control(d)
+    t.assert_equals({ kind, epoch, reason }, { 3, 'epoch--1', 'protocol' })
+end
+
+-- A stall of the reader pauses the leases: a session keeps the time it
+-- had left, no more, no less.
+g.test_stall_pauses_lease = function(cg)
+    local flow, ep = new_flow(cg, { lease = 1, queue = 1 }) ---@type zmq.credit.Flow, string
+    local idle = raw_dealer(cg, ep, 'idle')
+    local staller = raw_dealer(cg, ep, 'staller')
+    fiber.sleep(0.1)
+    assert(idle:send(control('\1', 'epoch--1', 1)))
+    t.assert_equals(recv_control(idle), 1)
+    fiber.sleep(0.6) -- 0.4 s of the lease left
+    local nobody = string.rep('\0', 8)
+    assert(staller:send('\0' .. nobody .. 'a'))
+    assert(staller:send('\0' .. nobody .. 'b'))
+    wait_for(function() return stalled(flow) end, 'the stall')
+    fiber.sleep(0.8) -- past the lease, had it run on
+    t.assert_not_equals(find_session(flow, 'idle'), nil, 'no expiry in a stall')
+    t.assert_equals(flow:recv(1), 'staller')
+    t.assert_equals(flow:recv(1), 'staller')
+    local resumed = clock.monotonic()
+    wait_for(function() return find_session(flow, 'idle') == nil end, 'the expiry')
+    local took = clock.monotonic() - resumed
+    t.assert_ge(took, 0.2, 'the time left, not none')
+    t.assert_lt(took, 0.85, 'the time left, not a whole lease')
+end
+
 -- A fiber cancelled before send() sends nothing, though a credit is there.
 g.test_cancelled_fiber_does_not_send = function(cg)
     local flow, ep = new_flow(cg)

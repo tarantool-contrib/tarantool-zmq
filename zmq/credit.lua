@@ -56,9 +56,12 @@
 -- Ends of a session: a new HELLO of its routing id ('reset'), no frame
 -- from the peer for `lease` seconds ('expired'), EHOSTUNREACH of a send
 -- ('unreachable': the connection is gone), a BYE of the dealer ('bye'),
--- flow:close() ('closed'). Its senders get a ZMQError of code ECONNRESET
--- with `err.session_end` the reason; the one whose send got EHOSTUNREACH
--- gets that. The server sends a BYE on 'expired' and 'closed'.
+-- flow:close() ('closed'), a CREDIT whose limit is past the DATA sent
+-- plus the window ('protocol'). Its senders get a ZMQError of code
+-- ECONNRESET with `err.session_end` the reason; the one whose send got
+-- EHOSTUNREACH gets that. The server sends a BYE on 'expired', 'closed'
+-- and 'protocol'. While the reader waits for room in its recv() queue,
+-- the leases are paused: each keeps the time it had left.
 
 local fiber = require('fiber')
 local digest = require('digest')
@@ -114,7 +117,7 @@ end
 ---A failure of zmq.credit: a ZMQError; `session_end` when it is the end of
 ---the session.
 ---@class zmq.credit.Error: zmq.Error
----@field session_end? string 'reset', 'expired', 'unreachable', 'bye', 'closed'
+---@field session_end? string 'reset', 'expired', 'unreachable', 'bye', 'closed', 'protocol'
 
 ---@param code integer
 ---@param reason string
@@ -287,7 +290,7 @@ end
 ---@field inflight integer the DATA sent and not done() as the peer last told
 ---@field credits integer the DATA it may still be sent
 ---@field waiters integer the senders waiting for a credit
----@field reason? string why it ended: 'reset', 'expired', 'unreachable', 'bye', 'closed'
+---@field reason? string why it ended: 'reset', 'expired', 'unreachable', 'bye', 'closed', 'protocol'
 
 ---@class zmq.credit.RouterOpts
 ---@field max_sessions? integer sessions at most; a HELLO past it is refused. 1000 by default
@@ -306,7 +309,6 @@ end
 ---@field notifying boolean a fiber calls on_session_end
 ---@field inbox any fiber.channel of {peer, data}
 ---@field stalled boolean the reader waits for room in `inbox`
----@field resumed number when the reader last stopped waiting for room
 ---@field closed boolean
 ---@field fibers table<integer, any> the fibers of the flow
 
@@ -448,7 +450,7 @@ local function end_session(state, s, why)
         w.cond:signal()
         w = w.next
     end
-    if why == 'expired' or why == 'closed' then
+    if why == 'expired' or why == 'closed' or why == 'protocol' then
         send_control(state, s.peer, control(BYE, s.epoch, why))
     end
     if state.on_session_end ~= nil then
@@ -521,6 +523,13 @@ local function on_credit(state, peer, epoch, limit)
         return -- of a session before
     end
     s.seen = clock.monotonic()
+    -- The peer has done no more than it got: a limit past what was sent
+    -- plus the window breaks the bound, and the protocol.
+    if limit > s.sent + s.window then
+        log.warn('zmq.credit: a CREDIT past the window, the session ends')
+        end_session(state, s, 'protocol')
+        return
+    end
     if limit > s.limit then
         s.limit = limit
         grant(s)
@@ -569,10 +578,20 @@ local function on_message(state, parts)
         end
         local item = { peer, frame:sub(DATA_HEAD + 1) }
         if not state.inbox:put(item, 0) then
+            -- Stalled: nothing of the peers is read, so their leases are
+            -- paused, each keeping the time it has left.
             state.stalled = true
-            local put = put_watching(state.inbox, item, state.sock)
+            local last = clock.monotonic()
+            local function pause_leases()
+                local now = clock.monotonic()
+                for _, ss in pairs(state.sessions) do
+                    ss.seen = ss.seen + (now - last)
+                end
+                last = now
+            end
+            local put = put_watching(state.inbox, item, state.sock, pause_leases)
+            pause_leases()
             state.stalled = false
-            state.resumed = clock.monotonic()
             if not put then
                 close_router(state)
             end
@@ -628,11 +647,12 @@ local function lease_keeper(state)
     while not state.closed do
         fiber.sleep(tick)
         -- While the reader waits for room for a DATA (the application does
-        -- not recv()), nothing of the peers is read: no lease runs out.
+        -- not recv()), nothing of the peers is read: the reader pauses the
+        -- leases, no lease runs out.
         if not state.stalled then
             local now = clock.monotonic()
             for _, s in pairs(state.sessions) do
-                if now - math.max(s.seen, state.resumed) > lease then
+                if now - s.seen > lease then
                     end_session(state, s, 'expired')
                 end
             end
@@ -687,7 +707,6 @@ function M.router(sock, opts)
         notifying = false,
         inbox = fiber.channel(qsize),
         stalled = false,
-        resumed = 0,
         closed = false,
         fibers = {},
     }

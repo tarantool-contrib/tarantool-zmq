@@ -608,9 +608,11 @@ one comes), so no DATA of the session comes before it. A session also
 ends when no frame comes from its peer for
 `lease` seconds (the inbox resends its credit on its timer, which keeps an
 idle session alive), when a send gets EHOSTUNREACH, on a BYE of the inbox,
-and on `flow:close()`. `on_session_end(info)` gets the fields of
+on `flow:close()`, and when a CREDIT breaks the protocol: a limit past the
+DATA sent plus the window (the peer cannot have done more than it got;
+the server sends a BYE). `on_session_end(info)` gets the fields of
 `flow:sessions()` and `reason`: `'reset'`, `'expired'`, `'unreachable'`,
-`'bye'`, `'closed'`. It is called once the change that ended the session
+`'bye'`, `'closed'`, `'protocol'`. It is called once the change that ended the session
 is complete (a reset has its new session in place), one call at a time in
 the order the sessions ended, from the fibers of the flow (its reader
 among them): keep it short. It may close the flow.
@@ -652,7 +654,8 @@ delivered. Also:
   take the DATA of the dealers), its reader is stalled: it reads nothing
   more from the ROUTER, the CREDIT of every peer included, so senders to
   fast peers wait as well: the independence of the peers does not hold
-  while the reader is stalled. No lease runs out meanwhile. A stalled
+  while the reader is stalled. The leases are paused meanwhile: each
+  session keeps the time it had left. A stalled
   reader still sees its socket closed or its context terminated, within
   0.1 s, and closes the flow then. An inbox whose queue is full stalls
   the same way, for its own DEALER only.
