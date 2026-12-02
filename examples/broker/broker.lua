@@ -55,6 +55,7 @@ local MAX_INT = 2 ^ 53  -- integers above are not exact in a Lua number
 ---@class broker.Cond
 ---@field wait fun(self: broker.Cond, timeout?: number): boolean
 ---@field signal fun(self: broker.Cond)
+---@field broadcast fun(self: broker.Cond)
 
 ---@class broker.Fiber
 ---@field status fun(self: broker.Fiber): string
@@ -723,10 +724,36 @@ local function on_message(frames, meta)
         end
     end
     local reply = M.handle(request, meta)
+    -- The fence of now, not of the dispatch: one installed while the
+    -- request was handled (the role ha applied live) makes its last check
+    -- too.
+    fence = M.fence
     if reply ~= nil and fence ~= nil then
         reply = fence.release(request, reply)
     end
     return reply
+end
+
+-- The requests in flight in the serving fibers: received, their reply not
+-- sent yet. `idle` is broadcast when the count drops to zero.
+local inflight = 0
+local idle = fiber.cond() --[[@as broker.Cond]]
+
+---Wait, `timeout` seconds at most, until no request is in flight in the
+---serving fibers: true if none is. The role ha drains so before it makes
+---the spaces synchronous, its fence closed (README-ha.md, Activation).
+---@param timeout number
+---@return boolean
+function M.drain(timeout)
+    local deadline = fiber.clock() + timeout
+    while inflight > 0 do
+        local left = deadline - fiber.clock()
+        if left <= 0 then
+            return false
+        end
+        idle:wait(left)
+    end
+    return true
 end
 
 ---Send `reply` back after the envelope of its request.
@@ -873,9 +900,19 @@ local function serve_loop(s)
                     -- Sent as soon as on_message() returns: under the role
                     -- ha, nothing yields from its last check of the leader
                     -- to the send (a send that does not wait).
-                    local reply = on_message(frames, meta)
-                    if reply ~= nil then
-                        send_reply(sock, envelope, reply)
+                    inflight = inflight + 1
+                    local done, err = pcall(function()
+                        local reply = on_message(frames, meta)
+                        if reply ~= nil then
+                            send_reply(sock, envelope, reply)
+                        end
+                    end)
+                    inflight = inflight - 1
+                    if inflight == 0 then
+                        idle:broadcast()
+                    end
+                    if not done then
+                        error(err, 0)
                     end
                 end
             end

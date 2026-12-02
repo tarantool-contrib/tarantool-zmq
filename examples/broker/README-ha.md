@@ -225,6 +225,27 @@ synchronous), calls the callback of the watcher with no new `ro -> rw`,
 checks that the leader does not serve, then lets the setup succeed and
 checks that it does.
 
+**Activation: the role `ha` added to a broker that serves.** A live
+activation (a config reload that adds the role `ha` to the instances of a
+broker that already serves, its spaces asynchronous) is supported, with a
+cutover. The first thing the role does, before anything that yields or
+changes the schema, is close its fence: from then on every request gets
+`NOT_LEADER` without `unknown` (nothing written; the leader's message says
+its HA setup is not done), and it stays so if the setup fails. The
+requests already in flight end first: the setup waits for them, 10 s at
+most (or fails and runs again), before it makes the spaces synchronous.
+The fence is read when a reply is sent, not when its request came, so a
+request in flight is fenced too: it may have committed on an asynchronous
+space, and gets `NOT_LEADER` with `unknown = true`; a retry after the
+cutover gets its original outcome. Once the setup is done and verified,
+the leader serves again, every write synchronous. Any reload of the role
+passes through the same cutover. The tests hold the setup of an
+activation and check that a write to the endpoint that is open already
+gets `NOT_LEADER`, then that it succeeds, synchronous, once the setup is
+done; and hold a PUBLISH before its commit while the activation starts:
+the activation waits for it, the PUBLISH gets `NOT_LEADER` with
+`unknown`, and its retry gets its offset with `duplicate = true`.
+
 **A new replicaset serves once its quorum has joined.** The first
 instance of a new replicaset becomes its leader before the others join. A
 synchronous commit of it would wait for a quorum that does not exist yet,

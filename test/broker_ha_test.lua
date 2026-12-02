@@ -67,8 +67,9 @@ end
 ---broker on its own endpoint, CURVE with the secret key `server_secret`.
 ---@param endpoints table<string, string>
 ---@param server_secret string
+---@param no_ha? boolean without the role ha: the broker of stages 1, 2 and 4 on the replicaset
 ---@return table
-local function make_config(endpoints, server_secret)
+local function make_config(endpoints, server_secret, no_ha)
     local b = cbuilder:new()
         :set_global_option('database.use_mvcc_engine', true)
         :set_global_option('database.txn_synchro_timeout', 365 * 86400)
@@ -79,7 +80,8 @@ local function make_config(endpoints, server_secret)
         :set_global_option('replication.synchro_quorum', 2)
         :set_global_option('replication.timeout', 0.5)
         :set_global_option('replication.election_timeout', 1)
-        :set_global_option('roles', { 'broker', 'queue', 'ha', 'zmq.role' })
+        :set_global_option('roles', no_ha and { 'broker', 'queue', 'zmq.role' } or
+            { 'broker', 'queue', 'ha', 'zmq.role' })
         :set_global_option('roles_cfg', {
             broker = { retention = { interval = 0.05 }, context = 'broker',
                 sockets = { 'broker' }, workers = 32 },
@@ -90,7 +92,7 @@ local function make_config(endpoints, server_secret)
     for _, name in ipairs(NAMES) do
         b:add_instance(name, { roles_cfg = { ['zmq.role'] = {
             context = { name = 'broker' },
-            on_change = 'ha.on_change',
+            on_change = not no_ha and 'ha.on_change' or nil,
             sockets = { broker = {
                 type = 'router', bind = endpoints[name], when = 'any',
                 options = { curve_server = true, curve_secretkey = server_secret },
@@ -769,4 +771,164 @@ gc.test_buffered_reply_wins_over_refusal = function(cg)
     fiber.sleep(0.2)
     t.assert_equals(frames, 2)
     t.assert_equals(cg.client.pending, {})
+end
+
+-- Activation: the role ha added by a reload to a replicaset whose broker
+-- serves already, its spaces asynchronous. a is the leader.
+local ga = t.group('broker_ha_activation')
+
+ga.before_each(function(cg)
+    local ports = free_ports(#NAMES)
+    cg.endpoints, cg.all = {}, {}
+    for i, name in ipairs(NAMES) do
+        cg.endpoints[name] = 'tcp://127.0.0.1:' .. ports[i]
+        cg.all[i] = cg.endpoints[name]
+    end
+    cg.server_public, cg.server_secret = zmq.curve_keypair()
+    cg.admin_keys = { zmq.curve_keypair() }
+    local lua_path = example .. '/?.lua;' .. (os.getenv('LUA_PATH') or ';')
+    cg.cluster = cluster:new(make_config(cg.endpoints, cg.server_secret, true),
+        { env = { LUA_PATH = lua_path } }, { auto_cleanup = false })
+    cg.cluster:start()
+    t.helpers.retrying({ timeout = 30 }, function()
+        cg.cluster.a:exec(function()
+            box.ctl.promote()
+        end)
+    end)
+    t.helpers.retrying({ timeout = 15 }, function()
+        t.assert(cg.cluster.a:exec(function()
+            return not box.info.ro and box.space.broker_principals ~= nil
+        end))
+    end)
+    cg.cluster.a:exec(function(k)
+        require('authz').put('admin', k, { produce = true, consume = true, groups = true,
+            queues = { produce = true, consume = true } })
+    end, { cg.admin_keys[1] })
+    cg.ctx = zmq.context({ linger = 0 })
+    cg.clients = {}
+end)
+
+ga.after_each(function(cg)
+    for _, c in ipairs(cg.clients or {}) do
+        c:close()
+    end
+    if cg.ctx ~= nil then
+        cg.ctx:term(0)
+    end
+    cg.cluster:drop()
+end)
+
+---Add the role ha by a reload: b and c first, then a, in a fiber (its
+---setup may be held): a channel that gets the result of a's reload.
+---@param cg table
+---@return table
+local function activate(cg)
+    cg.cluster:sync(make_config(cg.endpoints, cg.server_secret))
+    for _, name in ipairs({ 'b', 'c' }) do
+        cg.cluster[name]:exec(function()
+            require('config'):reload()
+        end)
+    end
+    return go(function()
+        return pcall(cg.cluster.a.exec, cg.cluster.a, function()
+            require('config'):reload()
+        end)
+    end)
+end
+
+---Whether the broker's spaces on a are synchronous.
+---@param cg table
+---@return boolean
+local function a_sync(cg)
+    return cg.cluster.a:exec(function()
+        return box.space.broker_messages.is_sync
+    end)
+end
+
+-- While the setup of the activation runs (held before the spaces are made
+-- synchronous), the endpoint that the broker already serves takes no
+-- write: NOT_LEADER, nothing written. Once the setup is done, writes
+-- succeed, on synchronous spaces.
+ga.test_setup_fenced = function(cg)
+    local topic, producer = unique('t'), unique('p')
+    local c = new_client(cg, 'a')
+    c.timeout = 2
+    t.assert_equals({ c:publish(topic, 0, producer, 1, 'before') }, { 0, false })
+    t.assert_equals(a_sync(cg), false)
+    cg.cluster.a:exec(function()
+        rawset(_G --[[@as table]], 'ha_setup_held', false)
+        rawset(_G --[[@as table]], 'ha_setup_release', false)
+        require('ha').test_hooks.before_make_sync = function()
+            rawset(_G --[[@as table]], 'ha_setup_held', true)
+            while not rawget(_G --[[@as table]], 'ha_setup_release') do
+                package.loaded.fiber.sleep(0.01)
+            end
+        end
+    end)
+    local reloaded = activate(cg)
+    t.helpers.retrying({ timeout = 10 }, function()
+        t.assert(cg.cluster.a:exec(function()
+            return rawget(_G --[[@as table]], 'ha_setup_held')
+        end), 'the setup is held')
+    end)
+    local offset, err = c:publish(topic, 0, producer, 2, 'during')
+    t.assert_equals(offset, nil)
+    t.assert_covers(err, { code = 'NOT_LEADER' })
+    t.assert_equals(err and err.unknown or false, false)
+    t.assert_equals(cg.cluster.a:exec(function(tp)
+        return box.space.broker_messages:count({ tp })
+    end, { topic }), 1)
+    cg.cluster.a:exec(function()
+        rawset(_G --[[@as table]], 'ha_setup_release', true)
+    end)
+    t.assert_equals(result(reloaded), { true })
+    t.assert_equals(a_sync(cg), true)
+    t.helpers.retrying({ timeout = 10 }, function()
+        t.assert_equals({ c:publish(topic, 0, producer, 2, 'during') }, { 1, false })
+    end)
+end
+
+-- A request in flight when the activation starts (a PUBLISH held before
+-- its commit): the activation waits for it before it makes the spaces
+-- synchronous. Its reply is sent after the fence is installed, so it is
+-- fenced: NOT_LEADER with `unknown`, though it committed, on the
+-- asynchronous space. A retry once the setup is done gets its offset with
+-- `duplicate = true`.
+ga.test_inflight_drained = function(cg)
+    local topic, producer = unique('t'), unique('p')
+    local c = new_client(cg, 'a')
+    c.timeout = 10
+    cg.cluster.a:exec(function()
+        rawset(_G --[[@as table]], 'ha_commit_held', false)
+        rawset(_G --[[@as table]], 'ha_commit_release', false)
+        require('broker').test_hooks.before_commit = function()
+            rawset(_G --[[@as table]], 'ha_commit_held', true)
+            while not rawget(_G --[[@as table]], 'ha_commit_release') do
+                package.loaded.fiber.sleep(0.01)
+            end
+        end
+    end)
+    local published = go(c.publish, c, topic, 0, producer, 1, 'inflight')
+    t.helpers.retrying({ timeout = 10 }, function()
+        t.assert(cg.cluster.a:exec(function()
+            return rawget(_G --[[@as table]], 'ha_commit_held')
+        end), 'the publish is held')
+    end)
+    local reloaded = activate(cg)
+    fiber.sleep(0.3)
+    -- The activation waits for the request in flight.
+    t.assert_equals(reloaded:get(0), nil)
+    t.assert_equals(a_sync(cg), false)
+    cg.cluster.a:exec(function()
+        require('broker').test_hooks.before_commit = nil
+        rawset(_G --[[@as table]], 'ha_commit_release', true)
+    end)
+    local offset, err = unpack(result(published))
+    t.assert_equals(offset, nil)
+    t.assert_covers(err, { code = 'NOT_LEADER', unknown = true })
+    t.assert_equals(result(reloaded), { true })
+    t.assert_equals(a_sync(cg), true)
+    t.helpers.retrying({ timeout = 10 }, function()
+        t.assert_equals({ c:publish(topic, 0, producer, 1, 'inflight') }, { 0, true })
+    end)
 end

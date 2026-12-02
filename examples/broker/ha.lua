@@ -55,6 +55,11 @@ local INDEXES = {
 -- first, doubled up to the last (seconds).
 local SETUP_BACKOFF_FIRST, SETUP_BACKOFF_MAX = 0.05, 1
 
+-- How long a setup waits for the requests in flight in the broker's
+-- serving fibers to end before it makes the spaces synchronous (seconds);
+-- past it, the setup fails and runs again.
+local DRAIN_TIMEOUT = 10
+
 -- The operations that change nothing: a NOT_LEADER in place of their
 -- reply leaves no unknown outcome.
 local READS = { FETCH = true, CURSOR = true }
@@ -261,7 +266,10 @@ end
 ---@return table?
 local function admit(request)
     local id = type(request) == 'table' and request[1] or nil
-    if not (serving and M.is_leader()) then
+    if not serving and M.is_leader() then
+        return not_leader(id, false, 'this instance is the leader but does not serve ' ..
+            'yet: its HA setup is not done')
+    elseif not (serving and M.is_leader()) then
         return not_leader(id, false)
     end
     if not quorum_registered() then
@@ -379,7 +387,13 @@ end
 ---instance is the leader. True if the schema is ready.
 ---@return boolean
 local function try_setup()
+    -- The fence is closed while the setup runs: new requests get
+    -- NOT_LEADER, and those in flight end before any space changes.
+    serving, schema_ready = false, false
     local ok, err = pcall(function()
+        if not require('broker').drain(DRAIN_TIMEOUT) then
+            error(('requests in flight did not end within %d s'):format(DRAIN_TIMEOUT), 0)
+        end
         ensure_schema()
         local missing = M.schema_missing()
         if missing ~= nil then
@@ -474,6 +488,12 @@ end
 ---@param cfg? table
 function M.apply(cfg)
     M.validate(cfg)
+    -- Fail closed first, before anything that yields or changes the
+    -- schema: on a live activation, the broker already serves; from now on
+    -- every request gets NOT_LEADER until the setup below is done and
+    -- verified, and stays so if it fails (README-ha.md, Activation).
+    serving, schema_ready = false, false
+    require('broker').fence = fence
     if not box.cfg.memtx_use_mvcc_engine then
         error('ha: needs database.use_mvcc_engine = true', 0)
     end
@@ -497,7 +517,6 @@ function M.apply(cfg)
     elseif not try_setup() then
         retry_setup()
     end
-    require('broker').fence = fence
     if watcher == nil then
         watcher = box.watch('box.status', function()
             M.on_status()
