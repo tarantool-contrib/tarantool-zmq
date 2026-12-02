@@ -547,10 +547,15 @@ difference:
 | a socket removed | stops its server, closes it |
 
 A reopen opens the new socket before it closes the old one, unless their
-binds overlap (the same tcp port, ipc path or inproc name): then the old one
-is closed first, and opened again if the new one fails. A new bind that
-overlaps an old one of the same socket is done the same way. Unbinding an
-endpoint drops the connections accepted through it.
+binds overlap: the same tcp port or inproc name, which libzmq binds only
+once. Then the old one is closed first (and its port waited for, up to
+1 s: libzmq frees it in its I/O thread, after the close returns), and
+opened again if the new one fails. A new bind that overlaps an old one of
+the same socket is done the same way. An ipc path is no overlap: libzmq
+4.3.5 binds a path that another listener has (it replaces the file, and new
+clients reach the new listener), and the close of the old listener leaves
+the file, so a reopen on ipc has no gap. Unbinding an endpoint drops the
+connections accepted through it.
 
 A reload that fails for some sockets goes on with the others and raises one
 error naming them (the config status is then `check_errors`); each socket

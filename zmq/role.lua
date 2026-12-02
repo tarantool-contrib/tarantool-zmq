@@ -32,8 +32,11 @@
 --   context (but linger)                  every socket is reopened
 --
 -- A reopen opens the new socket before it closes the old one, unless their
--- binds overlap (the same tcp port, ipc path or inproc name): then the old
--- one is closed first, and reopened if the new one fails.
+-- binds overlap (the same tcp port or inproc name, which libzmq refuses to
+-- bind twice): then the old one is closed first, and reopened if the new
+-- one fails. An ipc path is no overlap: libzmq 4.3.5 binds a path that
+-- another listener has (it replaces the file), and the close of the old
+-- listener leaves the file of the new one (test/role_test.lua).
 --
 -- `when: rw | ro` follows box.info.ro, re-read on every on_event of the
 -- role. On a change of the mode the role closes the sockets whose `when`
@@ -46,6 +49,7 @@
 -- apply that yields.
 local fiber = require('fiber')
 local clock = require('clock')
+local errno = require('errno')
 local log = require('log')
 local uri = require('uri')
 local zmq = require('zmq')
@@ -59,6 +63,11 @@ local DEFAULT_LINGER = 1
 local DEFAULT_STOP_TIMEOUT = 1
 -- The retries of a socket that failed to open outside apply, seconds.
 local RETRY_MIN, RETRY_MAX = 1, 30
+-- How long a bind waits for a port that the role closed just before:
+-- libzmq closes a listener in its I/O thread, after close() or unbind()
+-- returns (an immediate bind of the port failed 13 times in 200, and the
+-- port was free within 3 ms).
+local REBIND_TIMEOUT = 1
 
 local WHEN = { any = true, rw = true, ro = true }
 local CODECS = { msgpack = true, json = true }
@@ -359,8 +368,9 @@ local function split_host_port(address)
     return address:match('^(.*):([^:%]]+)$')
 end
 
----Whether binding `a` may fail while `b` is bound, or the close of `b` may
----undo `a`: the same tcp port, ipc path or inproc name.
+---Whether binding `a` fails while `b` is bound: the same tcp port or the
+---same inproc name (EADDRINUSE). Not an ipc path: libzmq binds it again
+---(test/role_test.lua, group role_ipc). Other transports: the same endpoint.
 ---@param a string
 ---@param b string
 ---@return boolean
@@ -374,6 +384,9 @@ local function overlaps(a, b)
         local _, pa = split_host_port(aa --[[@as string]])
         local _, pb = split_host_port(ab --[[@as string]])
         return pa ~= nil and pa ~= '*' and pa == pb
+    end
+    if ta == 'ipc' then
+        return false
     end
     return aa == ab
 end
@@ -708,14 +721,14 @@ local function socket_spec(name, value, context)
 end
 
 ---The config, checked and normalized; raises on an error, naming its path.
----@param value any
+---@param given any
 ---@return zmq.role.Desired
-local function desired_of(value)
-    if value == nil then
-        value = {}
+local function desired_of(given)
+    if given == nil then
+        given = {}
     end
-    check_map(value, '', TOP_KEYS)
-    local cfg = value --[[@as table]]
+    check_map(given, '', TOP_KEYS)
+    local cfg = given --[[@as table]]
     ---@type zmq.role.Desired
     local d = {
         context = context_spec(cfg.context, 'context'),
@@ -989,7 +1002,7 @@ local function watch_peers(mon, peers)
         end
         if ev == nil then
             ---@cast err zmq.Error
-            if err.code ~= require('errno').EINVAL then
+            if err.code ~= errno.EINVAL then
                 break -- the monitor is closed, or its context
             end
         else
@@ -1106,12 +1119,34 @@ local function stop_server(e)
     return done.done
 end
 
+---Bind the endpoint; with `rebind`, wait up to REBIND_TIMEOUT for an
+---address in use, which a listener closed just before may still hold.
+---@param sock zmq.Socket
+---@param ep string
+---@param rebind? boolean
+---@return true|nil ok
+---@return zmq.Error? err
+local function bind_endpoint(sock, ep, rebind)
+    local ok, err = sock:bind(ep)
+    if ok or not rebind then
+        return ok, err
+    end
+    local deadline = clock.monotonic() + REBIND_TIMEOUT
+    while not ok and err ~= nil and err.code == errno.EADDRINUSE and
+            clock.monotonic() < deadline do
+        fiber.sleep(0.005)
+        ok, err = sock:bind(ep)
+    end
+    return ok, err
+end
+
 ---Open a socket of `spec`: bound, connected, watched; no server yet.
 ---@param name string
 ---@param spec zmq.role.SocketSpec
+---@param rebind? boolean its binds may have been closed just before
 ---@return {sock: zmq.Socket, bound: table<string, string>, monitor: zmq.Monitor?, peers: table}|nil
 ---@return string? err
-local function open_socket(name, spec)
+local function open_socket(name, spec, rebind)
     local ctx = state.ctx --[[@as zmq.Context]]
     local ok, sock, err = pcall(ctx.socket, ctx, spec.type, socket_opts(spec))
     if not ok then
@@ -1141,7 +1176,7 @@ local function open_socket(name, spec)
         return nil, ('%s %s: %s'):format(what, ep, message_of(e))
     end
     for _, ep in ipairs(spec.bind) do
-        local bound, berr = sock:bind(ep)
+        local bound, berr = bind_endpoint(sock, ep, rebind)
         if not bound then
             return fail('bind', ep, berr)
         end
@@ -1183,10 +1218,11 @@ end
 
 ---Open the socket of the entry and start its server.
 ---@param e zmq.role.Entry
+---@param rebind? boolean its binds may have been closed just before
 ---@return boolean|nil ok
 ---@return string? err
-local function open_entry(e)
-    local opened, err = open_socket(e.name, e.spec)
+local function open_entry(e, rebind)
+    local opened, err = open_socket(e.name, e.spec, rebind)
     if opened == nil then
         return nil, err
     end
@@ -1387,10 +1423,10 @@ local function change_binds(e, binds)
                 freed[#freed + 1] = old
             end
         end
-        local ok, err = sock:bind(ep)
+        local ok, err = bind_endpoint(sock, ep, #freed > 0)
         if not ok then
             for _, old in ipairs(freed) do
-                if sock:bind(old) then
+                if bind_endpoint(sock, old, true) then
                     e.bound[old] = sock.opts.last_endpoint
                     cur[#cur + 1] = old
                 end
@@ -1497,12 +1533,12 @@ local function reopen(e, spec)
     local old = e.spec
     close_socket(e)
     e.spec = spec
-    local ok, err = open_entry(e)
+    local ok, err = open_entry(e, true)
     if ok then
         return true
     end
     e.spec = old
-    if open_entry(e) then
+    if open_entry(e, true) then
         return nil, err
     end
     e.spec = spec
@@ -1659,8 +1695,9 @@ local function apply_desired(d)
     metrics_enable(d.metrics)
 
     local old_ctx = state.ctx_spec
-    if state.ctx ~= nil and old_ctx ~= nil and (old_ctx.name ~= d.context.name or
-            not same(old_ctx.options, d.context.options)) then
+    local ctx_changed = state.ctx ~= nil and old_ctx ~= nil and
+        (old_ctx.name ~= d.context.name or not same(old_ctx.options, d.context.options))
+    if ctx_changed then
         log.warn('zmq.role: the context changed: every socket is reopened')
         for _, e in pairs(state.sockets) do
             close_socket(e)
@@ -1694,16 +1731,22 @@ local function apply_desired(d)
             e = new_entry(name, spec)
             state.sockets[name] = e
             ok, err = ensure(e, false)
-        elseif same(e.spec, spec) then
-            -- Unchanged: a socket that failed to open does so outside
-            -- the change of the config (a mode change, a port taken
-            -- meanwhile); it is retried, not reported by apply.
+        elseif same(e.spec, spec) and not ctx_changed then
             ok = true
-            if e.sock == nil and wanted(spec) and state.retry_fiber == nil then
-                ensure(e, true)
+            if e.sock == nil and wanted(spec) then
+                if e.status ~= 'failed' then
+                    ok, err = ensure(e, false)
+                elseif state.retry_fiber == nil then
+                    -- Unchanged, it failed to open outside a change of the
+                    -- config (a mode change, a port taken meanwhile): it is
+                    -- retried, not reported by apply.
+                    ensure(e, true)
+                end
             end
+        elseif same(e.spec, spec) then
+            -- The context changed: the socket opens in the new one.
+            ok, err = ensure(e, false)
         else
-
             ok, err = update_entry(e, spec)
             if not ok and e.status ~= 'failed' and e.sock == nil then
                 e.status, e.error = 'failed', err
