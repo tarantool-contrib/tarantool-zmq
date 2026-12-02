@@ -92,9 +92,14 @@ committed and its reply lost.
 `(principal, producer_id, seq)`: a PUBLISH whose key is already kept, with
 the same topic, partition and payload, writes nothing and returns the
 offset of the first one, with `duplicate = true`. The same key with another
-topic, partition or payload is `SEQ_CONFLICT`. So a producer that retries
-with the same `(producer_id, seq)` after a `TIMEOUT` (`client.lua` does so
-by itself) publishes each message once. The limits:
+topic, partition or payload is `SEQ_CONFLICT`, with the `seq`. The dedup
+index is global, so the publishes of one producer id are serialized, to
+whatever partition they go: a latch of the producer, taken before that of
+the partition, is held from the lookup of the keys to the commit. Two
+publishes of one key to two partitions at once thus give one offset and
+one `SEQ_CONFLICT`, a batch as well as a single message. So a producer that
+retries with the same `(producer_id, seq)` after an unknown outcome
+(`client.lua` does so by itself) publishes each message once. The limits:
 
 * deduplication holds as long as the message is kept: retention deletes the
   key with the message, and a retry after that publishes it again at a new

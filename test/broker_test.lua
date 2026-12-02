@@ -190,6 +190,47 @@ g.test_seq_conflict = function(cg)
     t.assert_equals({ c:publish(topic, 0, unique('p'), 1, 'b') }, { 1, false })
 end
 
+-- The same (producer_id, seq) published at once to two partitions, by a
+-- single publish and by a batch, both held just before their commit: one
+-- is published, the other gets SEQ_CONFLICT with the seq, never INTERNAL.
+g.test_seq_race_across_partitions = function(cg)
+    for _, batch_first in ipairs({ false, true }) do
+        local c = new_client(cg)
+        local topic, producer = unique('t'), unique('p')
+        cg.server:exec(function()
+            rawset(_G, 'broker_release', false)
+            require('broker').test_hooks.before_commit = function()
+                while not rawget(_G, 'broker_release') do
+                    package.loaded.fiber.sleep(0.01)
+                end
+            end
+        end)
+        local results = {}
+        local function single()
+            results.single = { c:publish(topic, 0, producer, 5, 'x') }
+        end
+        local function batch()
+            results.batch = { c:publish_batch(topic, 1, producer, 4, { 'w', 'x' }) }
+        end
+        fiber.create(batch_first and batch or single)
+        fiber.sleep(0.05)
+        fiber.create(batch_first and single or batch)
+        fiber.sleep(0.2)
+        cg.server:exec(function() rawset(_G, 'broker_release', true) end)
+        t.helpers.retrying({ timeout = 5 }, function()
+            t.assert(results.single ~= nil and results.batch ~= nil)
+        end)
+        local first, second = results.single, results.batch
+        if batch_first then
+            first, second = second, first
+        end
+        t.assert_not_equals(first[1], nil, 'the first one is published')
+        t.assert_equals(second[1], nil)
+        t.assert_covers(second[2], { code = 'SEQ_CONFLICT', seq = 5 })
+        t.assert_equals(c:fetch(topic, batch_first and 0 or 1, 0, 10), {})
+    end
+end
+
 -- Several clients, several fibers each, publish to one partition while
 -- every publish yields between its insert and its commit; a reader follows
 -- the partition meanwhile. Offsets are contiguous, each fetch starts at the

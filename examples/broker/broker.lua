@@ -167,11 +167,19 @@ local function read_confirmed(fn, ...)
     return unpack(res, 2, res.n)
 end
 
+-- The keys of the latches: a kind, then names, which hold no NUL.
+
 ---@param topic string
 ---@param partition integer
 ---@return string
 local function partition_key(topic, partition)
-    return topic .. '\0' .. partition
+    return 'partition\0' .. topic .. '\0' .. partition
+end
+
+---@param producer_id string
+---@return string
+local function producer_key(producer_id)
+    return 'producer\0' .. producer_id
 end
 
 ---The new messages of a publish, in the transaction of the caller: each
@@ -208,42 +216,68 @@ local function append(topic, partition, producer_id, first_seq, payloads)
     return { ok = true, offsets = offsets, duplicate = duplicate }
 end
 
----Publish under the latch of the partition, which covers the offsets, the
----insert and box.commit(): offsets are assigned, written and made visible
----in one order, whatever yields in between. Any failure rolls everything
----back: an error reply means that nothing of the request is published.
+---One try of a publish: its transaction, committed or rolled back. The
+---reply, or nil and the error that rolled it back.
+---@return broker.Reply?
+---@return any err
+local function try_publish(topic, partition, producer_id, first_seq, payloads)
+    local ok, res = pcall(function()
+        box.begin()
+        local reply = append(topic, partition, producer_id, first_seq, payloads)
+        if not reply.ok then
+            box.rollback()
+            return reply
+        end
+        local hook = M.test_hooks.before_commit
+        if hook ~= nil then
+            hook()
+        end
+        box.commit()
+        return reply
+    end)
+    if ok then
+        return res
+    end
+    if box.is_in_txn() then
+        box.rollback()
+    end
+    return nil, res
+end
+
+---Publish under two latches, always taken in this order: that of the
+---producer, then that of the partition (retention takes only the latter;
+---nothing takes them the other way round, so they cannot deadlock).
+---
+---The latch of the partition covers the offsets, the insert and
+---box.commit(): offsets are assigned, written and made visible in one
+---order, whatever yields in between. The latch of the producer covers the
+---lookup of its dedup keys up to the commit: the dedup index is global, so
+---without it two publishes of one (producer_id, seq) to two partitions
+---could both find the key free, and the loser fail with a conflict.
+---
+---Any failure rolls everything back: an error reply means that nothing of
+---the request is published.
 ---@return broker.Reply
 local function publish(topic, partition, producer_id, first_seq, payloads)
-    return with_latch(partition_key(topic, partition), function()
-        local ok, res = pcall(function()
-            box.begin()
-            local reply = append(topic, partition, producer_id, first_seq, payloads)
-            if not reply.ok then
-                box.rollback()
-                return reply
+    return with_latch(producer_key(producer_id), with_latch,
+        partition_key(topic, partition), function()
+            local reply, err = try_publish(topic, partition, producer_id,
+                first_seq, payloads)
+            if err ~= nil and type(err) == 'cdata' and
+                err.code == box.error.TUPLE_FOUND then
+                -- A dedup key taken by a commit that the lookup did not see
+                -- (the latches leave no such case known): look again, now
+                -- that it is rolled back, which gives the original offset
+                -- or SEQ_CONFLICT with its seq.
+                reply, err = try_publish(topic, partition, producer_id,
+                    first_seq, payloads)
             end
-            local hook = M.test_hooks.before_commit
-            if hook ~= nil then
-                hook()
+            if err ~= nil then
+                log.error('broker: publish: %s', tostring(err))
+                return failure('INTERNAL', tostring(err))
             end
-            box.commit()
             return reply
         end)
-        if ok then
-            return res
-        end
-        if box.is_in_txn() then
-            box.rollback()
-        end
-        local err = res --[[@as any]]
-        -- The dedup key is unique: under the latch of its own partition, a
-        -- publish finds it taken only by a message of another partition.
-        if type(err) == 'cdata' and err.code == box.error.TUPLE_FOUND then
-            return failure('SEQ_CONFLICT', 'the seq is taken by another message')
-        end
-        log.error('broker: publish: %s', tostring(err))
-        return failure('INTERNAL', tostring(err))
-    end)
 end
 
 ---@return broker.Reply
@@ -293,7 +327,7 @@ end
 ---@param fn fun(earliest: integer, next: integer, cur: integer): broker.Reply
 ---@return broker.Reply
 local function with_group(group, topic, partition, fn)
-    local key = group .. '\0' .. partition_key(topic, partition)
+    local key = 'group\0' .. group .. '\0' .. topic .. '\0' .. partition
     return with_latch(key, function()
         local earliest, next_offset = read_confirmed(bounds, topic, partition)
         local cur = cursor_of(group, topic, partition, earliest)
