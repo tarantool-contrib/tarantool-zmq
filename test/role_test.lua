@@ -18,25 +18,37 @@ local g = t.group('role')
 
 local INSTANCES = { 'i1', 'i2', 'p', 'c1' }
 
----Free tcp ports of 127.0.0.1, by name.
+---@param port number
+---@return string
+local function tcp(port)
+    return 'tcp://127.0.0.1:' .. port
+end
+
+---Free tcp ports of 127.0.0.1, by name: below the ephemeral range of
+---Linux (32768-60999), so that no connection and no bind to port * takes
+---one of them while the tests use it.
 ---@param names string[]
 ---@return table<string, integer>
 local function free_ports(names)
     local ctx = zmq.context()
     local ports = {}
+    local r = require('digest').urandom(2)
+    local port = 20000 + (r:byte(1) * 256 + r:byte(2)) % 9000
     for _, name in ipairs(names) do
-        local s = assert(ctx:socket('pull', { bind = 'tcp://127.0.0.1:*' }))
-        ports[name] = tonumber(s.opts.last_endpoint:match(':(%d+)$'))
+        while true do
+            port = port + 1
+            local s = ctx:socket('pull', { bind = tcp(port), linger = 0 })
+            if s ~= nil then
+                s:close(0)
+                break
+            end
+        end
+        ports[name] = port
     end
     ctx:term(0)
     return ports
 end
 
----@param port integer
----@return string
-local function tcp(port)
-    return 'tcp://127.0.0.1:' .. port
-end
 
 ---The config: the role on every instance (unless opts.no_role), the role
 ---config of each instance from `roles_cfg`.
@@ -80,8 +92,8 @@ local function reload(cg, config)
     for _, name in ipairs(INSTANCES) do
         local ok, err = cg.cluster[name]:exec(function()
             local cfg = require('config')
-            local ok, err = pcall(cfg.reload, cfg)
-            return ok, ok and nil or tostring(err)
+            local rok, rerr = pcall(cfg.reload, cfg)
+            return rok, rok and nil or tostring(rerr)
         end)
         if not ok then
             errs[name] = err
@@ -128,9 +140,9 @@ g.after_each(function(cg)
     for _, name in ipairs(INSTANCES) do
         cg.cluster[name]:exec(function()
             local role = require('zmq.role')
-            if rawget(_G, 'test_hook') ~= nil then
-                role.on_change(nil, rawget(_G, 'test_hook'))
-                rawset(_G, 'test_hook', nil)
+            if rawget(_G --[[@as table]], 'test_hook') ~= nil then
+                role.on_change(nil, rawget(_G --[[@as table]], 'test_hook') --[[@as function]])
+                rawset(_G --[[@as table]], 'test_hook', nil)
             end
             local handlers = package.loaded['test.role_handlers']
             if handlers ~= nil then
@@ -156,10 +168,10 @@ g.test_when_rw_follows_the_leader = function(cg)
     for _, name in ipairs({ 'i1', 'i2' }) do
         cg.cluster[name]:exec(function()
             local role = require('zmq.role')
-            local changes = {}
-            rawset(_G, 'test_changes', changes)
-            rawset(_G, 'test_hook', role.on_change(function(old, new)
-                changes[#changes + 1] = { 'api', old, new,
+            local seen = {}
+            rawset(_G --[[@as table]], 'test_changes', seen)
+            rawset(_G --[[@as table]], 'test_hook', role.on_change(function(old, new)
+                seen[#seen + 1] = { 'api', old, new,
                     role.socket('events') ~= nil, box.info.ro }
             end))
         end)
@@ -179,10 +191,10 @@ g.test_when_rw_follows_the_leader = function(cg)
     local function delivered(from, data)
         t.helpers.retrying({ timeout = 5 }, function()
             cg.cluster[from]:exec(function(d)
-                assert(require('zmq.role').socket('events'):send(d))
+                assert(assert(require('zmq.role').socket('events')):send(d))
             end, { data })
             t.assert_equals(cg.cluster.c1:exec(function(d)
-                local s = require('zmq.role').socket('feed')
+                local s = assert(require('zmq.role').socket('feed'))
                 while true do
                     local got = s:recv(0.1)
                     if got == nil or got == d then
@@ -211,7 +223,7 @@ g.test_when_rw_follows_the_leader = function(cg)
             for _, c in ipairs(package.loaded['test.role_handlers'].changes) do
                 all[#all + 1] = c
             end
-            for _, c in ipairs(rawget(_G, 'test_changes')) do
+            for _, c in ipairs(rawget(_G --[[@as table]], 'test_changes') --[[@as table]]) do
                 all[#all + 1] = c
             end
             return all
@@ -232,15 +244,22 @@ end
 g.test_on_change_usage = function(cg)
     cg.cluster.c1:exec(function()
         local role = require('zmq.role')
-        t.assert_error_msg_contains('fn must be a function', role.on_change, 1)
-        t.assert_error_msg_contains('old_fn is not a hook', role.on_change, nil,
-            function() end)
+        ---@param msg string
+        ---@param f function
+        local function fails(msg, f)
+            local ok, err = pcall(f)
+            t.assert_not(ok)
+            t.assert_str_contains(tostring(err), msg)
+        end
+        fails('fn must be a function', function() return role.on_change(1 --[[@as function]]) end)
+        fails('old_fn is not a hook',
+            function() return role.on_change(nil, function() end) end)
         local f = function() end
         t.assert_is(role.on_change(f), f)
         local f2 = function() end
         t.assert_is(role.on_change(f2, f), f2)
         role.on_change(nil, f2)
-        t.assert_error_msg_contains('old_fn is not a hook', role.on_change, nil, f2)
+        fails('old_fn is not a hook', function() return role.on_change(nil, f2) end)
         t.assert_equals(role.mode(), 'rw')
     end)
 end
@@ -262,7 +281,7 @@ g.test_bind_change_is_in_place = function(cg)
     local push = assert(cg.ctx:socket('push', { connect = tcp(cg.ports.b) }))
     assert(push:send('job'))
     t.assert_equals(cg.cluster.p:exec(function()
-        return require('zmq.role').socket('jobs'):recv(5)
+        return assert(require('zmq.role').socket('jobs')):recv(5)
     end), 'job')
 end
 
@@ -284,7 +303,7 @@ g.test_subscribe_change_is_in_place = function(cg)
         assert(pub:send('a1'))
         assert(pub:send('b1'))
         t.assert_equals(cg.cluster.c1:exec(function()
-            return require('zmq.role').socket('feed'):recv(0.1)
+            return assert(require('zmq.role').socket('feed')):recv(0.1)
         end), 'b1')
     end)
 end
@@ -301,7 +320,7 @@ g.test_option_change_reopens = function(cg)
     -- linger is set on the open socket.
     reload_ok(cg, make_config(cg, jobs({ rcvhwm = 100, linger = 0.5 })))
     t.assert_equals(cg.cluster.p:exec(function()
-        local s = require('zmq.role').socket('jobs')
+        local s = assert(require('zmq.role').socket('jobs'))
         return { tostring(s), s.opts.linger }
     end), { before, 0.5 })
     -- Another option reopens it, on the same endpoint.
@@ -312,7 +331,7 @@ g.test_option_change_reopens = function(cg)
     local push = assert(cg.ctx:socket('push', { connect = tcp(cg.ports.a) }))
     assert(push:send('job'))
     t.assert_equals(cg.cluster.p:exec(function()
-        local s = require('zmq.role').socket('jobs')
+        local s = assert(require('zmq.role').socket('jobs'))
         return { s:recv(5), s.opts.rcvhwm }
     end), { 'job', 10 })
 end
@@ -345,7 +364,7 @@ g.test_rep_handler_and_metrics = function(cg)
         local metrics = require('metrics')
         local res = {}
         for _, m in ipairs(metrics.collect({ invoke_callbacks = true })) do
-            if m.metric_name:startswith('tnt_zmq_') and m.label_pairs.socket == 'rpc' then
+            if m.metric_name:sub(1, 8) == 'tnt_zmq_' and m.label_pairs.socket == 'rpc' then
                 local key = m.metric_name .. (m.label_pairs.direction or '')
                 res[key] = m.value
             end
@@ -364,7 +383,7 @@ g.test_rep_handler_and_metrics = function(cg)
     t.assert_equals(cg.cluster.p:exec(function()
         local n = 0
         for _, m in ipairs(require('metrics').collect({ invoke_callbacks = true })) do
-            if m.metric_name:startswith('tnt_zmq_') and m.label_pairs.socket == 'rpc' then
+            if m.metric_name:sub(1, 8) == 'tnt_zmq_' and m.label_pairs.socket == 'rpc' then
                 n = n + 1
             end
         end
@@ -379,25 +398,34 @@ g.test_serve_from_app_code = function(cg)
     } } }))
     cg.cluster.p:exec(function()
         local role = require('zmq.role')
-        t.assert_error_msg_contains("no socket 'nope'", role.serve, 'nope', print)
-        t.assert_error_msg_contains('a rep, router, pull, sub or dealer socket',
-            role.serve, 'out', print)
-        t.assert_error_msg_contains('handler must be a function', role.serve, 'jobs', 1)
+        ---@param msg string
+        ---@param f function
+        local function fails(msg, f)
+            local ok, err = pcall(f)
+            t.assert_not(ok)
+            t.assert_str_contains(tostring(err), msg)
+        end
+        fails("no socket 'nope'", function() return role.serve('nope', function() end) end)
+        fails('a rep, router, pull, sub or dealer socket',
+            function() return role.serve('out', function() end) end)
+        fails('handler must be a function',
+            function() return role.serve('jobs', 1 --[[@as function]]) end)
         local got = {}
-        rawset(_G, 'test_got', got)
+        rawset(_G --[[@as table]], 'test_got', got)
         role.serve('jobs', function(msg) got[#got + 1] = msg end)
     end)
     local push = assert(cg.ctx:socket('push', { connect = tcp(cg.ports.a) }))
     assert(push:send('one'))
     t.helpers.retrying({ timeout = 5 }, function()
-        t.assert_equals(cg.cluster.p:exec(function() return rawget(_G, 'test_got') end),
-            { 'one' })
+        t.assert_equals(cg.cluster.p:exec(function()
+            return rawget(_G --[[@as table]], 'test_got')
+        end), { 'one' })
     end)
     -- Stopped: the socket is the app's again.
     cg.cluster.p:exec(function() require('zmq.role').serve('jobs', nil) end)
     assert(push:send('two'))
     t.assert_equals(cg.cluster.p:exec(function()
-        return require('zmq.role').socket('jobs'):recv(5)
+        return assert(require('zmq.role').socket('jobs')):recv(5)
     end), 'two')
 end
 
@@ -426,7 +454,7 @@ g.test_failed_apply_keeps_what_works = function(cg)
     local push = assert(cg.ctx:socket('push', { connect = tcp(cg.ports.a) }))
     assert(push:send('job'))
     t.assert_equals(cg.cluster.p:exec(function()
-        return require('zmq.role').socket('jobs'):recv(5)
+        return assert(require('zmq.role').socket('jobs')):recv(5)
     end), 'job')
     busy:close(0)
 end
@@ -442,10 +470,10 @@ g.test_discovery_replaces_a_wildcard_host = function(cg)
     end), { tcp(cg.ports.wild) })
     t.helpers.retrying({ timeout = 5 }, function()
         cg.cluster.p:exec(function()
-            assert(require('zmq.role').socket('wild'):send('w'))
+            assert(assert(require('zmq.role').socket('wild')):send('w'))
         end)
         t.assert_equals(cg.cluster.c1:exec(function()
-            return require('zmq.role').socket('feed'):recv(0.1)
+            return assert(require('zmq.role').socket('feed')):recv(0.1)
         end), 'w')
     end)
 end
@@ -556,34 +584,57 @@ end
 
 g.test_failure_outside_apply_retries = function(cg)
     local busy = assert(cg.ctx:socket('pull', { bind = tcp(cg.ports.busy) }))
-    local roles_cfg = {
-        i1 = { sockets = { events = { type = 'pub', bind = tcp(cg.ports.ev1), when = 'rw' } } },
-        i2 = { sockets = { events = { type = 'pub', bind = tcp(cg.ports.busy), when = 'rw' } } },
-    }
-    reload_ok(cg, make_config(cg, roles_cfg))
+    local function roles_cfg(context)
+        return {
+            i1 = { sockets = { events = { type = 'pub', bind = tcp(cg.ports.ev1),
+                when = 'rw' } } },
+            i2 = { context = context, sockets = {
+                events = { type = 'pub', bind = tcp(cg.ports.busy), when = 'rw' },
+                side = { type = 'pull', bind = 'inproc://role-test-side' },
+            } },
+        }
+    end
+    ---The zmq.role alerts of i2 (not the one of a failed apply).
+    local function role_alerts()
+        return cg.cluster.i2:exec(function()
+            local res = {}
+            for _, a in ipairs(require('config'):info().alerts) do
+                if a.message:startswith('zmq.role: sockets.') then
+                    res[#res + 1] = a.message
+                end
+            end
+            return res
+        end)
+    end
+    reload_ok(cg, make_config(cg, roles_cfg()))
     t.assert_equals(cg.cluster.i2:exec(function() return require('zmq.role').health_check() end),
         true)
-    reload_ok(cg, make_config(cg, roles_cfg, { leader = 'i2' }))
+    reload_ok(cg, make_config(cg, roles_cfg(), { leader = 'i2' }))
     t.helpers.retrying({ timeout = 5 }, function()
         t.assert_equals(cg.cluster.i2:exec(function()
             local role = require('zmq.role')
-            local alerts = {}
-            for _, a in ipairs(require('config'):info().alerts) do
-                alerts[#alerts + 1] = a.message
-            end
             local ok, reason = role.health_check()
-            return { role.status().events.state, ok, reason ~= nil, #alerts > 0 and
-                alerts[1]:find('zmq.role: sockets.events: bind', 1, true) ~= nil }
-        end), { 'failed', false, true, true })
+            return { role.status().events.state, ok, reason ~= nil }
+        end), { 'failed', false, true })
+        t.assert_str_contains(role_alerts()[1] or '', 'zmq.role: sockets.events: bind')
     end)
+    -- A change of the context while the retry waits: every socket opens in
+    -- the new context; the one that fails is reported by apply.
+    local errs = reload(cg, make_config(cg, roles_cfg({ io_threads = 2 }), { leader = 'i2' }))
+    t.assert_str_contains(errs.i2 or '', 'sockets.events: bind')
+    t.assert_equals(cg.cluster.i2:exec(function()
+        local status = require('zmq.role').status()
+        return { status.side.state, status.events.state }
+    end), { 'open', 'failed' })
     busy:close(0)
     t.helpers.retrying({ timeout = 10 }, function()
         t.assert_equals(cg.cluster.i2:exec(function()
             local role = require('zmq.role')
-            return { role.status().events.state, role.health_check(),
-                     #require('config'):info().alerts }
-        end), { 'open', true, 0 })
+            return { role.status().events.state, role.health_check() }
+        end), { 'open', true })
+        t.assert_equals(role_alerts(), {})
     end)
+
 end
 
 g.test_context_change_reopens_everything = function(cg)
@@ -600,7 +651,7 @@ g.test_context_change_reopens_everything = function(cg)
     local after = cg.cluster.p:exec(function()
         local role = require('zmq.role')
         return { tostring(role.socket('jobs')), tostring(role.context()),
-                 role.context().opts.io_threads }
+                 assert(role.context()).opts.io_threads }
     end)
     t.assert_not_equals(after[1], before[1])
     t.assert_not_equals(after[2], before[2])
@@ -624,7 +675,7 @@ g.test_threads_reach_a_named_context = function(cg)
             s:close(1)
             ctx:term()
         ]], {}, { target = 1 })
-        return require('zmq.role').socket('jobs'):recv(5)
+        return assert(require('zmq.role').socket('jobs')):recv(5)
     end), 'from-thread')
 end
 
@@ -667,4 +718,98 @@ g.test_stop_frees_everything = function(cg)
             t.assert_le(now.fds, base.fds, 'fds')
         end)
     end
+end
+
+g.test_ipc_reopen_keeps_the_path = function(cg)
+    local function jobs(options)
+        return { p = { sockets = { jobs = { type = 'pull', bind = 'ipc://role-test-jobs.ipc',
+            options = options } } } }
+    end
+    reload_ok(cg, make_config(cg, jobs({ rcvhwm = 100 })))
+    local dir, before = unpack(cg.cluster.p:exec(function()
+        return { require('fio').cwd(), tostring(require('zmq.role').socket('jobs')) }
+    end))
+    -- A reopen on the same ipc path: the new socket binds before the old
+    -- one closes, and the path stays the new one's.
+    reload_ok(cg, make_config(cg, jobs({ rcvhwm = 10 })))
+    t.assert_not_equals(cg.cluster.p:exec(function()
+        return tostring(require('zmq.role').socket('jobs'))
+    end), before)
+    local ep = 'ipc://' .. dir .. '/role-test-jobs.ipc'
+    local push = assert(cg.ctx:socket('push', { connect = ep }))
+    assert(push:send('job'))
+    t.assert_equals(cg.cluster.p:exec(function()
+        return assert(require('zmq.role').socket('jobs')):recv(5)
+    end), 'job')
+end
+
+-- What zmq.role builds on for ipc endpoints, in the libzmq of the module
+-- (4.3.5): a path a listener has can be bound again, by another socket or
+-- by the same one, and the close of the old listener leaves the file of the
+-- new one. tcp ports and inproc names cannot be bound twice.
+local gi = t.group('role_ipc')
+
+gi.before_each(function(cg)
+    cg.ctx = zmq.context({ linger = 0 })
+    cg.dir = require('fio').pathjoin(require('luatest.server').vardir, 'role-ipc')
+    require('fio').mktree(cg.dir)
+end)
+
+gi.after_each(function(cg)
+    cg.ctx:term(0)
+    require('fio').rmtree(cg.dir)
+end)
+
+---Which of `socks` a new client's message reaches: its name, or nil.
+---@param ctx zmq.Context
+---@param ep string
+---@param socks table<string, zmq.Socket>
+---@return string?
+local function reaches(ctx, ep, socks)
+    local fiber = require('fiber')
+    local push = assert(ctx:socket('push', { connect = ep }))
+    assert(push:send('m'))
+    local deadline = fiber.clock() + 2
+    while fiber.clock() < deadline do
+        for name, s in pairs(socks) do
+            if s:recv(0) then
+                push:close(0)
+                return name
+            end
+        end
+        fiber.sleep(0.01)
+    end
+    push:close(0)
+    return nil
+end
+
+gi.test_ipc_path_bound_again = function(cg)
+    t.skip_if(not zmq.has('ipc'), 'no ipc')
+    local fio = require('fio')
+    local path = fio.pathjoin(cg.dir, 'a.ipc')
+    local ep = 'ipc://' .. path
+    local old = assert(cg.ctx:socket('pull', { bind = ep }))
+    local old_inode = fio.stat(path).inode
+    -- Another socket binds the path the old one has: a file of its own.
+    local new = assert(cg.ctx:socket('pull', { bind = ep }))
+    local new_inode = fio.stat(path).inode
+    t.assert_not_equals(new_inode, old_inode)
+    t.assert_equals(reaches(cg.ctx, ep, { old = old, new = new }), 'new')
+    -- The close of the old listener leaves the new one's file and clients.
+    old:close(0)
+    require('fiber').sleep(0.1)
+    t.assert_equals(fio.stat(path).inode, new_inode)
+    t.assert_equals(reaches(cg.ctx, ep, { new = new }), 'new')
+    -- The same socket binds its own path again.
+    t.assert(new:bind(ep))
+    t.assert_equals(reaches(cg.ctx, ep, { new = new }), 'new')
+end
+
+gi.test_tcp_and_inproc_bound_once = function(cg)
+    local a = assert(cg.ctx:socket('pull', { bind = 'tcp://127.0.0.1:*' }))
+    local _, err = cg.ctx:socket('pull', { bind = a.opts.last_endpoint })
+    t.assert_equals(err and err.code, require('errno').EADDRINUSE)
+    assert(cg.ctx:socket('pull', { bind = 'inproc://role-ipc-once' }))
+    _, err = cg.ctx:socket('pull', { bind = 'inproc://role-ipc-once' })
+    t.assert_equals(err and err.code, require('errno').EADDRINUSE)
 end
