@@ -73,7 +73,9 @@ A failure is `{id, ok = false, code, message, ...}`. The codes are stable:
 | `OFFSET_OUT_OF_RANGE` | the offset is above `next` (in the reply), the offset the next message gets; COMMIT: at or above it |
 | `INTERNAL` | the broker failed (a WAL error, for one); the message says how |
 
-The client adds `TIMEOUT` (no reply to any attempt) and `CLOSED`.
+`client.lua` adds codes of its own: `TIMEOUT` (no reply to any attempt)
+and `CLOSED` (the client closed while the call waited), each with
+`unknown = true` when the request was sent at least once.
 
 ## Guarantees
 
@@ -86,10 +88,15 @@ the Tarantool process but not one of the machine; with `fsync` the WAL is
 synced to the disk too. The role refuses `wal.mode: none`, where nothing of
 this holds. A lost disk is lost data: there is no replica.
 
-**A failed publish published nothing.** Every failure reply comes from a
-transaction that was rolled back or never begun (a batch is all or nothing).
-Only `TIMEOUT` leaves the outcome unknown: the request may have been
-committed and its reply lost.
+**A rejected publish published nothing.** Every reply of the broker with
+`ok = false` comes from a transaction that was rolled back or never begun
+(a batch is all or nothing): it is final. A failure of the client is
+another matter: after `TIMEOUT` or `CLOSED` with `unknown = true` the
+request was sent and may have been committed, its reply lost or not waited
+for; only a publish of the same `(producer_id, seq)` tells. (With
+`unknown = false` nothing was sent.) The client encodes a request once, so
+its retries are the very request of the call, and takes a reply to any
+attempt, also one that comes while a resend fails.
 
 **A retry returns the original offset.** The dedup key is
 `(principal, producer_id, seq)`: a PUBLISH whose key is already kept, with

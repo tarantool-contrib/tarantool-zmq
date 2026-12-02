@@ -1,17 +1,29 @@
 -- A client of the broker of examples/broker: a DEALER socket and a reader
 -- fiber; any number of fibers call through one client.
 --
--- A request that gets no reply within `timeout` is sent again, the same
--- frame with the same id, `retries` times at most; a reply to any attempt
--- is the reply. A publish is retried with the same (producer_id, seq), so
--- the broker gives the original offset back if an earlier attempt was
--- committed: retries never publish a message twice (README.md, Guarantees).
+-- A request is encoded once, when it is called. One that gets no reply
+-- within `timeout` is sent again, the same frame with the same id,
+-- `retries` times at most; a reply to any attempt, also one that comes
+-- while a resend fails, is the reply. A publish is retried with the same
+-- (producer_id, seq), so the broker gives the original offset back if an
+-- earlier attempt was committed: retries never publish a message twice
+-- (README.md, Guarantees).
+--
+-- Errors: a reply of the broker with `ok = false` is its answer, final
+-- (for a publish: nothing was published). TIMEOUT and CLOSED are the
+-- client's, with `unknown = true` when the request was sent: the broker
+-- may have done it; a publish is then retried with the same seq.
 --
 --   local client = require('client')
 --   local c = assert(client.new({ connect = 'tcp://127.0.0.1:5590' }))
 --   local offset, err = c:publish('orders', 0, 'producer-1', 1, 'payload')
 local fiber = require('fiber')
+local msgpack = require('msgpack')
 local zmq = require('zmq')
+
+-- A serializer of the client's own: msgpack.cfg of the application does
+-- not change what it sends.
+local mp = msgpack.new()
 
 ---@class broker.ClientOpts
 ---@field connect string the endpoint of the broker
@@ -20,7 +32,8 @@ local zmq = require('zmq')
 ---@field context? zmq.Context the context of the socket, the default one if nil
 
 ---@class broker.Error
----@field code string `TIMEOUT` (no reply: the outcome is unknown), `CLOSED`, or the code of the broker
+---@field code string the code of the broker, or the client's: `TIMEOUT` (no reply), `CLOSED`
+---@field unknown? boolean TIMEOUT, CLOSED: the request was sent, so it may have been done
 ---@field message? string
 ---@field [string] any
 
@@ -96,7 +109,39 @@ function M.new(opts)
     return self
 end
 
----Send `[id, op, args...]` and wait for its reply, with retries.
+---The attempts of a request: the reply, or nil; and whether any attempt
+---was sent.
+---@param self broker.Client
+---@param frame string
+---@param ch broker.Channel
+---@return table? reply
+---@return boolean sent
+local function attempts(self, frame, ch)
+    local sent = false
+    for _ = 0, self.retries do
+        if self.socket:is_closed() then
+            break
+        end
+        local deadline = fiber.clock() + self.timeout
+        if self.socket:send(frame, self.timeout) then
+            sent = true
+        end
+        -- Whether the send went or not: a reply to an earlier attempt may
+        -- have come meanwhile, or come in the rest of this attempt.
+        local reply = ch:get(math.max(0, deadline - fiber.clock()))
+        if reply ~= nil then
+            return reply, sent
+        end
+        if ch:is_closed() then
+            break
+        end
+    end
+    return nil, sent
+end
+
+---Send `[id, op, args...]` and wait for its reply, with retries. Raises
+---when the arguments cannot be encoded and when the fiber is cancelled;
+---the call is forgotten in every case.
 ---@param op string
 ---@param ... any
 ---@return table? reply the reply when `ok`
@@ -104,26 +149,19 @@ end
 function Client:request(op, ...)
     local id = self.last_id + 1
     self.last_id = id
-    local request = { id, op, ... }
+    -- Encoded now, once: the caller may change its tables while it waits,
+    -- a retry is still this request.
+    local frame = mp.encode({ id, op, ... })
     local ch = fiber.channel(1) --[[@as broker.Channel]]
     self.pending[id] = ch
-    local reply
-    for _ = 0, self.retries do
-        if self.socket:is_closed() then
-            break
-        end
-        local deadline = fiber.clock() + self.timeout
-        if self.socket:send_value(request, self.timeout) then
-            reply = ch:get(math.max(0, deadline - fiber.clock()))
-        end
-        if reply ~= nil or ch:is_closed() then
-            break
-        end
-    end
+    local ok, reply, sent = pcall(attempts, self, frame, ch)
     self.pending[id] = nil
+    if not ok then
+        error(reply, 0)
+    end
     if reply == nil then
         local closed = self.socket:is_closed() or ch:is_closed()
-        return nil, { code = closed and 'CLOSED' or 'TIMEOUT' }
+        return nil, { code = closed and 'CLOSED' or 'TIMEOUT', unknown = sent }
     end
     if not reply.ok then
         return nil, reply

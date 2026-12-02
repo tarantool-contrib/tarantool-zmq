@@ -192,11 +192,91 @@ g.test_reply_lost = function(cg)
     local c0 = new_client(cg, { timeout = 0.1, retries = 0 })
     local offset, err = c0:publish(topic, 0, producer, 8, 'next')
     t.assert_equals(offset, nil)
-    t.assert_equals(err, { code = 'TIMEOUT' })
+    t.assert_equals(err, { code = 'TIMEOUT', unknown = true })
     cg.server:exec(function()
         require('broker').test_hooks.drop_reply = nil
     end)
     t.assert_equals({ c0:publish(topic, 0, producer, 8, 'next') }, { 2, true })
+end
+
+-- The client: a retry sends the request as it was encoded at first, a
+-- reply that comes while a resend fails is the reply, and a call that ends
+-- in any way leaves nothing pending.
+g.test_client_retries = function(cg)
+    local topic, producer = unique('t'), unique('p')
+    cg.server:exec(function(id)
+        local dropped = 0
+        require('broker').test_hooks.drop_reply = function(request)
+            if request[5] == id and dropped < 1 then
+                dropped = dropped + 1
+                return true
+            end
+            return false
+        end
+    end, { producer })
+    -- The caller changes its payloads while the call waits: the retry is
+    -- the request of the call, not the changed one.
+    local c = new_client(cg, { timeout = 0.3, retries = 2 })
+    local payloads = { 'a', 'b' }
+    local res
+    fiber.create(function()
+        res = { c:publish_batch(topic, 0, producer, 1, payloads) }
+    end)
+    fiber.sleep(0.1)
+    payloads[1] = 'changed'
+    t.helpers.retrying({ timeout = 5 }, function() t.assert(res ~= nil) end)
+    t.assert_equals(res, { { 0, 1 }, true })
+    t.assert_equals(c:fetch(topic, 0, 0, 10), { { 0, 'a' }, { 1, 'b' } })
+
+    -- The resend fails, after the reply to the first attempt has come.
+    local slow = unique('p')
+    cg.server:exec(function(id)
+        require('broker').test_hooks.drop_reply = function(request)
+            if request[5] == id then
+                package.loaded.fiber.sleep(0.3) -- the reply comes late
+            end
+            return false
+        end
+    end, { slow })
+    local c1 = new_client(cg, { timeout = 0.2, retries = 1 })
+    local real = c1.socket
+    local sends = 0
+    ---The first send goes; the next ones fail once the reply is in.
+    ---@param name string
+    local function failing(name)
+        return function(_, ...)
+            sends = sends + 1
+            if sends == 1 then
+                return real[name](real, ...)
+            end
+            fiber.sleep(0.3)
+            return nil, 'the resend fails'
+        end
+    end
+    c1.socket = setmetatable({
+        send = failing('send'),
+        send_value = failing('send_value'),
+    }, { __index = function(_, k)
+        local v = real[k]
+        if type(v) == 'function' then
+            return function(_, ...) return v(real, ...) end
+        end
+        return v
+    end }) --[[@as broker.Socket]]
+    t.assert_equals({ c1:publish(topic, 1, slow, 1, 'x') }, { 0, false })
+    t.assert_equals(next(c1.pending), nil)
+
+    -- A cancelled call leaves nothing pending.
+    local c2 = assert(client.new({ connect = 'tcp://127.0.0.1:1', context = cg.ctx,
+        timeout = 10 }))
+    table.insert(cg.clients, c2)
+    local f = fiber.new(function() return c2:fetch(topic, 0, 0, 1) end)
+    f:set_joinable(true)
+    fiber.sleep(0.05)
+    t.assert_not_equals(next(c2.pending), nil)
+    f:cancel()
+    t.assert_equals(f:join(), false)
+    t.assert_equals(next(c2.pending), nil)
 end
 
 g.test_seq_conflict = function(cg)
