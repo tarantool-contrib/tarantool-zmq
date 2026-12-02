@@ -167,7 +167,7 @@ delivery (FETCH, TAKE) and acknowledgement (PUBLISH, PUT, COMMIT, ACK...)
 alike, and the instance stops serving: a local flag, cleared also by the
 hook `ha.on_change` of zmq.role on `rw -> ro`, and set again only when the
 instance is the leader again (the hook on `ro -> rw`, or a `box.status`
-event in which it is). The test holds a FETCH, a COMMIT and a PUBLISH on
+event in which it is) and its schema is ready (below). The test holds a FETCH, a COMMIT and a PUBLISH on
 the leader after their work, makes another instance the leader, checks that
 the old one is read-only with its listener still open, and releases them:
 each gets `NOT_LEADER`.
@@ -190,6 +190,18 @@ progress are answered (`stop_timeout`): those get their `NOT_LEADER` from
 schema first (the apply of the roles `broker` and `queue`: on an empty
 replicaset no instance is writable at the first apply), then the listener
 opens.
+
+**A leader serves once its schema is ready.** "Schema ready" is kept apart
+from "leader": the setup of the hook is verified (the five spaces, their
+indexes, `is_sync` on each) before the instance serves. A setup that fails
+or is incomplete runs again, with a backoff from 50 ms doubled up to 1 s,
+while the instance is writable; until it is done, requests get
+`NOT_LEADER`. A `box.status` event serves again only an instance whose
+schema is ready and still complete; otherwise it starts the setup again.
+The test fails the setup of a new leader partway (one space left not
+synchronous), calls the callback of the watcher with no new `ro -> rw`,
+checks that the leader does not serve, then lets the setup succeed and
+checks that it does.
 
 **A new replicaset serves once its quorum has joined.** The first
 instance of a new replicaset becomes its leader before the others join. A

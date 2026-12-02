@@ -22,6 +22,7 @@ local M = {}
 ---Test hooks, nil in production.
 ---@class ha.TestHooks
 ---@field before_reply? fun(request: table, reply: table) runs after the operation is done, before the last check of the leader; may yield
+---@field before_make_sync? fun() runs in the schema setup after the roles `broker` and `queue` are applied, before the spaces are made synchronous; may raise
 
 ---@type ha.TestHooks
 M.test_hooks = {}
@@ -29,9 +30,27 @@ M.test_hooks = {}
 ---@class ha.Watcher
 ---@field unregister fun(self: ha.Watcher)
 
+---What is used of a fiber: Tarantool ships no EmmyLua types of it.
+---@class ha.Fiber
+---@field name fun(self: ha.Fiber, name: string)
+---@field cancel fun(self: ha.Fiber)
+
 -- The spaces of broker.lua and queue.lua, all synchronous under the role.
 local SPACES = { 'broker_messages', 'broker_partitions', 'broker_cursors',
     'broker_acks', 'broker_queue' }
+
+-- The indexes of each space, as broker.lua and queue.lua make them.
+local INDEXES = {
+    broker_messages = { 'primary', 'dedup' },
+    broker_partitions = { 'primary' },
+    broker_cursors = { 'primary' },
+    broker_acks = { 'primary' },
+    broker_queue = { 'primary', 'take', 'due', 'token', 'dedup' },
+}
+
+-- The pauses between two runs of a schema setup that failed: from the
+-- first, doubled up to the last (seconds).
+local SETUP_BACKOFF_FIRST, SETUP_BACKOFF_MAX = 0.05, 1
 
 -- The operations that change nothing: a NOT_LEADER in place of their
 -- reply leaves no unknown outcome.
@@ -82,14 +101,25 @@ local MET_PENDING = {
 -- rolled back: database.txn_synchro_timeout at least this (seconds).
 local MIN_SYNCHRO_TIMEOUT = 86400
 
--- The local "serving" flag: set when this instance becomes the writable
--- leader (on_change, apply), cleared when it stops being so and when a
--- check fails. Requests are refused while it is false. It is not the
--- fencing: every request checks the instance itself as well.
+-- The local "serving" flag: set when this instance is the writable
+-- leader and its schema is ready (on_change, on_status, apply, the setup
+-- fiber), cleared when it stops being the leader and when a check fails.
+-- Requests are refused while it is false. It is not the fencing: every
+-- request checks the instance itself as well.
 local serving = false
+
+-- Whether the schema setup of this instance as the leader is done and
+-- verified (M.schema_missing): apart from the leadership, which can come
+-- back with no new setup. Cleared on `ro`, and when a setup fails.
+---@type boolean
+local schema_ready = false
 
 ---@type ha.Watcher?
 local watcher
+
+-- The fiber that runs a failed schema setup again (setup_loop), or nil.
+---@type ha.Fiber?
+local setup_fiber
 
 ---@param code string
 ---@param message string
@@ -286,28 +316,112 @@ local function ensure_schema()
             require(name).apply(roles_cfg[name])
         end
     end
+    local hook = M.test_hooks.before_make_sync
+    if hook ~= nil then
+        hook()
+    end
     make_sync()
 end
 
+---What the schema lacks to serve, or nil: the five spaces, their indexes,
+---and, as the role is on, their `is_sync`.
+---@return string?
+function M.schema_missing()
+    for _, name in ipairs(SPACES) do
+        local s = box.space[name]
+        if s == nil then
+            return 'the space ' .. name
+        end
+        for _, index in ipairs(INDEXES[name]) do
+            if s.index[index] == nil then
+                return ('the index %s of %s'):format(index, name)
+            end
+        end
+        if not s.is_sync then
+            return ('is_sync of %s'):format(name)
+        end
+    end
+    return nil
+end
+
+---Set the schema up (on a writable instance) and verify it; serve if this
+---instance is the leader. True if the schema is ready.
+---@return boolean
+local function try_setup()
+    local ok, err = pcall(function()
+        ensure_schema()
+        local missing = M.schema_missing()
+        if missing ~= nil then
+            error('the schema lacks ' .. missing, 0)
+        end
+    end)
+    schema_ready = ok
+    if not ok then
+        log.error('ha: the schema of a new leader: %s', tostring(err))
+        serving = false
+        return false
+    end
+    serving = M.is_leader()
+    return true
+end
+
+---Run the schema setup again until it is done, with a backoff, while the
+---instance is writable.
+local function setup_loop()
+    local delay = SETUP_BACKOFF_FIRST
+    while true do
+        fiber.sleep(delay)
+        if schema_ready or box.info.ro or try_setup() then
+            break
+        end
+        delay = math.min(delay * 2, SETUP_BACKOFF_MAX)
+    end
+    setup_fiber = nil
+end
+
+---Start setup_loop() unless it runs.
+local function retry_setup()
+    if setup_fiber == nil then
+        local f = fiber.new(setup_loop) --[[@as ha.Fiber]]
+        f:name('ha.setup')
+        setup_fiber = f
+    end
+end
+
 ---The hook of zmq.role on a change of the mode (`on_change: ha.on_change`):
----on `rw` the schema is set up and the instance serves, on `ro` it stops.
----The role calls it before it opens the `when: rw` sockets and after it
----closes them. It is not the fencing: the role learns of the change after
----it happened; handle() checks the instance itself.
+---on `rw` the schema is set up and verified, and the instance serves (a
+---setup that fails runs again, with a backoff, and the instance serves
+---once it is done); on `ro` it stops. The role calls it before it opens
+---the `when: rw` sockets and after it closes them. It is not the fencing:
+---the role learns of the change after it happened; handle() checks the
+---instance itself.
 ---@param _old string
 ---@param new string
 function M.on_change(_old, new)
     if new ~= 'rw' then
         serving = false
+        schema_ready = false
         return
     end
-    local ok, err = pcall(ensure_schema)
-    if not ok then
-        log.error('ha: the schema of a new leader: %s', tostring(err))
-        serving = false
+    if not try_setup() then
+        retry_setup()
+    end
+end
+
+---The callback of the `box.status` watcher: the flag comes back when the
+---instance is the leader again with no change of the mode that zmq.role
+---saw (rw, ro and rw again between two of its events), only if its schema
+---is ready and still complete; else the setup runs again (setup_loop).
+function M.on_status()
+    if serving or not M.is_leader() or require('zmq.role').mode() ~= 'rw' then
         return
     end
-    serving = M.is_leader()
+    if schema_ready and M.schema_missing() == nil then
+        serving = true
+    else
+        schema_ready = false
+        retry_setup()
+    end
 end
 
 ---Whether the instance serves: the local flag, for tests and monitoring.
@@ -347,27 +461,25 @@ function M.apply(cfg)
     end
     -- `broker` and `queue` are applied before: their spaces exist when the
     -- instance is writable.
-    if not box.info.ro then
-        make_sync()
+    if box.info.ro then
+        serving, schema_ready = false, false
+    elseif not try_setup() then
+        retry_setup()
     end
-    serving = M.is_leader()
     if watcher == nil then
-        -- The flag comes back when the instance is the leader again with
-        -- no change of the mode that zmq.role saw (rw, ro and rw again
-        -- between two of its events).
         watcher = box.watch('box.status', function()
-            local role = require('zmq.role')
-            if not serving and role.mode() == 'rw' and M.is_leader() and
-                box.space.broker_messages ~= nil then
-                serving = true
-            end
+            M.on_status()
         end) --[[@as ha.Watcher]]
     end
 end
 
 ---Role: stop serving.
 function M.stop()
-    serving = false
+    serving, schema_ready = false, false
+    if setup_fiber ~= nil then
+        setup_fiber:cancel()
+        setup_fiber = nil
+    end
     if watcher ~= nil then
         watcher:unregister()
         watcher = nil

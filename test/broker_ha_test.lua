@@ -601,6 +601,59 @@ g.test_fenced_unknown_kept = function(cg)
     t.assert_covers(err, { code = 'NOT_LEADER', unknown = true })
 end
 
+-- A new leader whose schema setup fails partway does not serve, also on a
+-- later box.status event with no new ro -> rw (ha.on_status() is the
+-- callback of that watcher, called here): the setup is run again, with a
+-- backoff, and the leader serves once it is done and verified.
+g.test_schema_ready = function(cg)
+    cg.cluster.b:exec(function()
+        rawset(_G --[[@as table]], 'ha_fail_setup', true)
+        require('ha').test_hooks.before_make_sync = function()
+            if rawget(_G --[[@as table]], 'ha_fail_setup') == true then
+                error('injected: the setup fails', 0)
+            end
+        end
+    end)
+    -- A space the setup of b has to make synchronous again.
+    cg.cluster.a:exec(function()
+        box.space.broker_acks:alter({ is_sync = false })
+    end)
+    t.helpers.retrying({ timeout = 10 }, function()
+        t.assert_equals(cg.cluster.b:exec(function()
+            return box.space.broker_acks.is_sync
+        end), false)
+    end)
+    t.helpers.retrying({ timeout = 30 }, function()
+        cg.cluster.b:exec(function()
+            box.ctl.promote()
+        end)
+    end)
+    t.helpers.retrying({ timeout = 15 }, function()
+        t.assert(cg.cluster.b:exec(function()
+            return require('zmq.role').mode() == 'rw' and require('ha').is_leader()
+        end), 'b is the writable leader')
+    end)
+    local function state()
+        return cg.cluster.b:exec(function()
+            local ha = require('ha')
+            ha.on_status()
+            return { ha.serving(), (ha.handle({ 1, 'CURSOR', 'g', 't', 0 }) or {}).code }
+        end)
+    end
+    t.assert_equals(state(), { false, 'NOT_LEADER' })
+    fiber.sleep(0.3)
+    t.assert_equals(state(), { false, 'NOT_LEADER' })
+    cg.cluster.b:exec(function()
+        rawset(_G --[[@as table]], 'ha_fail_setup', false)
+    end)
+    t.helpers.retrying({ timeout = 15 }, function()
+        t.assert(serves(cg, 'b'), 'b serves')
+    end)
+    t.assert_equals(cg.cluster.b:exec(function()
+        return { box.space.broker_acks.is_sync, (require('ha').handle({ 1, 'CURSOR', 'g', 't', 0 }) or {}).ok }
+    end), { true, true })
+end
+
 -- The client against fake instances: two ROUTERs of the test process.
 local gc = t.group('broker_ha_client')
 
