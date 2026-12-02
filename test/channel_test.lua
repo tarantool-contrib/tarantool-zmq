@@ -746,28 +746,13 @@ end
 -- The broker of a channel ends once it is closed and drained, with its
 -- sockets; the private context stays.
 g.test_broker_ends = function(cg)
-    -- The base: the private context made, and one drained channel left
-    -- in this state (the newest: a state forgets drained channels when it
-    -- opens a new name), as at the end.
-    -- The ctl socket of a broker that ended is freed once the consumers
-    -- have processed the end of their pipes from it, which a call into
-    -- their socket does (a get here).
-    ---@param name string
-    ---@return zmq.Channel
-    local function drained(name)
-        local _, ch = close_and_drain(name)
-        assert_freed(name)
-        for _ = 1, 5 do
-            t.assert_equals(code_of(ch:get(0)), errno.EPIPE)
-            fiber.sleep(0.01)
-        end
-        collectgarbage()
-        collectgarbage()
-        return ch
-    end
+    -- The base: the private context made, as at the end.
     for i = 1, 2 do
-        drained(new_name(cg, 'warm' .. i))
+        close_and_drain(new_name(cg, 'warm' .. i))
+        assert_freed(cg.names[#cg.names])
     end
+    collectgarbage()
+    collectgarbage()
     -- A broker unlinks its channel right before its thread ends.
     fiber.sleep(0.05)
     local base = helper.os_resources()
@@ -805,16 +790,83 @@ g.test_broker_ends = function(cg)
             t.assert_equals(brokers(), base_brokers)
         end)
     end
-    -- 50 channels later, their sockets and pipes are gone. Some sockets
-    -- of the last ones may still be ending (a zmq socket closes once its
-    -- peers have processed the end of their pipes): a few, not per channel.
-    local last = drained(new_name(cg, 'last'))
+    -- 50 channels later, their sockets and pipes are gone, with no new
+    -- channel opened to sweep them. A zmq socket closes once its peers
+    -- have processed the end of their pipes: a few may still be ending.
     t.helpers.retrying({ timeout = 5 }, function()
-        last:get(0)
+        collectgarbage()
         local now = helper.os_resources() --[[@as {threads: integer, fds: integer}]]
         t.assert_le(now.threads, base.threads, 'threads')
         t.assert_le(now.fds, base.fds + 2, 'fds')
     end)
+end
+
+-- A state lets a closed and drained channel go, its sockets and its
+-- reference, once it has nothing more of it to get: when a get sees the
+-- end, or when the last handle is collected (also before the drain),
+-- with no other channel opened.
+g.test_drained_freed_without_open = function(cg)
+    close_and_drain(new_name(cg, 'warm'))
+    assert_freed(cg.names[#cg.names])
+    collectgarbage()
+    collectgarbage()
+    fiber.sleep(0.05)
+    local base = helper.os_resources()
+    if base == nil then
+        t.skip('no /proc')
+    end
+    ---@cast base {threads: integer, fds: integer}
+    local modes = { 'queue', 'broadcast', 'latest' }
+    ---@param keep boolean
+    ---@return string[]
+    ---@return zmq.Channel[]
+    local function batch(keep)
+        local names, kept = {}, {}
+        for i = 1, 30 do
+            local name = new_name(cg, 'free' .. i)
+            local ch = assert(zmq.channel(name, { mode = modes[i % 3 + 1] }))
+            assert(ch:subscribe(1))
+            assert(ch:put('x'))
+            t.assert_equals(ch:get(1), 'x')
+            t.assert_equals(code_of(ch:get(0)), errno.ETIMEDOUT)
+            ch:close()
+            names[i] = name
+            if keep then
+                kept[i] = ch
+            end
+        end
+        return names, kept
+    end
+    local function settled()
+        t.helpers.retrying({ timeout = 5 }, function()
+            collectgarbage()
+            collectgarbage()
+            local now = helper.os_resources() --[[@as {threads: integer, fds: integer}]]
+            t.assert_le(now.fds, base.fds + 2, 'fds')
+        end)
+    end
+    -- Handles dropped: collected after the drain or before it.
+    local names = batch(false)
+    for _, name in ipairs(names) do
+        assert_freed(name)
+    end
+    settled()
+    -- Handles kept: a get sees the end.
+    local kept
+    names, kept = batch(true)
+    for i, ch in ipairs(kept) do
+        t.assert_equals(code_of(ch:get(1)), errno.EPIPE)
+        assert_freed(names[i])
+    end
+    settled()
+    -- Released: the old handles see the end, and the name is free.
+    for _, ch in ipairs(kept) do
+        t.assert(ch:is_closed())
+        t.assert_equals(code_of(ch:get(0)), errno.EPIPE)
+        t.assert_error_msg_contains('channel is closed', ch.put, ch, 1)
+    end
+    local again = assert(zmq.channel(names[1]))
+    t.assert_not(again:is_closed())
 end
 
 -- Channels closed before a state gets from them: their brokers end at

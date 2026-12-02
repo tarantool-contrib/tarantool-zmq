@@ -471,7 +471,9 @@ gets the old one from `zmq.channel(name)` until they are got.
 
 A thread has one set of sockets of a channel, shared by its handles and
 fibers and made on first use; they live as long as the channel, so a
-handle that is garbage-collected loses nothing. Every frame carries a kind
+handle that is garbage-collected loses nothing. The thread lets them go
+once the channel is closed and drained and it has nothing more of it to
+get: when a `get()` sees the end, or once its handles are collected. Every frame carries a kind
 byte (a value, or the welcome of a subscription, or a tick of `latest`).
 
 ## Changes from 0.1

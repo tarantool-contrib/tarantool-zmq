@@ -11,7 +11,9 @@
 -- fibers and made on first use: a PUSH for put (queue, broadcast: latest
 -- puts into the channel itself), a PULL (queue) or a SUB (broadcast,
 -- latest) for get. The state keeps them while the channel
--- lives: a handle that is collected loses nothing.
+-- lives: a handle that is collected loses nothing. It lets them go once
+-- the channel is closed and drained and it has nothing more of it to get:
+-- when a get sees the end, or once no handle is left (see watch()).
 --
 -- close() is Go-style: it closes the channel for sending, in every state;
 -- what was put before is still got, then get() fails with EPIPE. A channel
@@ -144,6 +146,7 @@ end
 ---@field pending string[] values received while waiting for the welcome
 ---@field phead integer the first of pending
 ---@field ptail integer the last of pending
+---@field handles integer the handles of it not collected yet
 
 -- The private context of the channels, for this state (lib.chan_context).
 ---@type userdata?
@@ -153,6 +156,11 @@ local ctx_ud
 -- as the channel, whatever the handles.
 ---@type table<string, zmq.ChannelLocal>
 local locals = {}
+
+-- The channels of this state with no handle left: let go once drained,
+-- looked at on every cycle of the garbage collector (watch()).
+---@type table<zmq.ChannelLocal, true>
+local orphans = {}
 
 ---A socket of the private context, with options set and connected to
 ---endpoints of the broker (lib.chan_connect: EPIPE once it is drained).
@@ -261,14 +269,87 @@ local function has_rest(att)
     return ev ~= nil and bit.band(ev --[[@as integer]], POLLIN) ~= 0
 end
 
----Forget the channels of this state that are drained and have nothing more
----to get here: their sockets go with their last handle.
-local function sweep()
-    for name, att in pairs(locals) do
-        if is_drained(att) and not has_rest(att) then
-            locals[name] = nil
-        end
+---Let a channel go in this state: close its sockets (the fibers waiting
+---on them see the end) and release the reference. Its handles see the
+---channel closed and drained.
+---@param att zmq.ChannelLocal
+local function release(att)
+    if locals[att.name] == att then
+        locals[att.name] = nil
     end
+    orphans[att] = nil
+    local push, rsock = att.push, att.rsock
+    att.push, att.rsock = nil, nil
+    if push ~= nil and not lib.is_closed(push) then
+        lib.close(push, 0)
+    end
+    if rsock ~= nil and not lib.is_closed(rsock) then
+        lib.close(rsock, 0)
+    end
+    lib.chan_release(att.ud)
+end
+
+---Let a channel go if it is drained and has nothing more to get here.
+---@param att zmq.ChannelLocal
+local function release_if_done(att)
+    if is_drained(att) and not has_rest(att) then
+        release(att)
+    end
+end
+
+---Let go the channels of this state that are drained and have nothing more
+---to get here.
+local function sweep()
+    for _, att in pairs(locals) do
+        release_if_done(att)
+    end
+end
+
+-- A finalizer runs on the next cycle of the garbage collector.
+---@type boolean
+local watching = false
+
+---Look at the channels with no handle left on every cycle of the garbage
+---collector while there are any: a state that drops its handles and does
+---nothing more with channels lets them go once they are drained (but
+---keeps what it has to get, until a zmq.channel() of the name gets it).
+local function watch()
+    if watching then
+        return
+    end
+    watching = true
+    ffi.gc(ffi.new('char[1]'), function()
+        watching = false
+        for att in pairs(orphans) do
+            release_if_done(att)
+        end
+        if next(orphans) ~= nil then
+            watch()
+        end
+    end)
+end
+
+---The finalizer of a handle.
+---@param att zmq.ChannelLocal
+local function handle_gone(att)
+    att.handles = att.handles - 1
+    if att.handles == 0 and locals[att.name] == att then
+        orphans[att] = true
+        watch()
+    end
+end
+
+---The end of a closed and drained channel, seen by a get: this state lets
+---it go if it has nothing more to get.
+---@param att zmq.ChannelLocal
+---@param op string
+---@return nil
+---@return zmq.Error err
+local function ended(att, op)
+    if not has_rest(att) then
+        release(att)
+    end
+    return drained_error(op)
 end
 
 -- }}}
@@ -278,6 +359,7 @@ end
 ---A handle of a channel; any number of them, in any thread.
 ---@class zmq.Channel
 ---@field package [1] zmq.ChannelLocal
+---@field package [2] ffi.cdata* its finalizer counts the handles
 ---@field name string
 ---@field mode zmq.ChannelMode
 ---@field size integer
@@ -491,7 +573,7 @@ local function pump(att, deadline, size, subscribing, op)
         elseif n < 0 then
             local code = -n
             if code == ENOTSOCK and is_drained(att) then
-                return drained_error(op)
+                return ended(att, op)
             end
             if code ~= EAGAIN then
                 return fail(op, code)
@@ -503,14 +585,14 @@ local function pump(att, deadline, size, subscribing, op)
                     -- The others of this state waiting here may have
                     -- lost the wake-up of ctl to these recvs.
                     lib.chan_wake(s)
-                    return drained_error(op)
+                    return ended(att, op)
                 end
             else
                 local ok, wcode = lib.chan_wait(s, att.ud, deadline, POLLIN,
                     backoff, true, DRAINED)
                 if not ok then
                     if wcode == ENOTSOCK and is_drained(att) then
-                        return drained_error(op)
+                        return ended(att, op)
                     end
                     return fail(op, wcode)
                 end
@@ -530,12 +612,12 @@ end
 local function get_slow(att, timeout, size)
     if att.rsock == nil then
         if is_drained(att) then
-            return drained_error('channel:get')
+            return ended(att, 'channel:get')
         end
         local s, code = make_rsock(att)
         if s == nil then
             if code == EPIPE then
-                return drained_error('channel:get')
+                return ended(att, 'channel:get')
             end
             return fail('channel:get', code)
         end
@@ -581,7 +663,7 @@ local function get_latest(att, timeout)
             local code = -tonumber(size) --[[@as integer]]
             if code ~= EAGAIN then
                 if code == ENOTSOCK and is_drained(att) then
-                    return drained_error(op)
+                    return ended(att, op)
                 end
                 return fail(op, code)
             end
@@ -596,7 +678,7 @@ local function get_latest(att, timeout)
             if s ~= nil then
                 lib.chan_wake(s)
             end
-            return drained_error(op)
+            return ended(att, op)
         end
         local ok, wcode = lib.chan_wait(s, att.ud, deadline, POLLIN, backoff,
             true, DRAINED)
@@ -655,12 +737,12 @@ function Channel:subscribe(timeout)
     end
     if att.rsock == nil then
         if is_drained(att) then
-            return drained_error('channel:subscribe')
+            return ended(att, 'channel:subscribe')
         end
         local s, code = make_rsock(att)
         if s == nil then
             if code == EPIPE then
-                return drained_error('channel:subscribe')
+                return ended(att, 'channel:subscribe')
             end
             return fail('channel:subscribe', code --[[@as integer?]])
         end
@@ -756,7 +838,7 @@ local function channel(name, opts)
     check_options(opts)
     local att = locals[name]
     if att ~= nil and is_drained(att) and not has_rest(att) then
-        locals[name] = nil
+        release(att)
         att = nil
     end
     if att == nil then
@@ -785,13 +867,19 @@ local function channel(name, opts)
             pending = {},
             phead = 1,
             ptail = 0,
+            handles = 0,
         }
         locals[name] = att
     else
         check_same(att, opts)
     end
-    return setmetatable({ att, name = name, mode = att.mode, size = att.size,
-        codec = att.codec }, channel_mt) --[[@as zmq.Channel]]
+    att.handles = att.handles + 1
+    orphans[att] = nil
+    local owner = att --[[@as zmq.ChannelLocal]]
+    -- Its finalizer counts the handles of att.
+    local gc = ffi.gc(ffi.new('char[1]'), function() handle_gone(owner) end)
+    return setmetatable({ att, gc, name = name, mode = att.mode,
+        size = att.size, codec = att.codec }, channel_mt) --[[@as zmq.Channel]]
 end
 
 return {
