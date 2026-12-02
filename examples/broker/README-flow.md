@@ -104,6 +104,15 @@ of the subscription: the refusal that ended it.
   a consumer only when that consumer has room for it. `consumer:ack()`
   (COMMIT or ACK) and `consumer:done()` finish a message; the inbox grants
   the credits back every `batch` of them.
+* **One claim at a time, valid when pushed.** A queue subscription holds at
+  most one delivery it claimed and has not handed over: when the hand-over
+  has to be tried again (the HWM full), it keeps that claim and claims
+  nothing more until the claim is pushed, over, or given back. Right before
+  each hand-over it reads the row again (as written to the WAL): still
+  taken under that token, its deadline not passed. A claim that is over (a
+  TAKE that outlasted the visibility timeout) is not pushed, and expiry
+  makes the message ready again. A claim of a subscription that ends is
+  given back at once.
 * **A slow consumer does not slow the others.** Every subscription has a
   fiber of its own and the credits of its own session: one at its window
   waits alone, while the others of the same queue or partition go on (the
@@ -146,7 +155,8 @@ of the subscription: the refusal that ended it.
   ended) ends it; so does the end of the session for any reason, the lease
   among them: a consumer at its window gets no push that could fail, so a
   consumer that vanishes without a BYE is seen by `flow.lease` (10 s by
-  default). Its queue deliveries come back after their visibility timeout.
+  default). Its queue deliveries come back after their visibility timeout;
+  a claim it never got is given back at once.
 * **The fibers survive a reopen.** A keeper fiber takes the flow socket
   from `zmq.role` anew, and makes a new credit flow on a reopened socket;
   the old one ends every session and so every subscription, and the

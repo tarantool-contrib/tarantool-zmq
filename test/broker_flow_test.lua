@@ -732,6 +732,61 @@ g.test_session_replaced_during_take = function(cg)
     again:close()
 end
 
+-- A claim that its visibility timeout has passed by the time it could be
+-- pushed (its TAKE held at the commit longer than that) is not pushed: its
+-- token is no longer the delivery. The message comes again, as a new
+-- delivery whose ACK holds.
+g.test_expired_claim_not_pushed = function(cg)
+    local q = unique('q')
+    cg.server:exec(function(name, cfg)
+        cfg.queues = { [name] = { visibility_timeout = 0.2 } }
+        require('queue').apply(cfg)
+        rawset(_G --[[@as table]], 'flow_slow_take', 1)
+        require('queue').test_hooks.before_commit = function(op, reply)
+            if op == 'TAKE' and reply.msg_id ~= nil and
+                rawget(_G --[[@as table]], 'flow_slow_take') > 0 then
+                rawset(_G --[[@as table]], 'flow_slow_take', 0)
+                package.loaded.fiber.sleep(0.3)
+            end
+        end
+    end, { q, QUEUE_CFG })
+    local c = new_client(cg)
+    assert(c:request('PUT', q, unique('p'), 1, 'late'))
+    local cons = new_consumer(cg, { window = 10 })
+    assert(cons:consume(q))
+    local m = assert(cons:recv(5))
+    t.assert_equals(m.attempt, 2, 'the claim past its deadline was pushed')
+    t.assert_equals({ cons:ack(m) }, { true })
+end
+
+-- While the hand-over of a claim keeps failing (a full HWM), the
+-- subscription keeps that one claim and claims nothing more; once the
+-- hand-over goes, every message comes, each at its first attempt.
+g.test_one_pending_claim = function(cg)
+    local q, p = unique('q'), unique('p')
+    local c = new_client(cg)
+    for i = 1, 5 do
+        assert(c:request('PUT', q, p, i, 'm' .. i))
+    end
+    fail_handoffs(cg)
+    local cons = new_consumer(cg, { window = 10 })
+    assert(cons:consume(q))
+    t.helpers.retrying({ timeout = 5 }, function() t.assert_ge(failed_handoffs(cg), 5) end)
+    local taken = cg.server:exec(function(name)
+        local n = 0
+        for _, row in box.space.broker_queue.index.take:pairs({ name, 'taken' }, { iterator = 'EQ' }) do
+            n = n + 1
+            assert(row)
+        end
+        return n
+    end, { q })
+    t.assert_equals(taken, 1)
+    cg.server:exec(function() rawset(_G --[[@as table]], 'flow_fail', false) end)
+    for _, m in ipairs(receive(cons, 5, 5)) do
+        t.assert_equals(m.attempt, 1)
+    end
+end
+
 -- The fibers survive a reopen of the flow socket: the consumer's session
 -- ends with the old socket, and it subscribes again on its new one.
 g.test_socket_reopen = function(cg)

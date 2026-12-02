@@ -92,6 +92,7 @@ local TRIGGER = 'broker.flow' -- the name of the triggers of this module
 ---@field dirty boolean its source changed since it last read it
 ---@field ended? string why it ended
 ---@field final? table the END frame to push: nothing else is pushed then
+---@field claim? {msg_id: integer, token: string, payload: string, attempt: integer} queue: the delivery claimed and not pushed yet, one at most
 ---@field backoff? number seconds to wait after the next hand-over to try again
 ---@field pushed integer messages pushed
 
@@ -461,6 +462,18 @@ local function release_claim(token)
     end
 end
 
+---Whether the delivery `token` is still a claim to push: its row, as
+---written to the WAL, is taken under that token and its deadline has not
+---passed.
+---@param token string
+---@return boolean
+local function claim_valid(token)
+    return read_confirmed(function()
+        local t = box.space.broker_queue.index.token:get({ token })
+        return t ~= nil and t.state == 'taken' and t.token == token and t.at > fiber.time()
+    end)
+end
+
 ---Hand `value` over to libzmq for the session of `sub`, without waiting
 ---for anything: flow:send() with a timeout of 0 waits neither for a
 ---credit nor for room in the HWM of the peer, so nothing yields between
@@ -601,41 +614,56 @@ local function queue_turn(sub)
         finish(sub, failure('BAD_REQUEST', 'the queues are not served'))
         return
     end
-    sub.dirty = false
-    local reply = queue.handle({ 0, 'TAKE', sub.queue }, sub.meta)
-    if reply == nil then
-        wait_source(sub) -- a test hook dropped it
-        return
-    elseif not reply.ok then
-        if FINAL[reply.code] then
-            finish(sub, reply)
-        else
-            log.warn('broker.flow: TAKE of subscription %d: %s', sub.id, tostring(reply.message))
+    local claim = sub.claim
+    if claim == nil then
+        sub.dirty = false
+        local reply = queue.handle({ 0, 'TAKE', sub.queue }, sub.meta)
+        if reply == nil then
+            wait_source(sub) -- a test hook dropped it
+            return
+        elseif not reply.ok then
+            if FINAL[reply.code] then
+                finish(sub, reply)
+            else
+                log.warn('broker.flow: TAKE of subscription %d: %s', sub.id,
+                    tostring(reply.message))
+                wait_source(sub)
+            end
+            return
+        elseif reply.msg_id == nil then
             wait_source(sub)
+            return
         end
-        return
-    elseif reply.msg_id == nil then
-        wait_source(sub)
-        return
+        claim = { msg_id = reply.msg_id, token = reply.token, payload = reply.payload,
+            attempt = reply.attempt }
+        sub.claim = claim
     end
-    -- The TAKE yielded for its commit: the subscription and its session
-    -- may be gone, and the rights are checked again, with no yield from
-    -- here to the hand-over to libzmq. A delivery not pushed for either
-    -- is given back at once; one not sent comes back after its
-    -- visibility timeout.
+    -- The TAKE yielded for its commit, a hand-over tried before waited:
+    -- the subscription and its session may be gone, the claim may be over,
+    -- and the rights are checked again, with no yield from here to the
+    -- hand-over to libzmq. A claim not pushed for the first or the last is
+    -- given back at once; one that is over is left to expiry; one whose
+    -- hand-over is to be tried again is kept, and nothing more is claimed
+    -- meanwhile.
     if not owns(sub) then
-        release_claim(reply.token)
-        end_sub(sub, 'stale')
+        end_sub(sub, 'stale') -- sub_loop gives the claim back
+        return
+    elseif not claim_valid(claim.token) then
+        sub.claim = nil
         return
     end
     local forbidden = authorize(sub)
     if forbidden ~= nil then
-        release_claim(reply.token)
+        sub.claim = nil
+        release_claim(claim.token)
         finish(sub, forbidden)
         return
     end
-    if handoff(sub, { sub = sub.id, queue = sub.queue, msg_id = reply.msg_id,
-            token = reply.token, payload = reply.payload, attempt = reply.attempt }) == 'retry' then
+    local res = handoff(sub, { sub = sub.id, queue = sub.queue, msg_id = claim.msg_id,
+        token = claim.token, payload = claim.payload, attempt = claim.attempt })
+    if res == 'sent' then
+        sub.claim = nil
+    elseif res == 'retry' then
         handoff_wait(sub)
     end
 end
@@ -666,6 +694,12 @@ local function sub_loop(sub)
                 wait_source(sub)
             end
         end
+    end
+    -- A claim never handed over: ready again at once.
+    local claim = sub.claim
+    if claim ~= nil then
+        sub.claim = nil
+        release_claim(claim.token)
     end
 end
 
