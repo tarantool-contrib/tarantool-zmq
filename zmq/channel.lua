@@ -8,8 +8,9 @@
 --
 -- Channels of one name are one channel in every Lua state of the process.
 -- A state has one set of sockets of a channel, shared by its handles and
--- fibers and made on first use: a PUSH for put, a PULL (queue) or a SUB
--- (broadcast, latest) for get. The state keeps them while the channel
+-- fibers and made on first use: a PUSH for put (queue, broadcast: latest
+-- puts into the channel itself), a PULL (queue) or a SUB (broadcast,
+-- latest) for get. The state keeps them while the channel
 -- lives: a handle that is collected loses nothing.
 --
 -- close() is Go-style: it closes the channel for sending, in every state;
@@ -137,7 +138,7 @@ end
 ---@field raw boolean
 ---@field latest boolean
 ---@field seen integer latest: the version of the value got last here
----@field push userdata? the PUSH of put, once made
+---@field push userdata? the PUSH of put, once made (not with latest)
 ---@field rsock userdata? the PULL or SUB of get, once made
 ---@field subscribed boolean the SUB has had the welcome of the broker
 ---@field pending string[] values received while waiting for the welcome
@@ -193,13 +194,12 @@ local function new_socket(att, stype, settings, endpoints)
     return s
 end
 
----The PUSH of put, made on first use. latest has no HWM: put never waits,
----the broker reads it whole at once and keeps the newest value.
+---The PUSH of put (queue, broadcast), made on first use.
 ---@param att zmq.ChannelLocal
 ---@return userdata|nil socket
 ---@return integer? code
 local function make_push(att)
-    local settings = { 'sndhwm', att.latest and 0 or att.size }
+    local settings = { 'sndhwm', att.size }
     local s, code = new_socket(att, 'push', settings, { 'in' })
     if s == nil then
         return nil, code --[[@as integer?]]
@@ -420,6 +420,16 @@ function Channel:put(value, timeout)
         data = value
     else
         data = mp_encode(value)
+    end
+    if att.latest then
+        -- Into the channel itself, over the value before: never waits.
+        local code = F.put(att.ud, nil, data, #data)
+        if code == 0 then
+            return true
+        elseif code == EPIPE then
+            error('zmq: channel is closed', 2)
+        end
+        return fail('channel:put', code)
     end
     local push = att.push
     if push == nil then

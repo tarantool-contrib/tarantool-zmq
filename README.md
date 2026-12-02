@@ -452,10 +452,12 @@ Modes:
   values that come meanwhile (PUB semantics: the slowest never holds up the
   others). `put()` waits only while the broker thread is behind.
 * `latest`: a thread gets the newest value it has not got yet, and waits
-  for a new one otherwise; values in between are skipped. A thread that
-  subscribes gets the newest value at once. `put()` never waits; `size` is
-  ignored. The broker keeps the newest value itself (not a conflating zmq
-  pipe: see Known issues).
+  for a new one otherwise; values in between are skipped. A `get()` that
+  starts after a `put()` returned gets that value or a newer one. A thread
+  that subscribes gets the newest value at once. `put()` never waits and
+  writes over the value before: the channel holds one value, whatever the
+  producers do; `size` is ignored. The broker thread only wakes the
+  getters (the value is not in a conflating zmq pipe: see Known issues).
 
 Closing is Go-style. `close()` in any thread closes the channel for
 sending: a `put()` that returned `true` is delivered (to a queue consumer,

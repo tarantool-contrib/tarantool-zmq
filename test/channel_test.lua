@@ -563,14 +563,15 @@ local function rss_kib()
     return tonumber(text:match('VmRSS:%s*(%d+)')) --[[@as integer?]]
 end
 
--- latest has no HWM on the producers: the broker reads them whole and
--- keeps the newest only, so fast producers do not pile up values; while
--- the broker is held up, puts still never wait, and the newest is right.
+-- latest keeps one value: a put overwrites it, so fast producers do not
+-- pile up values, also while the broker is held up; puts never wait.
 g.test_latest_producers_bounded = function(cg)
     local name = new_name(cg, 'latest-fast')
     local ch = assert(zmq.channel(name, { mode = 'latest', codec = 'raw' }))
     assert(ch:subscribe(2))
     local pad = string.rep('x', 4096)
+    -- Not under ASan: its quarantine keeps freed memory from reuse.
+    local sanitized = (os.getenv('LD_PRELOAD') or ''):find('asan', 1, true)
     local rss = rss_kib()
     -- 4 fibers x 20000 values of 4 KiB: 320 MiB put in all.
     local last
@@ -590,24 +591,42 @@ g.test_latest_producers_bounded = function(cg)
     for _ = 1, 4 do
         t.assert(done:get(30))
     end
-    t.helpers.retrying({ timeout = 5 }, function()
-        t.assert_equals(ch:get(1), last .. pad)
-    end)
-    -- Not under ASan: its quarantine keeps freed memory from reuse.
-    local sanitized = (os.getenv('LD_PRELOAD') or ''):find('asan', 1, true)
+    t.assert_equals(ch:get(1), last .. pad)
     if rss ~= nil and not sanitized then
         local grown = rss_kib() - rss
         t.assert_lt(grown, 64 * 1024, 'RSS grew by ' .. grown .. ' KiB')
     end
-    -- The broker held up: the puts go on, the newest comes once it runs.
-    t.assert(lib.chan_test_delay(name, 0.3))
+    -- The broker held up: the puts go on, and the values put meanwhile
+    -- are not kept (8000 of 4 KiB, the same string: 32 MiB if they were).
+    t.assert(lib.chan_test_delay(name, 1))
     fiber.sleep(0.01)
+    collectgarbage()
+    rss = rss_kib()
     local start = clock.monotonic()
-    for i = 1, 1000 do
-        assert(ch:put('late:' .. i, 0))
+    for _ = 1, 8000 do
+        assert(ch:put(pad, 0))
     end
-    t.assert_lt(clock.monotonic() - start, 0.25, 'put waited for the broker')
-    t.assert_equals(ch:get(2), 'late:1000')
+    t.assert_lt(clock.monotonic() - start, 0.5, 'put waited for the broker')
+    if rss ~= nil and not sanitized then
+        local grown = rss_kib() - rss
+        t.assert_lt(grown, 8 * 1024, 'RSS grew by ' .. grown .. ' KiB')
+    end
+    t.assert_equals(ch:get(2), pad)
+end
+
+-- A get that starts after a put returned gets that value or a newer one,
+-- whatever the broker does meanwhile.
+g.test_latest_get_sees_the_last_put = function(cg)
+    local name = new_name(cg, 'latest-seen')
+    local ch = assert(zmq.channel(name, { mode = 'latest' }))
+    assert(ch:put('old'))
+    t.assert_equals(ch:get(1), 'old')
+    for i = 1, 3 do
+        t.assert(lib.chan_test_delay(name, 0.5))
+        fiber.sleep(0.01)
+        assert(ch:put('new' .. i))
+        t.assert_equals(ch:get(0), 'new' .. i)
+    end
 end
 
 g.test_subscribe = function(cg)

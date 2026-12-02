@@ -6,8 +6,8 @@
  * A channel is a broker thread over three sockets of a private context
  * (anonymous, for the life of the process, no I/O thread: inproc only),
  * bound to endpoints of its own id, never reused:
- *  - front, a PULL: every producer (a PUSH of each state that puts) sends
- *    to it;
+ *  - front, a PULL: every producer (a PUSH of each state that puts, queue
+ *    and broadcast) sends to it;
  *  - back, a PUSH (queue) or an XPUB (broadcast, latest): the consumers (a
  *    PULL, or a SUB, of each state that gets) connect to it;
  *  - ctl, which sends nothing: every consumer connects to it too, and its
@@ -16,28 +16,31 @@
  * KIND_WELCOME, the welcome message of the XPUB: a consumer that has one is
  * subscribed, or KIND_TICK (latest).
  *
- * latest keeps no value in a pipe: the broker reads its front as fast as
- * values come, keeps the newest in zchan.lv with a version, and sends a
- * tick to the XPUB after each new one; a consumer takes the value when its
- * version is newer than the one its state took last (lchan_latest), and
- * waits for a tick otherwise (one it drained before it looked, or one
- * after: no wake-up is lost; a tick an XPUB drops for a full pipe has one
- * pending before it). It is also the last-value cache: a new subscriber
- * takes the value at once. Not ZMQ_CONFLATE: in libzmq 4.3.5 a conflating
- * inproc pipe can hide its newest value until the next write
- * (dbuffer_t::write() moves it to the readable slot only if its try_lock()
- * does not meet the reader; a C repro with a conflating PUSH racing a PULL
- * saw the last of 20000 values unreadable in 6 of 200 rounds), and the
- * close of a writer replaces the unread value by the delimiter. The
- * producers of latest have no HWM (put never waits): the broker reads
- * them whole at once and drops all but the newest.
+ * latest keeps no value in a pipe: a put writes its value into zchan.lv
+ * itself, over the one before, with a new version, and sets
+ * zchan.tick_pending, poking the broker if it was not set; the broker
+ * clears the flag and sends a tick to the XPUB (one for any number of
+ * puts). A consumer takes the value when its version is newer than the
+ * one its state took last (lchan_latest), and waits for a tick otherwise
+ * (one it drained before it looked, or one after: no wake-up is lost; a
+ * tick an XPUB drops for a full pipe has one pending before it). So a get
+ * that starts after a put returned sees that value or a newer one, and
+ * the memory is one value whatever the producers do. It is also the
+ * last-value cache: a new subscriber takes the value at once. Not
+ * ZMQ_CONFLATE: in libzmq 4.3.5 a conflating inproc pipe can hide its
+ * newest value until the next write (dbuffer_t::write() moves it to the
+ * readable slot only if its try_lock() does not meet the reader; a C
+ * repro with a conflating PUSH racing a PULL saw the last of 20000 values
+ * unreadable in 6 of 200 rounds), and the close of a writer replaces the
+ * unread value by the delimiter.
  *
  * Closing (Go-style): ch:close() in any state sets CHAN_CLOSED and wakes
  * the broker. A put checks the flag with its zchan_local.active set, from
- * before the check to after its send: once the broker has seen the flag
- * and no active put (under chan_mutex), no state sends to the front any
- * more, and what was sent is visible to a recv of the front (the send
- * flushed it, and its command, before active went 0). So the front is
+ * before the check to after its send (or its write of zchan.lv): once the
+ * broker has seen the flag and no active put (under chan_mutex), no state
+ * sends to the front (or writes the value) any more, and what was sent is
+ * visible to a recv of the front (the send flushed it, and its command,
+ * before active went 0). So the front is
  * drained once a recv of it fails after that, and the broker reads it
  * whole from the close on (it is finite then): the producers waiting in
  * put on a full pipe wake up (the reads send them activate_write) and
@@ -118,6 +121,8 @@ struct zchan {
 	pthread_mutex_t lv_mutex;
 	zmq_msg_t lv;
 	uint64_t lv_version;
+	/** Atomic, latest: a value is put that the broker has sent no tick for. */
+	int tick_pending;
 	/** Atomic: ms the broker sleeps before its next turn (tests). */
 	int test_delay_ms;
 	/**
@@ -348,53 +353,24 @@ take_front(struct zchan *ch, struct mqueue *q, bool closing, bool *progress)
 }
 
 /**
- * latest: read the front, all of it, and publish the newest value read
- * with a tick. As take_front().
+ * latest: a tick to the XPUB if a value was put since the last one: 0 when
+ * it sent one (or the XPUB dropped it), 1 when there was none to send, -1
+ * and errno on a failure.
  */
 static int
 take_latest(struct zchan *ch, bool *progress)
 {
-	zmq_msg_t newest;
-	zmq_msg_init(&newest);
-	bool got = false;
-	int rc = 0;
-	for (int n = 0; n < CHAN_BURST; n++) {
-		zmq_msg_t m;
-		zmq_msg_init(&m);
-		int r;
-		RETRY_EINTR(r, zmq_msg_recv(&m, ch->front, ZMQ_DONTWAIT));
-		if (r < 0) {
-			int err = zmq_errno();
-			zmq_msg_close(&m);
-			if (err == EAGAIN) {
-				rc = 1;
-			} else {
-				errno = err;
-				rc = -1;
-			}
-			break;
-		}
-		zmq_msg_move(&newest, &m);
-		zmq_msg_close(&m);
-		got = true;
+	if (__atomic_exchange_n(&ch->tick_pending, 0, __ATOMIC_SEQ_CST) == 0)
+		return 1;
+	char tick = KIND_TICK;
+	int rc;
+	RETRY_EINTR(rc, zmq_send(ch->back, &tick, 1, ZMQ_DONTWAIT));
+	if (rc < 0 && zmq_errno() != EAGAIN) {
+		errno = zmq_errno();
+		return -1;
 	}
-	if (got) {
-		pthread_mutex_lock(&ch->lv_mutex);
-		zmq_msg_move(&ch->lv, &newest);
-		ch->lv_version++;
-		pthread_mutex_unlock(&ch->lv_mutex);
-		/* After the value: a consumer that drained ticks sees it. */
-		char tick = KIND_TICK;
-		int r;
-		RETRY_EINTR(r, zmq_send(ch->back, &tick, 1, ZMQ_DONTWAIT));
-		if (r < 0 && zmq_errno() != EAGAIN && rc >= 0) {
-			errno = zmq_errno();
-			rc = -1;
-		}
-		*progress = true;
-	}
-	zmq_msg_close(&newest);
-	return rc;
+	*progress = true;
+	return 0;
 }
 
 /** Send what the broker holds to the back while it takes it: 0 or -1. */
@@ -495,8 +471,8 @@ broker_loop(struct zchan *ch, struct mqueue *q, const char **op)
 			{ NULL, ch->wake_pipe[0], ZMQ_POLLIN, 0 },
 		};
 		int n = 1;
-		if (!final && (closing || q->len == 0 ||
-			       ch->mode == CHAN_LATEST)) {
+		if (!final && ch->mode != CHAN_LATEST &&
+		    (closing || q->len == 0)) {
 			items[n].socket = ch->front;
 			items[n].events = ZMQ_POLLIN;
 			n++;
@@ -1061,10 +1037,53 @@ lchan_tostring(lua_State *L)
 }
 
 /**
+ * put of latest: write the frame of the value over the newest one, and
+ * have the broker tick (see the top of the file). 0, the errno, or EPIPE
+ * once the channel is closed.
+ */
+static int
+latest_put(struct zchan_local *l, struct zchan *ch, const char *data,
+	   size_t len)
+{
+	zmq_msg_t m;
+	if (zmq_msg_init_size(&m, len + 1) != 0)
+		return zmq_errno();
+	char *p = zmq_msg_data(&m);
+	p[0] = KIND_DATA;
+	memcpy(p + 1, data, len);
+	zmq_msg_t old;
+	zmq_msg_init(&old);
+	int err = 0;
+	__atomic_store_n(&l->active, 1, __ATOMIC_SEQ_CST);
+	if ((__atomic_load_n(&ch->state, __ATOMIC_SEQ_CST) &
+	     CHAN_CLOSED) != 0) {
+		err = EPIPE;
+	} else {
+		pthread_mutex_lock(&ch->lv_mutex);
+		zmq_msg_move(&old, &ch->lv);
+		zmq_msg_move(&ch->lv, &m);
+		ch->lv_version++;
+		pthread_mutex_unlock(&ch->lv_mutex);
+		/* After the value: the tick of the broker is for it. */
+		if (__atomic_exchange_n(&ch->tick_pending, 1,
+					__ATOMIC_SEQ_CST) == 0)
+			chan_poke(ch);
+	}
+	__atomic_store_n(&l->active, 0, __ATOMIC_SEQ_CST);
+	if ((__atomic_load_n(&ch->state, __ATOMIC_SEQ_CST) & CHAN_CLOSED) != 0)
+		chan_poke(ch);
+	/* Out of the lock: the old value may be big to free. */
+	zmq_msg_close(&old);
+	zmq_msg_close(&m);
+	return err;
+}
+
+/**
  * The fast path of put, called through the FFI: send the frame of a value
  * (KIND_DATA, then @a data) through the PUSH @a z of the state, not
  * waiting: 0, the errno (EAGAIN: full), or EPIPE once the channel is
- * closed. Never yields.
+ * closed. Never yields. latest has no PUSH (@a z is NULL): see
+ * latest_put().
  */
 int
 tntzmq_chan_put(void *local, struct zsock *z, const char *data, size_t len)
@@ -1073,7 +1092,9 @@ tntzmq_chan_put(void *local, struct zsock *z, const char *data, size_t len)
 	struct zchan *ch = l->ch;
 	if (ch == NULL)
 		return EPIPE;
-	if (z->s == NULL)
+	if (ch->mode == CHAN_LATEST)
+		return latest_put(l, ch, data, len);
+	if (z == NULL || z->s == NULL)
 		return ENOTSOCK;
 	__atomic_store_n(&l->active, 1, __ATOMIC_SEQ_CST);
 	int err;
