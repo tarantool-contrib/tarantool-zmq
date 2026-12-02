@@ -135,9 +135,13 @@ back (above), `NOT_LEADER` when the instance could not write. A leader that
 loses its quorum keeps its commits waiting (they hold their handlers and
 latches) until the quorum comes back, which confirms them, or a new leader
 takes over, whose PROMOTE confirms those it has and rolls back the rest.
-The outcome is unknown only to a client that gave up waiting (`TIMEOUT`
-with `unknown = true`) or got `NOT_LEADER` with `unknown = true`; a request
-sent again with the same ids then tells it (below).
+The outcome is unknown to a client that gets an error with
+`unknown = true`, and to it alone: `TIMEOUT` (it gave up waiting) or
+`CLOSED` (its socket closed or its context ended) after a send that
+succeeded, `NOT_LEADER` with `unknown` (above), the `INTERNAL` of a commit
+that stopped waiting for the quorum, and `PENDING`. A request sent again
+with the same ids then tells it (below), once the write is confirmed or
+rolled back.
 
 **Delivered data is confirmed data.** FETCH reads at `read-confirmed`: a
 message whose commit waits for the quorum is not returned, on the leader or
@@ -162,15 +166,18 @@ with its PROMOTE. `ha.handle()` makes it when a request comes (a request
 to an instance that is not the serving leader gets `NOT_LEADER` and is not
 handled) and again after the operation, right before it returns the reply,
 which `serve()` sends at once; nothing yields between that check and the
-return. A failed check replies `NOT_LEADER` in place of the reply,
+return. That bounds what the instance decides, not what the peer gets: the
+send, the network and the client come after the check, so a reply that
+passed it can reach the client after the leadership changed (below), or
+never. A failed check replies `NOT_LEADER` in place of the reply,
 delivery (FETCH, TAKE) and acknowledgement (PUBLISH, PUT, COMMIT, ACK...)
 alike, and the instance stops serving: a local flag, cleared also by the
 hook `ha.on_change` of zmq.role on `rw -> ro`, and set again only when the
 instance is the leader again (the hook on `ro -> rw`, or a `box.status`
-event in which it is) and its schema is ready (below). The test holds a FETCH, a COMMIT and a PUBLISH on
-the leader after their work, makes another instance the leader, checks that
-the old one is read-only with its listener still open, and releases them:
-each gets `NOT_LEADER`.
+event in which it is) and its schema is ready (below). The test holds a
+FETCH, a COMMIT and a PUBLISH on the leader after their work, makes another
+instance the leader, checks that the old one is read-only with its listener
+still open, and releases them: each gets `NOT_LEADER`.
 
 What the check cannot know: it is the instance's own view, not a lease. A
 leader cut off from the others learns of a new leader when its PROMOTE
@@ -231,12 +238,21 @@ is the normal path:
 
 * PUBLISH, PUBLISH_BATCH and PUT with the same `(producer_id, seq)`: the
   original offset or msg_id with `duplicate = true` if the first attempt
-  committed, a new one if it did not; never two. The test holds a PUBLISH
-  on the leader after its commit, changes the leader, and the client's
-  retry gets the original offset; another runs four publishers through two
-  changes of the leader and checks that every message has one offset.
-* COMMIT and SEEK to the same offset: idempotent, as in stage 1.
-* ACK with the same token: `duplicate = true` if the first one committed.
+  committed, a new one if it did not; `PENDING` while the first attempt
+  waits for its commit. Never two, within the limits of stages 1 and 2:
+  as long as the message is kept (stream retention for a PUBLISH,
+  `acked_retention` after its ACK for a PUT; a retry after that publishes
+  or puts it again), and as long as the producer does not reuse a seq for
+  another message (`SEQ_CONFLICT`). The test holds a PUBLISH on the leader
+  after its commit, changes the leader, and the client's retry gets the
+  original offset; another runs four publishers through two changes of
+  the leader and checks that every message has one offset.
+* COMMIT and SEEK to the same offset: idempotent, as in stage 1, with its
+  limit: a SEEK sent again after other COMMITs of the group (a late retry)
+  moves the cursor back again.
+* ACK with the same token: `duplicate = true` if the first one committed,
+  as long as the message is kept (`acked_retention`); after that, a retry
+  reads as `STALE_TOKEN`.
   TAKE: a message may have been claimed for no one (`NOT_LEADER` with
   `unknown`, or no reply); it comes back after its visibility timeout. The
   test holds a TAKE on the leader after its claim, changes the leader: the
