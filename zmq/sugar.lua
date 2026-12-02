@@ -34,7 +34,12 @@ local function check_socket(self, usage)
     end
 end
 
-local methods = {} --[[@as zmq.Socket]]
+-- The class annotation makes the methods below the methods of zmq.Socket
+-- for EmmyLua (a class declared again is the same class, as in
+-- zmq/init.lua and zmq/types.lua): their docs and signatures are these
+-- and nowhere else.
+---@class (partial) zmq.Socket
+local methods = {}
 
 local SEND_VALUE_USAGE = 'socket:send_value(value[, timeout | {timeout = , more = }])'
 

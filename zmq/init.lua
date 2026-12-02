@@ -440,7 +440,7 @@ end
 
 -- {{{ Socket
 
----@class zmq.Socket
+---@class (partial) zmq.Socket
 local Socket = {}
 
 socket_mt = {

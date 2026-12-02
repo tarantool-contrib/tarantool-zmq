@@ -159,7 +159,7 @@
 ---@field max_msgsz? integer
 ---@field msg_t_size? integer read-only
 
----@class zmq.Socket
+---@class (partial) zmq.Socket
 ---@field opts zmq.SocketOptions
 
 ---@class zmq.Context
