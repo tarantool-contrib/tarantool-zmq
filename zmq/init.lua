@@ -1325,6 +1325,9 @@ return require('zmq.sugar').install({
     poll = poll,
     proxy = proxy,
     proxy_thread = proxy_thread,
+    ---A named channel of the process, for fibers and threads: see
+    ---zmq/channel.lua.
+    channel = require('zmq.channel').channel,
     curve_keypair = curve_keypair,
     curve_public = curve_public,
     z85_encode = z85_encode,

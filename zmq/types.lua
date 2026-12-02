@@ -191,6 +191,17 @@
 ---@field proxy_is_running fun(p: userdata): boolean
 ---@field proxy_test_delay fun(p: userdata, seconds: number) the thread sleeps that long before it says done (tests)
 ---@field proxy_test_stats_at_stop fun(p: userdata): number ... the counters of stats() as they were when the stop flag was set (tests)
+---@field chan_open fun(name: string, mode: string?, size: integer?, codec: string?, default_mode: string, default_size: integer, default_codec: string): userdata|nil, string|integer|nil, integer|string|nil, string?, integer? the reference of this state to the channel, its mode, size, codec and id; nil and the errno; nil, the option and the channel's value when an option given differs
+---@field chan_release fun(c: userdata) this state is done with the channel
+---@field chan_close fun(c: userdata): true close the channel, for every state
+---@field chan_state fun(c: userdata): integer 1: closed, 2: drained (both once released)
+---@field chan_wait fun(s: userdata, c: userdata, deadline: number, interest: 1|2, backoff: number, checked: boolean, mask: integer): true|nil, number|integer wait(), not started when the channel has a flag of mask
+---@field chan_connect fun(c: userdata, s: userdata, endpoint: "in"|"out"|"ctl"): true|nil, integer? connect a socket to the broker; EPIPE once drained (in: closed)
+---@field chan_wake fun(s: userdata) wake the fibers waiting on the socket
+---@field chan_context fun(): userdata|nil, integer? the private context of the channels, for this state
+---@field chan_info fun(name: string): {id: integer, mode: string, size: integer, codec: string, closed: boolean, drained: boolean, refs: integer, locals: integer}? the channel of that name (tests)
+---@field chan_latest fun(c: userdata, seen: integer): string?, integer? the newest value of a latest channel and its version, if above seen
+---@field chan_test_delay fun(name: string, seconds: number): boolean the broker sleeps that long before its next turn (tests)
 ---@field unique fun(): integer
 ---@field bind fun(s: userdata, endpoint: string): true|nil, integer?
 ---@field connect fun(s: userdata, endpoint: string): true|nil, integer?
