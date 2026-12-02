@@ -1488,10 +1488,10 @@ g.test_in_place_failed_removal_is_in_status = function(cg)
 end
 
 g.test_bind_to_connect_on_the_same_address = function(cg)
-    reload_ok(cg, jobs_cfg(cg, { bind = 'tcp://127.0.0.1:*' }))
-    local ep = cg.cluster.p:exec(function()
-        return require('zmq.role').status().jobs.bind[1]
-    end)
+    -- A port below the ephemeral range: a connect to an ephemeral port
+    -- with no listener can connect to itself (a TCP self-connect).
+    local ep = tcp(cg.ports.b)
+    reload_ok(cg, jobs_cfg(cg, { bind = ep }))
     -- libzmq's unbind of the address would end the new connect too.
     reload_ok(cg, jobs_cfg(cg, { connect = ep }))
     local push
