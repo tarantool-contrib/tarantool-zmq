@@ -604,13 +604,16 @@ of a new epoch ends the session that routing id had (its senders get
 ECONNRESET, `on_session_end` is called) and starts a fresh one, which
 inherits nothing. The server uses the credits of a session only once its
 acknowledgement of the HELLO is queued (the inbox resends the HELLO until
-one comes), so no DATA of the session comes before it. A session also ends when no frame comes from its peer for
+one comes), so no DATA of the session comes before it. A session also
+ends when no frame comes from its peer for
 `lease` seconds (the inbox resends its credit on its timer, which keeps an
 idle session alive), when a send gets EHOSTUNREACH, on a BYE of the inbox,
 and on `flow:close()`. `on_session_end(info)` gets the fields of
 `flow:sessions()` and `reason`: `'reset'`, `'expired'`, `'unreachable'`,
-`'bye'`, `'closed'`; it runs in the fibers of the flow (its reader among
-them), so keep it short.
+`'bye'`, `'closed'`. It is called once the change that ended the session
+is complete (a reset has its new session in place), one call at a time in
+the order the sessions ended, from the fibers of the flow (its reader
+among them): keep it short. It may close the flow.
 
 **Credits.** The inbox grants cumulatively: a CREDIT tells the server how
 many DATA of the session it may have sent in all, `done() + window`, after

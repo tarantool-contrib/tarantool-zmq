@@ -535,6 +535,25 @@ end
 
 -- The acknowledgements of a HELLO are lost for a while (a failed control
 -- send of the server): the session does not run out of credit for good.
+-- on_session_end that closes the flow, on a reset: the new session is not
+-- installed after it.
+g.test_callback_closes_flow = function(cg)
+    local holder = {} ---@type {flow: zmq.credit.Flow}
+    local flow, ep = new_flow(cg, {
+        on_session_end = function() holder.flow:close() end,
+    }) ---@type zmq.credit.Flow, string
+    holder.flow = flow
+    local d = raw_dealer(cg, ep, 'cb')
+    fiber.sleep(0.1)
+    assert(d:send(control('\1', 'epoch--1', 1)))
+    t.assert_equals(recv_control(d), 1)
+    assert(d:send(control('\1', 'epoch--2', 1)))
+    wait_for(function() return flow:is_closed() end, 'the close')
+    fiber.sleep(0.05)
+    t.assert_equals(flow:is_closed(), true)
+    t.assert_equals(flow:sessions(), {})
+end
+
 g.test_lost_ack_does_not_exhaust_session = function(cg)
     local flow, ep = new_flow(cg)
     local router = flow.socket

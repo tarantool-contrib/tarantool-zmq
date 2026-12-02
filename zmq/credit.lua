@@ -269,6 +269,8 @@ end
 ---@field max_sessions integer
 ---@field lease? number
 ---@field on_session_end? fun(session: zmq.credit.SessionInfo)
+---@field pending zmq.credit.SessionInfo[] the ended sessions on_session_end is to get
+---@field notifying boolean a fiber calls on_session_end
 ---@field inbox any fiber.channel of {peer, data}
 ---@field stalled boolean the reader waits for room in `inbox`
 ---@field resumed number when the reader last stopped waiting for room
@@ -373,7 +375,28 @@ local function ended_error(s)
         { session_end = s.ended })
 end
 
----End a session: wake its waiters, call on_session_end.
+---Call on_session_end for the sessions that ended, once the transition
+---that ended them is complete: a callback that closes the flow, or yields
+---while another fiber changes it, finds a consistent state. One fiber at
+---a time calls them, in the order the sessions ended.
+---@param state zmq.credit.RouterState
+local function notify(state)
+    local pending = state.pending
+    if state.notifying or #pending == 0 then
+        return
+    end
+    state.notifying = true
+    while #pending > 0 do
+        local info = table.remove(pending, 1)
+        local ok, err = pcall(state.on_session_end, info)
+        if not ok then
+            log.error('zmq.credit: on_session_end: %s', tostring(err))
+        end
+    end
+    state.notifying = false
+end
+
+---End a session: wake its waiters; on_session_end is called by notify().
 ---@param state zmq.credit.RouterState
 ---@param s zmq.credit.Session
 ---@param why string
@@ -396,10 +419,7 @@ local function end_session(state, s, why)
         send_control(state, s.peer, control(BYE, s.epoch, why))
     end
     if state.on_session_end ~= nil then
-        local ok, err = pcall(state.on_session_end, session_info(s))
-        if not ok then
-            log.error('zmq.credit: on_session_end: %s', tostring(err))
-        end
+        table.insert(state.pending, session_info(s))
     end
 end
 
@@ -535,6 +555,7 @@ local function close_router(state)
         end_session(state, s, 'closed')
     end
     state.inbox:close()
+    notify(state)
 end
 
 ---The only reader of the ROUTER.
@@ -546,6 +567,7 @@ local function router_reader(state)
         if parts ~= nil then
             ---@cast parts string[]
             local ok, e = pcall(on_message, state, parts)
+            notify(state)
             if not ok then
                 if state.closed then
                     break
@@ -578,6 +600,7 @@ local function lease_keeper(state)
                     end_session(state, s, 'expired')
                 end
             end
+            notify(state)
         end
     end
 end
@@ -624,6 +647,8 @@ function M.router(sock, opts)
         max_sessions = max_sessions,
         lease = lease,
         on_session_end = opts.on_session_end,
+        pending = {},
+        notifying = false,
         inbox = fiber.channel(qsize),
         stalled = false,
         resumed = 0,
@@ -720,6 +745,7 @@ local function send_data(state, s, frame, deadline)
         ---@cast err zmq.Error
         if err.code == EHOSTUNREACH then
             end_session(state, s, 'unreachable')
+            notify(state)
             return nil, err
         end
         local left = deadline - clock.monotonic()
