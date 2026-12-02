@@ -44,7 +44,17 @@ To build, from a checkout or the source rock:
 
 ## Installation
 
-With tt v3, as a dependency of a project (`app.manifest.toml`):
+With tt v3, as a dependency of a project (`app.manifest.toml`), from
+[rocks-repo](https://github.com/tarantool-contrib/rocks-repo), which has the
+binary rocks of `linux-x86_64`, `linux-aarch64` and `macosx-aarch64` and the
+source rock, which tt builds on the other platforms:
+
+```toml
+[dependencies]
+zmq = { version = "1.0.0", registry = "https://raw.githubusercontent.com/tarantool-contrib/rocks-repo/index/" }
+```
+
+or from a checkout:
 
 ```toml
 [dependencies]
@@ -54,6 +64,9 @@ zmq = { source = "path", path = "../tarantool-zmq" }
 ```console
 $ tt package build
 ```
+
+The GitHub release of each version has the binary rock of `linux-x86_64`,
+the source rock and the rockspec too.
 
 From a checkout of this repository, with its submodule:
 
