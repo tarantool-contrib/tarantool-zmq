@@ -6,6 +6,7 @@
 -- reply, which serve() sends back to the peer once the handler returns, so
 -- no transaction is ever open across a send or a recv. README.md states the
 -- protocol and every guarantee; this file is the implementation of them.
+local ffi = require('ffi')
 local fiber = require('fiber')
 local log = require('log')
 
@@ -173,7 +174,9 @@ end
 ---@param partition integer
 ---@return string
 local function partition_key(topic, partition)
-    return 'partition\0' .. topic .. '\0' .. partition
+    -- %.0f: every integer below 2^53 exactly, whether a number or the
+    -- uint64_t cdata of a tuple field (converted first).
+    return ('partition\0%s\0%.0f'):format(topic, tonumber(partition))
 end
 
 ---@param producer_id string
@@ -327,7 +330,7 @@ end
 ---@param fn fun(earliest: integer, next: integer, cur: integer): broker.Reply
 ---@return broker.Reply
 local function with_group(group, topic, partition, fn)
-    local key = 'group\0' .. group .. '\0' .. topic .. '\0' .. partition
+    local key = 'group\0' .. group .. '\0' .. partition_key(topic, partition)
     return with_latch(key, function()
         local earliest, next_offset = read_confirmed(bounds, topic, partition)
         local cur = cursor_of(group, topic, partition, earliest)
@@ -407,25 +410,35 @@ local function seek(group, topic, partition, offset)
     end)
 end
 
----Checks of the arguments of the requests, by name: nil if valid, else
----what is wrong.
----@type table<string, fun(v: any): string?>
+---Checks of the arguments of the requests, by name: the value to use, or
+---nil and what is wrong.
+---@type table<string, fun(v: any): any, string?>
 local CHECKS = {}
 
 ---@param v any
 ---@return string?
+---@return string? wrong
 local function check_name(v)
     if type(v) ~= 'string' or #v == 0 or #v > MAX_NAME or v:find('\0', 1, true) then
-        return ('a string of 1 to %d bytes with no NUL'):format(MAX_NAME)
+        return nil, ('a string of 1 to %d bytes with no NUL'):format(MAX_NAME)
     end
+    return v
 end
 
+---An integer from 0 to 2^53 - 1 as a Lua number. msgpack decodes large
+---ones (from about 2^47) to uint64_t cdata: those in range convert exactly.
 ---@param v any
----@return string?
+---@return number?
+---@return string? wrong
 local function check_uint(v)
-    if type(v) ~= 'number' or v < 0 or v >= MAX_INT or v ~= math.floor(v) then
-        return 'an integer >= 0 and < 2^53'
+    if type(v) == 'cdata' and (ffi.istype('uint64_t', v) or ffi.istype('int64_t', v)) then
+        if v >= 0 and v < MAX_INT then
+            return tonumber(v)
+        end
+    elseif type(v) == 'number' and v >= 0 and v < MAX_INT and v == math.floor(v) then
+        return v
     end
+    return nil, 'an integer >= 0 and < 2^53'
 end
 
 CHECKS.topic, CHECKS.group, CHECKS.producer_id = check_name, check_name, check_name
@@ -433,27 +446,32 @@ CHECKS.partition, CHECKS.seq, CHECKS.offset = check_uint, check_uint, check_uint
 CHECKS.first_seq = check_uint
 CHECKS.payload = function(v)
     if type(v) ~= 'string' then
-        return 'a string'
+        return nil, 'a string'
     end
+    return v
 end
 CHECKS.limit = function(v)
-    if check_uint(v) or v < 1 or v > MAX_FETCH then
-        return ('an integer from 1 to %d'):format(MAX_FETCH)
+    local n = check_uint(v)
+    if n == nil or n < 1 or n > MAX_FETCH then
+        return nil, ('an integer from 1 to %d'):format(MAX_FETCH)
     end
+    return n
 end
 CHECKS.payloads = function(v)
+    local wrong = ('an array of 1 to %d strings'):format(MAX_BATCH)
     if type(v) ~= 'table' or #v < 1 or #v > MAX_BATCH then
-        return ('an array of 1 to %d strings'):format(MAX_BATCH)
+        return nil, wrong
     end
     for _, p in ipairs(v) do
         if type(p) ~= 'string' then
-            return ('an array of 1 to %d strings'):format(MAX_BATCH)
+            return nil, wrong
         end
     end
+    return v
 end
 
 ---The operations: the names of their arguments, in order, and the function.
----@type table<string, {args: string[], fn: fun(...): broker.Reply}>
+---@type table<string, {args: string[], check?: fun(...): string?, fn: fun(...): broker.Reply}>
 local OPS = {
     PUBLISH = {
         args = { 'topic', 'partition', 'producer_id', 'seq', 'payload' },
@@ -468,6 +486,13 @@ local OPS = {
     },
     PUBLISH_BATCH = {
         args = { 'topic', 'partition', 'producer_id', 'first_seq', 'payloads' },
+        -- Every seq of the batch, up to first_seq + #payloads - 1, is in range.
+        check = function(_, _, _, first_seq, payloads)
+            -- Not first_seq + #payloads - 1, which rounds near 2^53.
+            if first_seq > MAX_INT - #payloads then
+                return 'first_seq + #payloads - 1 must be < 2^53'
+            end
+        end,
         fn = publish,
     },
     FETCH = { args = { 'topic', 'partition', 'offset', 'limit' }, fn = fetch },
@@ -502,13 +527,19 @@ function M.handle(request)
     if request[#op.args + 3] ~= nil then
         return bad_request(id, ('%s takes %d arguments'):format(name, #op.args))
     end
+    local args = {}
     for i, arg in ipairs(op.args) do
-        local wrong = CHECKS[arg](request[i + 2])
+        local value, wrong = CHECKS[arg](request[i + 2])
         if wrong ~= nil then
             return bad_request(id, ('%s: %s must be %s'):format(name, arg, wrong))
         end
+        args[i] = value
     end
-    local ok, reply = pcall(op.fn, unpack(request, 3, #op.args + 2))
+    local wrong = op.check and op.check(unpack(args, 1, #op.args))
+    if wrong ~= nil then
+        return bad_request(id, ('%s: %s'):format(name, wrong))
+    end
+    local ok, reply = pcall(op.fn, unpack(args, 1, #op.args))
     if not ok then
         log.error('broker: %s: %s', name, tostring(reply))
         reply = failure('INTERNAL', tostring(reply))
@@ -574,7 +605,9 @@ local function retention_loop()
         if retention.ttl ~= nil or retention.max_messages ~= nil then
             local parts = {}
             for _, p in box.space.broker_partitions:pairs() do
-                parts[#parts + 1] = { p.topic, p.partition }
+                -- A large partition comes as uint64_t cdata: as a number,
+                -- it gets the same latch as the publishes to it.
+                parts[#parts + 1] = { p.topic, tonumber(p.partition) }
             end
             for _, p in ipairs(parts) do
                 local ok, err = pcall(function()
@@ -584,7 +617,7 @@ local function retention_loop()
                 end)
                 fiber.testcancel()
                 if not ok then
-                    log.error('broker: retention of %s/%d: %s', p[1], p[2], tostring(err))
+                    log.error('broker: retention of %s/%.0f: %s', p[1], p[2], tostring(err))
                 end
             end
         end

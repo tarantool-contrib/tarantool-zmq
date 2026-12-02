@@ -57,8 +57,10 @@ PUB/SUB socket types: nothing here is a ZeroMQ PUB/SUB.
 | `[id, 'SEEK', group, topic, partition, offset]` | `cursor`: set to `offset` |
 
 `topic`, `group` and `producer_id` are strings of 1 to 255 bytes with no NUL;
-`partition`, `seq` and offsets integers from 0 to 2^53 - 1; payloads
-strings (a batch: 1 to 1000 of them). Topics and partitions need no
+`partition`, `seq` and offsets integers from 0 to 2^53 - 1, as MP_UINT
+(the broker takes those that msgpack decodes to uint64_t cdata too; every
+seq of a batch, `first_seq + #payloads - 1` included, must be in range);
+payloads strings (a batch: 1 to 1000 of them). Topics and partitions need no
 declaration: a partition exists from its first message, offsets start at 0.
 
 A failure is `{id, ok = false, code, message, ...}`. The codes are stable:

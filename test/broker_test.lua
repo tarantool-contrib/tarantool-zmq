@@ -120,6 +120,33 @@ g.test_publish_fetch = function(cg)
         { { 2, 3 }, true })
 end
 
+-- Integers up to 2^53 - 1 go over msgpack as they are, though large ones
+-- decode to uint64_t cdata; a batch must fit whole below 2^53.
+g.test_large_integers = function(cg)
+    local c = new_client(cg)
+    local topic, producer = unique('t'), unique('p')
+    local top = 2 ^ 53 - 1
+    t.assert_equals({ c:publish(topic, 2 ^ 50, producer, top, 'a') }, { 0, false })
+    t.assert_equals({ c:publish(topic, 2 ^ 50, producer, top, 'a') }, { 0, true })
+    t.assert_equals({ c:publish(topic, 2 ^ 50, producer, top - 1, 'b') }, { 1, false })
+    t.assert_equals(c:fetch(topic, 2 ^ 50, 0, 10), { { 0, 'a' }, { 1, 'b' } })
+    local _, err = c:publish(topic, 0, producer, 2 ^ 53, 'c')
+    t.assert_covers(err, { code = 'BAD_REQUEST' })
+    _, err = c:publish_batch(topic, 0, producer, top - 1, { 'x', 'y', 'z' })
+    t.assert_covers(err, { code = 'BAD_REQUEST' })
+    t.assert_equals(c:publish_batch(topic, 0, unique('p'), top - 2, { 'x', 'y', 'z' }),
+        { 0, 1, 2 })
+    -- Retention reads such a partition back from its tuple as cdata, and
+    -- trims it all the same.
+    cg.server:exec(function()
+        require('broker').apply({ retention = { max_messages = 1, interval = 0.05 } })
+    end)
+    t.helpers.retrying({ timeout = 5 }, function()
+        local _, e = c:fetch(topic, 2 ^ 50, 0, 10)
+        t.assert_covers(e, { code = 'OFFSET_EXPIRED', earliest = 1 })
+    end)
+end
+
 g.test_bad_request = function(cg)
     local c = new_client(cg)
     local _, err = c:request('NOPE')
