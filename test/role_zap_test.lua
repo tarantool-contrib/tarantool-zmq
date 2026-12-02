@@ -274,7 +274,7 @@ end
 
 g.before_all(function(cg)
     t.skip_if(not zmq.has('curve'), 'libzmq without CURVE')
-    cg.ports = free_ports({ 'sec', 'sec2' })
+    cg.ports = free_ports({ 'sec', 'sec2', 'busy' })
     cg.server = { zmq.curve_keypair() }
     cg.first = { zmq.curve_keypair() }
     cg.second = { zmq.curve_keypair() }
@@ -838,5 +838,64 @@ g.test_repeated_failed_removal_keeps_the_handler = function(cg)
     end
     -- The correction removes it: sec admits any key from then on.
     reload_ok(cg, make_config({ i1 = sec_cfg(cg, port) }))
+    t.assert_equals(admitted(cg, cg.cluster.i1, port, cg.other), '')
+end
+
+g.test_refused_removal_keeps_the_handler = function(cg)
+    local port = cg.ports.sec
+    ---The config of i1: sec, and jobs, a protected PULL that app code
+    ---serves with 2 workers, of type `jobs_type`; `side` when ro.
+    local function cfg(zap, jobs_type)
+        local rc = sec_cfg(cg, port, zap)
+        rc.sockets.jobs = { type = jobs_type, bind = tcp(cg.ports.sec2), options = {
+            curve_server = true, curve_secretkey = cg.server[2] } }
+        rc.sockets.side = { type = 'pull', bind = tcp(cg.ports.busy), when = 'ro' }
+        return make_config({ i1 = rc })
+    end
+    local function bound()
+        local res = cg.cluster.i1:exec(function()
+            local auth = require('zmq.auth')
+            local ok, z = pcall(auth.zap, function() return false end,
+                { context = require('zmq.role').context() })
+            if ok then
+                z:stop()
+            end
+            return ok
+        end)
+        -- Bound still when no other handler binds.
+        return not res
+    end
+    reload_ok(cg, cfg(ZAP_FIRST, 'pull'))
+    cg.cluster.i1:exec(function()
+        require('zmq.role').serve('jobs', function() end, { workers = 2 })
+    end)
+    -- zap removed and jobs made a REP, which the app's handler cannot
+    -- serve: the reload is refused as a whole, twice.
+    for _ = 1, 2 do
+        local errs = reload(cg, cfg(nil, 'rep'))
+        t.assert_str_contains(errs.i1 or '', 'sockets.jobs: the handler of zmq.role.serve()')
+        t.assert(bound())
+        t.assert_equals(admitted(cg, cg.cluster.i1, port, cg.other, 1), nil)
+    end
+    -- A retry of another socket (side fails in ro) keeps it too.
+    local busy = assert(cg.ctx:socket('pull', { bind = tcp(cg.ports.busy) }))
+    cg.cluster.i1:exec(function()
+        local role = require('zmq.role')
+        box.cfg({ read_only = true })
+        t.helpers.retrying({ timeout = 5 }, function()
+            t.assert_equals(role.status().side.state, 'failed')
+        end)
+        -- Two retries at least.
+        require('fiber').sleep(3.5)
+    end)
+    t.assert(bound())
+    t.assert_equals(admitted(cg, cg.cluster.i1, port, cg.other, 1), nil)
+    cg.cluster.i1:exec(function()
+        box.cfg({ read_only = false })
+    end)
+    busy:close(0)
+    -- The correction (no type change) removes it.
+    reload_ok(cg, cfg(nil, 'pull'))
+    t.assert_not(bound())
     t.assert_equals(admitted(cg, cg.cluster.i1, port, cg.other), '')
 end

@@ -987,7 +987,10 @@ order:
   (protected sockets that stay then admit every client: CURVE without ZAP,
   below). Until then the handler stays, with its function, for what is in
   effect, also across reloads that repeat the failure; a reload or a retry
-  after which every protected socket is as the config wants it removes it;
+  after which every protected socket is as the config wants it removes it.
+  A reload that removes `zap` and changes a protected socket into one the
+  handler of `role.serve()` cannot serve fails as a whole, before anything
+  changes: the handler stays;
 * `when`: on `ro -> rw`, the `when: rw` sockets open only once the
   handler runs;
 * a change of the context (but `linger`, `zap`, `zap_options`) closes

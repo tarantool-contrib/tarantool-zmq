@@ -204,6 +204,7 @@ local ZAP_OPTION_KEYS = { workers = true, timeout = true, queue = true, domain =
 ---@field zap_key? zmq.role.ZapSpec what it runs
 ---@field zap_slot? {fn: function} the policy it calls (dispatcher())
 ---@field zap_error? string why it failed to start
+---@field requested? table<string, zmq.role.SocketSpec> the sockets of the config the last reload asked for
 
 ---A handler of a socket, from the config or from app code.
 ---@class zmq.role.ServerOf
@@ -2115,9 +2116,19 @@ end
 ---while it does not.
 ---@return boolean
 local function protected_settled()
-    for _, e in pairs(state.sockets) do
-        local want = e.want or e.spec
-        if protected(want) or protected(e.spec) then
+    -- Compared with the config that the reload asked for (state.requested),
+    -- not with e.want: e.want leaves out a change that apply refused, and a
+    -- refused change must not count as done. What drives the removal is the
+    -- config the user asked for.
+    local requested = state.requested or {}
+    for name, e in pairs(state.sockets) do
+        local want = requested[name]
+        if want == nil then
+            -- The config removes it: settled once it is gone.
+            if protected(e.spec) and e.sock ~= nil then
+                return false
+            end
+        elseif protected(want) or protected(e.spec) then
             if wanted(want) then
                 if e.sock == nil or e.error ~= nil or not same(e.spec, want) then
                     return false
@@ -2125,6 +2136,11 @@ local function protected_settled()
             elseif e.sock ~= nil then
                 return false
             end
+        end
+    end
+    for name, want in pairs(requested) do
+        if state.sockets[name] == nil and protected(want) and wanted(want) then
+            return false
         end
     end
     return true
@@ -2428,10 +2444,15 @@ end
 
 ---Raise if a handler of app code cannot serve its socket of `d`.
 ---@param d zmq.role.Desired
-local function check_app_handlers(d)
+---@param protected_only? boolean only the sockets protected in `d` or in effect
+local function check_app_handlers(d, protected_only)
     local errors = {}
     for _, name in ipairs(open_order(d.sockets, d.sockets)) do
-        local herr = app_handler_error(name, d.sockets[name])
+        local spec, e = d.sockets[name], state.sockets[name]
+        local herr ---@type string?
+        if not protected_only or protected(spec) or (e ~= nil and protected(e.spec)) then
+            herr = app_handler_error(name, spec)
+        end
         if herr ~= nil then
             errors[#errors + 1] = ('sockets.%s: %s'):format(name, herr)
         end
@@ -2443,6 +2464,16 @@ end
 
 ---@param d zmq.role.Desired
 local function apply_desired(d)
+    -- What the reload asks for: a removal of the ZAP handler goes by it.
+    state.requested = d.sockets
+    if d.context.zap == nil and state.zap ~= nil then
+        -- The handler is removed only if every protected socket can change
+        -- as asked. The checks that depend on the state (a handler of app
+        -- code that cannot serve the new socket: the only one) run first,
+        -- and one that refuses a protected socket fails the whole reload,
+        -- before anything changes: the handler stays.
+        check_app_handlers(d, true)
+    end
     local old_ctx = state.ctx_spec
     local ctx_changed = state.ctx ~= nil and old_ctx ~= nil and
         (old_ctx.name ~= d.context.name or not same(old_ctx.options, d.context.options))
@@ -2583,7 +2614,7 @@ function M.stop()
         end
         -- Every socket is closed: the ZAP handler goes.
         stop_zap()
-        state.zap_spec, state.zap_error = nil, nil
+        state.zap_spec, state.zap_error, state.requested = nil, nil, nil
         set_zap_alert(nil)
         metrics_enable(false)
         local ctx = state.ctx
