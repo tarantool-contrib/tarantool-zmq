@@ -12,10 +12,11 @@ do
     pcall(ffi.cdef, 'int open(const char *pathname, int flags, ...);')
     pcall(ffi.cdef, 'int dup2(int oldfd, int newfd);')
     pcall(ffi.cdef, 'int close(int fd);')
-    local fd = ffi.C.open('/dev/null', 0) -- O_RDONLY
+    local C = rawget(ffi, 'C') --[[@as any]]
+    local fd = C.open('/dev/null', 0) -- O_RDONLY
     if fd >= 0 then
-        ffi.C.dup2(fd, 0)
-        ffi.C.close(fd)
+        C.dup2(fd, 0)
+        C.close(fd)
     end
 end
 
