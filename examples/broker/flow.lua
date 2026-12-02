@@ -34,9 +34,9 @@ local authz = require('authz')
 
 local EPOCH_SIZE = 8          -- bytes of an epoch of zmq.credit
 local READ_AHEAD = 100        -- stream messages read per transaction at most
-local SEND_TIMEOUT = 1        -- seconds a push waits while the HWM of its peer is full
 local CREDIT_POLL_MIN = 0.001 -- seconds between looks for a credit, doubling...
 local CREDIT_POLL_MAX = 0.02  -- ...up to this
+local HANDOFF_WAIT_MAX = 0.05 -- seconds between tries of a hand-over at most (a full HWM)
 local SOCKET_POLL = 0.05      -- seconds between looks for the flow socket
 local HINT_MIN, HINT_MAX = 0.001, 1 -- the bounds of retry_after, seconds
 local TRIGGER = 'broker.flow' -- the name of the triggers of this module
@@ -91,6 +91,8 @@ local TRIGGER = 'broker.flow' -- the name of the triggers of this module
 ---@field wake flow.Cond
 ---@field dirty boolean its source changed since it last read it
 ---@field ended? string why it ended
+---@field final? table the END frame to push: nothing else is pushed then
+---@field backoff? number seconds to wait after the next hand-over to try again
 ---@field pushed integer messages pushed
 
 local M = {}
@@ -417,40 +419,69 @@ local GONE = {
     [errno.ENOTSOCK] = true, [errno.EPIPE] = true,
 }
 
----Push `value` to the session of `sub`, a credit being there: true, or
----false and ends the subscription when the session is gone (a queue
----delivery comes back after its visibility timeout), or false when the
----HWM of the peer stayed full.
+---Hand `value` over to libzmq for the session of `sub`, without waiting
+---for anything: flow:send() with a timeout of 0 waits neither for a
+---credit nor for room in the HWM of the peer, so nothing yields between
+---the checks of the caller and the hand-over. 'sent'; 'gone' (the session
+---is gone: the subscription ends); or 'retry' (no credit, or the HWM is
+---full: the caller waits outside, with handoff_wait(), and checks
+---everything again before the next try).
 ---@param sub flow.Sub
 ---@param value table
----@return boolean
-local function push(sub, value)
-    local ok, sent, err = pcall(sub.flow.send, sub.flow, sub.peer, mp.encode(value), SEND_TIMEOUT)
+---@return 'sent'|'gone'|'retry'
+local function handoff(sub, value)
+    local ok, sent, err = pcall(sub.flow.send, sub.flow, sub.peer, mp.encode(value), 0)
     if ok and sent then
         sub.pushed = sub.pushed + 1
-        return true
+        sub.backoff = nil
+        return 'sent'
     end
     if not ok then
         -- The flow closed meanwhile (send raises then), or the fiber is
         -- cancelled.
         fiber.testcancel()
         end_sub(sub, 'flow closed')
+        return 'gone'
     elseif GONE[(err or {}).code] then
         end_sub(sub, 'session gone: ' .. tostring(err))
-    else
-        log.warn('broker.flow: a push of subscription %d not sent: %s', sub.id, tostring(err))
+        return 'gone'
     end
-    return false
+    return 'retry'
 end
 
----The last push of `sub`: an END frame with the reply that ends it (a
----refusal, OFFSET_EXPIRED), with a credit of its own; best effort.
+---Wait after a hand-over that is to be tried again: from 1 ms doubling to
+---HANDOFF_WAIT_MAX, or until the subscription ends.
+---@param sub flow.Sub
+local function handoff_wait(sub)
+    local delay = sub.backoff or CREDIT_POLL_MIN
+    sub.backoff = math.min(delay * 2, HANDOFF_WAIT_MAX)
+    if sub.ended == nil then
+        sub.wake:wait(delay)
+        fiber.testcancel()
+    end
+end
+
+---End `sub` with an END frame of the reply that ends it (a refusal,
+---OFFSET_EXPIRED): it is pushed as a message is, each try with a credit
+---and without waiting, until it is sent or the session is gone; nothing
+---else is pushed meanwhile.
 ---@param sub flow.Sub
 ---@param reply broker.Reply
-local function push_end(sub, reply)
-    push(sub, { sub = sub.id, ended = true, code = reply.code, message = reply.message,
-        earliest = reply.earliest })
-    end_sub(sub, tostring(reply.code))
+local function finish(sub, reply)
+    sub.final = { sub = sub.id, ended = true, code = reply.code, message = reply.message,
+        earliest = reply.earliest }
+end
+
+---One try of the END of `sub`, a credit being there.
+---@param sub flow.Sub
+local function final_turn(sub)
+    local final = sub.final --[[@as table]]
+    local res = handoff(sub, final)
+    if res == 'sent' then
+        end_sub(sub, tostring(final.code))
+    elseif res == 'retry' then
+        handoff_wait(sub)
+    end
 end
 
 ---Wait for a change of the source of `sub`, `poll` seconds at most: a
@@ -464,15 +495,18 @@ local function wait_source(sub)
 end
 
 ---One turn of a stream subscription, a credit being there: read ahead,
----authorise, push. The messages read and not pushed yet are in `ahead`.
+---authorise, hand over. The messages read and not pushed yet are in
+---`ahead`; one whose hand-over is to be tried again stays first there,
+---and is authorised again before the next try.
 ---@param sub flow.Sub
 ---@param ahead {list: {[1]: integer, [2]: string}[], head: integer}
+---@param credits integer
 local function stream_turn(sub, ahead, credits)
     if ahead.head > #ahead.list then
         sub.dirty = false
         local list, earliest = read_stream(sub, math.min(credits, READ_AHEAD))
         if list == nil then
-            push_end(sub, authorize(sub) or failure('OFFSET_EXPIRED',
+            finish(sub, authorize(sub) or failure('OFFSET_EXPIRED',
                 'the position of the subscription is gone by retention', { earliest = earliest }))
             return
         end
@@ -482,22 +516,23 @@ local function stream_turn(sub, ahead, credits)
             return
         end
     end
-    -- No yield from here to the hand-over to libzmq: the rights checked
-    -- are those of the moment of the push.
-    local forbidden = authorize(sub)
-    if forbidden ~= nil then
-        push_end(sub, forbidden)
-        return
-    end
     local m = (ahead.list or {})[ahead.head]
     if m == nil then
         return
     end
-    if push(sub, { sub = sub.id, topic = sub.topic, partition = sub.partition,
-            offset = m[1], payload = m[2] }) then
+    -- No yield from here to the hand-over to libzmq: the rights checked
+    -- are those of the moment of the push.
+    local forbidden = authorize(sub)
+    if forbidden ~= nil then
+        finish(sub, forbidden)
+        return
+    end
+    local res = handoff(sub, { sub = sub.id, topic = sub.topic, partition = sub.partition,
+        offset = m[1], payload = m[2] })
+    if res == 'sent' then
         ahead.head = ahead.head + 1
-    elseif sub.ended == nil then
-        fiber.sleep(CREDIT_POLL_MAX) -- the HWM stayed full: the same message again
+    elseif res == 'retry' then
+        handoff_wait(sub)
     end
 end
 
@@ -508,12 +543,12 @@ local FINAL = { FORBIDDEN = true, UNAUTHENTICATED = true, BAD_REQUEST = true }
 
 ---One turn of a queue subscription, a credit being there: TAKE (as the
 ---principal of the subscription, so with its rights), authorise again
----after the TAKE's commit, push.
+---after the TAKE's commit, hand over.
 ---@param sub flow.Sub
 local function queue_turn(sub)
     local queue = package.loaded['queue']
     if queue == nil then
-        push_end(sub, failure('BAD_REQUEST', 'the queues are not served'))
+        finish(sub, failure('BAD_REQUEST', 'the queues are not served'))
         return
     end
     sub.dirty = false
@@ -523,7 +558,7 @@ local function queue_turn(sub)
         return
     elseif not reply.ok then
         if FINAL[reply.code] then
-            push_end(sub, reply)
+            finish(sub, reply)
         else
             log.warn('broker.flow: TAKE of subscription %d: %s', sub.id, tostring(reply.message))
             wait_source(sub)
@@ -538,11 +573,13 @@ local function queue_turn(sub)
     -- now, or not sent, comes back after its visibility timeout.
     local forbidden = authorize(sub)
     if forbidden ~= nil then
-        push_end(sub, forbidden)
+        finish(sub, forbidden)
         return
     end
-    push(sub, { sub = sub.id, queue = sub.queue, msg_id = reply.msg_id, token = reply.token,
-        payload = reply.payload, attempt = reply.attempt })
+    if handoff(sub, { sub = sub.id, queue = sub.queue, msg_id = reply.msg_id,
+            token = reply.token, payload = reply.payload, attempt = reply.attempt }) == 'retry' then
+        handoff_wait(sub)
+    end
 end
 
 ---The fiber of a subscription: one push per credit, until it ends. It
@@ -554,7 +591,9 @@ local function sub_loop(sub)
         if wait_credit(sub) then
             local credits = credits_of(sub) or 0
             local ok, err = pcall(function()
-                if sub.kind == 'stream' then
+                if sub.final ~= nil then
+                    final_turn(sub)
+                elseif sub.kind == 'stream' then
                     stream_turn(sub, ahead, credits)
                 else
                     queue_turn(sub)

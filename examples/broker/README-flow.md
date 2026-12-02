@@ -113,10 +113,13 @@ of the subscription: the refusal that ended it.
 * **Every push is authorised when it is sent.** The broker keeps the
   metadata of the SUBSCRIBE and, before each push, reads the principal and
   its rights again (as written to the WAL), with no yield between that
-  check and the hand-over of the frame to libzmq. A right taken away, or
-  the principal deleted (or created again under its name), ends the
-  subscription at its next push with an END of `FORBIDDEN` or
-  `UNAUTHENTICATED`. A queue delivery is checked twice: TAKE checks as the
+  check and the hand-over of the frame to libzmq. The hand-over waits for
+  nothing (`flow:send()` with a timeout of 0): when it cannot be made (no
+  credit, the HWM of the peer full), the subscription waits outside it,
+  from 1 ms doubling to 50 ms, and checks the rights again before the next
+  try. A right taken away, or the principal deleted (or created again
+  under its name), ends the subscription at its next push with an END of
+  `FORBIDDEN` or `UNAUTHENTICATED`, itself pushed the same way. A queue delivery is checked twice: TAKE checks as the
   request does, and the check is made again after its commit, which
   yields; a delivery refused at the second check comes back after its
   visibility timeout.

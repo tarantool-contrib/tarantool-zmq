@@ -222,10 +222,43 @@ g.after_each(function(cg)
         local broker, queue = require('broker'), require('queue')
         broker.test_hooks.before_commit = nil
         queue.test_hooks.before_commit = nil
+        local sock = require('zmq.role').socket('flow')
+        if sock ~= nil then
+            rawset(sock, 'send_multipart', nil)
+        end
+        rawset(_G --[[@as table]], 'flow_fail', nil)
         broker.apply(bcfg)
         queue.apply(qcfg)
     end, { BROKER_CFG, QUEUE_CFG })
 end)
+
+---Make the DATA frames of the flow socket fail as a full HWM does
+---(ETIMEDOUT of a send that does not wait) while `_G.flow_fail` is set
+---on the server; `_G.flow_failed` counts them.
+---@param cg table
+local function fail_handoffs(cg)
+    cg.server:exec(function()
+        local sock = assert(require('zmq.role').socket('flow'))
+        local real = sock.send_multipart
+        rawset(_G --[[@as table]], 'flow_fail', true)
+        rawset(_G --[[@as table]], 'flow_failed', 0)
+        rawset(sock, 'send_multipart', function(self, parts, timeout)
+            if rawget(_G --[[@as table]], 'flow_fail') and parts[2]:byte(1) == 0 then
+                rawset(_G --[[@as table]], 'flow_failed', rawget(_G --[[@as table]], 'flow_failed') + 1)
+                return nil, box.error.new({ type = 'ZMQError', reason = 'injected',
+                    code = require('errno').ETIMEDOUT })
+            end
+            return real(self, parts, timeout)
+        end)
+    end)
+end
+
+---How many DATA frames failed so far.
+---@param cg table
+---@return integer
+local function failed_handoffs(cg)
+    return cg.server:exec(function() return rawget(_G --[[@as table]], 'flow_failed') end)
+end
 
 -- One slow and one fast consumer of one queue: the slow one holds its
 -- window and gets no more, the fast one takes every other message at its
@@ -528,6 +561,27 @@ g.test_right_revoked = function(cg)
     local other = new_consumer(cg, { window = 10 })
     assert(other:consume(q))
     t.assert_covers(receive(other, 1, 5)[1], { payload = 'y', attempt = 1 })
+end
+
+-- A right taken away while a push waits for room in the HWM of its peer:
+-- the push is authorised again before every hand-over, so the consumer
+-- gets END with FORBIDDEN, not the message.
+g.test_revoked_while_handoff_waits = function(cg)
+    local topic, group = unique('t'), unique('g')
+    local name, keys = new_principal(cg, { consume = { topic }, groups = { group } })
+    local c = new_client(cg)
+    local cons = new_consumer(cg, { keys = keys, window = 10 })
+    local sub = assert(cons:subscribe(group, topic, 0)).sub
+    fail_handoffs(cg)
+    assert(c:publish(topic, 0, unique('p'), 1, 'secret'))
+    t.helpers.retrying({ timeout = 5 }, function() t.assert_ge(failed_handoffs(cg), 1) end)
+    cg.server:exec(function(n, k)
+        require('authz').put(n, k, { groups = true })
+        rawset(_G --[[@as table]], 'flow_fail', false)
+    end, { name, keys[1] })
+    local m, err = cons:recv(5)
+    t.assert_equals(m, nil, 'the message was pushed after its right was taken away')
+    t.assert_covers(err, { code = 'FORBIDDEN', ended = true, sub = sub })
 end
 
 -- A credit session of the flow socket, made by hand: its inbox and epoch.
