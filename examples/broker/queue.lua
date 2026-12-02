@@ -78,7 +78,7 @@ local M = {}
 ---Test hooks, nil in production.
 ---@class queue.TestHooks
 ---@field drop_reply? fun(request: table, reply: queue.Reply): boolean true: handle() sends no reply, as if it were lost after the work is done
----@field before_commit? fun(op: string) runs in a transaction just before box.commit(); may yield
+---@field before_commit? fun(op: string, reply: queue.Reply) runs in a transaction just before box.commit(), with the reply it will give; may yield
 
 ---@type queue.TestHooks
 M.test_hooks = {}
@@ -174,7 +174,7 @@ local function transaction(op, fn, ...)
             local reply = fn(...)
             local hook = M.test_hooks.before_commit
             if hook ~= nil then
-                hook(op)
+                hook(op, reply)
             end
             box.commit()
             return reply
@@ -272,13 +272,17 @@ local function release(t, now, delay)
     return false
 end
 
----The message whose current delivery is `token`, or nil. The token of the
----last delivery stays on the message until the next one replaces it.
+---The message whose current delivery is `token`, or nil: taken under that
+---token, and its deadline not passed at `now`. Past the deadline the
+---delivery is over, whether or not the expiry fiber has released the row
+---yet. The token of the last delivery stays on the message until the next
+---one replaces it.
 ---@param token string
+---@param now number
 ---@return queue.Row?
-local function delivery(token)
+local function delivery(token, now)
     local t = box.space.broker_queue.index.token:get({ token }) --[[@as queue.Row?]]
-    if t ~= nil and t.state == 'taken' then
+    if t ~= nil and t.state == 'taken' and now < t.at then
         return t
     end
     return nil
@@ -286,7 +290,8 @@ end
 
 ---@return queue.Reply
 local function stale()
-    return failure('STALE_TOKEN', 'the token is not the current delivery of a taken message')
+    return failure('STALE_TOKEN',
+        'the token is not the current delivery of a taken message, or its deadline has passed')
 end
 
 ---@return queue.Reply
@@ -298,12 +303,13 @@ local function ack(token)
             -- Acknowledged by this very token: a retry of the ACK.
             return { ok = true, msg_id = t.id, duplicate = true }
         end
-        t = delivery(token)
+        local now = fiber.time()
+        t = delivery(token, now)
         if t == nil then
             return stale()
         end
         s:update(t.id, { { '=', 'state', 'acked' },
-            { '=', 'at', fiber.time() + policy(t.queue).acked_retention } })
+            { '=', 'at', now + policy(t.queue).acked_retention } })
         return { ok = true, msg_id = t.id, duplicate = false }
     end)
 end
@@ -311,11 +317,12 @@ end
 ---@return queue.Reply
 local function nack(token, delay)
     return transaction('NACK', function()
-        local t = delivery(token)
+        local now = fiber.time()
+        local t = delivery(token, now)
         if t == nil then
             return stale()
         end
-        local dlq = release(t, fiber.time(), delay or 0)
+        local dlq = release(t, now, delay or 0)
         return { ok = true, msg_id = t.id, dlq = dlq }
     end)
 end
@@ -354,7 +361,7 @@ local function expire(now)
                 if t ~= nil and t.state == 'taken' and t.at <= now then
                     release(t, now, 0)
                 end
-                return { ok = true }
+                return { ok = true, msg_id = id }
             end)
             -- A failure (a conflict MAX_TRIES times too) ends the pass:
             -- the next one tries again.

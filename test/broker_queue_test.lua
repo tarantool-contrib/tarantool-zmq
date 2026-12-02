@@ -59,14 +59,29 @@ end
 
 local BASE_CFG = { expiry_interval = 0.05 }
 
----Set the policy of `queues` (names to policies) on the server.
+---Set the policy of `queues` (names to policies) on the server, and the
+---interval of the expiry fiber (BASE_CFG's by default).
 ---@param cg table
 ---@param queues table<string, table>
-local function set_policies(cg, queues)
-    cg.server:exec(function(cfg, q)
+---@param interval? number
+local function set_policies(cg, queues, interval)
+    cg.server:exec(function(cfg, q, i)
         cfg.queues = q
+        cfg.expiry_interval = i or cfg.expiry_interval
         require('queue').apply(cfg)
-    end, { BASE_CFG, queues })
+    end, { BASE_CFG, queues, interval })
+end
+
+---The state, token and `at` of a message on the server.
+---@param cg table
+---@param msg_id integer
+---@return {state: string, token: string?, at: number, now: number}
+local function row(cg, msg_id)
+    return cg.server:exec(function(id)
+        local tuple = box.space.broker_queue:get(id)
+        return { state = tuple.state, token = tuple.token, at = tuple.at,
+            now = require('fiber').time() }
+    end, { msg_id })
 end
 
 g.before_all(function(cg)
@@ -204,6 +219,108 @@ g.test_late_ack_refused = function(cg)
     -- Acknowledged: not delivered again, after its timeout too.
     fiber.sleep(0.3)
     t.assert_equals({ c:take(q) }, {})
+end
+
+-- The visibility timeout ends a delivery at its deadline, not at the next
+-- pass of the expiry fiber: past the deadline, ACK and NACK are refused
+-- while the row is still taken. An ACK done in time is still answered as
+-- done when it is sent again after the deadline.
+g.test_ack_nack_past_deadline = function(cg)
+    local q, p = unique('q'), unique('p')
+    set_policies(cg, { [q] = { visibility_timeout = 0.1 } }, 60)
+    local c = new_client(cg)
+    local id1 = assert(c:put(q, p, 1, 'a'))
+    local id2 = assert(c:put(q, p, 2, 'b'))
+    local id3 = assert(c:put(q, p, 3, 'c'))
+    local m1 = assert(c:take(q))
+    local m2 = assert(c:take(q))
+    local m3 = assert(c:take(q))
+    t.assert_equals({ m1.msg_id, m2.msg_id, m3.msg_id }, { id1, id2, id3 })
+    t.assert_equals({ c:ack(m3.token) }, { true, false })
+    fiber.sleep(0.2)
+    -- No pass of the expiry fiber since: the rows are still taken.
+    t.assert_covers(row(cg, id1), { state = 'taken', token = m1.token })
+    local _, err = c:ack(m1.token)
+    t.assert_covers(err, { code = 'STALE_TOKEN' })
+    _, err = c:nack(m2.token)
+    t.assert_covers(err, { code = 'STALE_TOKEN' })
+    t.assert_equals({ c:ack(m3.token) }, { true, true })
+    -- The refusals changed nothing; the expiry fiber makes the rows ready.
+    t.assert_covers(row(cg, id1), { state = 'taken', token = m1.token })
+    t.assert_covers(row(cg, id2), { state = 'taken', token = m2.token })
+    set_policies(cg, { [q] = { visibility_timeout = 0.1 } })
+    t.helpers.retrying({ timeout = 5 }, function()
+        t.assert_equals(row(cg, id2).state, 'ready')
+    end)
+    t.assert_covers(assert(c:take(q)), { msg_id = id1, attempt = 2 })
+    t.assert_covers(assert(c:take(q)), { msg_id = id2, attempt = 2 })
+end
+
+-- The expiry of a delivery races an ACK, then a NACK, of it: both read the
+-- row taken and change it, and each waits at a barrier before its commit
+-- until the other has come. One of them commits; the other is aborted by
+-- the conflict, runs again and finds the row changed. There is one outcome:
+-- the row is in the state of the one that won, under the token of the
+-- delivery, and the reply says which.
+g.test_expiry_races_ack_nack = function(cg)
+    for _, op in ipairs({ 'ACK', 'NACK' }) do
+        local q, p = unique('q'), unique('p')
+        set_policies(cg, { [q] = { visibility_timeout = 0.3 } })
+        local c = new_client(cg, { timeout = 10, retries = 0 })
+        local id = assert(c:put(q, p, 1, 'a'))
+        cg.server:exec(function(msg_id, name)
+            local queue = require('queue')
+            ---@type {arrived: integer, cond: any, conflicts: integer}
+            local race = { arrived = 0, cond = require('fiber').cond(),
+                conflicts = queue.conflicts }
+            package.loaded['test.queue_race'] = race
+            queue.test_hooks.before_commit = function(o, reply)
+                if reply.msg_id ~= msg_id or (o ~= name and o ~= 'EXPIRE') or
+                    race.arrived >= 2 then
+                    return
+                end
+                local arrived = race.arrived + 1 ---@type integer
+                race.arrived = arrived
+                if arrived >= 2 then
+                    race.cond:broadcast()
+                else
+                    race.cond:wait(5)
+                end
+            end
+        end, { id, op })
+        local m = assert(c:take(q))
+        local ok, res
+        if op == 'ACK' then
+            ok, res = c:ack(m.token)
+        else
+            ok, res = c:nack(m.token, 10)
+        end
+        local race = cg.server:exec(function()
+            ---@type {arrived: integer, conflicts: integer}
+            local r = package.loaded['test.queue_race']
+            package.loaded['test.queue_race'] = nil
+            require('queue').test_hooks.before_commit = nil
+            return { arrived = r.arrived, conflicts = require('queue').conflicts - r.conflicts }
+        end)
+        t.assert_equals(race.arrived, 2, op .. ': both came to the barrier')
+        t.assert_ge(race.conflicts, 1, op .. ': the loser conflicted')
+        local r = row(cg, id)
+        t.assert_equals(r.token, m.token, op)
+        if ok then
+            -- The ACK or NACK won; the expiry, run again, left the row.
+            if op == 'ACK' then
+                t.assert_equals(r.state, 'acked')
+            else
+                t.assert_equals(r.state, 'ready')
+                t.assert_gt(r.at, r.now + 5, 'NACK: ready after its delay')
+            end
+        else
+            -- The expiry won: the row is ready now, the ACK or NACK refused.
+            t.assert_covers(res, { code = 'STALE_TOKEN' }, op)
+            t.assert_equals(r.state, 'ready', op)
+            t.assert_le(r.at, r.now, op .. ': ready since the expiry')
+        end
+    end
 end
 
 -- After max_attempts deliveries, by NACK or by the visibility timeout, the

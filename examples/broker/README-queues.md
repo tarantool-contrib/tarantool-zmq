@@ -51,7 +51,7 @@ declaration. The codes added to stage 1's:
 
 | `code` | |
 |---|---|
-| `STALE_TOKEN` | ACK or NACK of a token that is not the current delivery of a taken message: the visibility timeout ended it, a NACK did, or the message was delivered again since |
+| `STALE_TOKEN` | ACK or NACK of a token that is not the current delivery of a taken message: its deadline has passed, a NACK ended it, or the message was delivered again since |
 | `SEQ_CONFLICT` | `seq` of this producer is kept with another queue or payload |
 | `CONFLICT` | the transaction was aborted by conflicts 32 times in a row; nothing changed, it can be sent again |
 
@@ -103,11 +103,13 @@ unknown (`queue_client.lua` says what to do after one, per request).
 
 **A token names one delivery.** TAKE makes a random 128-bit token and keeps
 it on the row. ACK and NACK find the row by the token and succeed only if
-it is in the `taken` state under that token; otherwise they get
-`STALE_TOKEN`. So an ACK that comes after the visibility timeout is
-refused, whether the message has been delivered again (it has another
-token) or not yet (it is `ready`): a late consumer never acknowledges a
-delivery that is not its own. One exception: an ACK of a token that already
+it is in the `taken` state under that token and its deadline has not
+passed by the broker's clock, read in the same transaction; otherwise they
+get `STALE_TOKEN`. So an ACK that comes after the visibility timeout is
+refused, whether the expiry fiber has released the message yet or not, and
+whether it has been delivered again since (it has another token) or not: a
+late consumer never acknowledges a delivery that is not its own, nor one
+whose time is up. One exception: an ACK of a token that already
 acknowledged its message is answered `ok` with `duplicate = true`, as long
 as the message is kept (`acked_retention`); without it, a retry of an ACK
 whose reply was lost would read as refused. A repeated NACK gets
@@ -130,16 +132,21 @@ takes that read the same message before either has prepared its claim
 conflict: MVCC aborts all but one at commit, and the aborted ones run again
 (32 times at most, then `CONFLICT`). The test makes every TAKE yield
 before its commit to force such overlaps, and checks that no message is
-delivered twice. The same holds between an ACK and the expiry of one
-delivery: one of them wins, and an ACK that loses is refused.
+delivered twice. The same holds between an ACK or a NACK and the expiry of
+one delivery, which the expiry fiber does in a transaction of its own: one
+of them commits, the other runs again and finds the row changed (a test
+holds both at a barrier before their commits). The row ends in one state,
+and an ACK or NACK that lost is refused.
 
 **The visibility timeout is a deadline on the broker's wall clock**, set by
-TAKE from the policy of the queue and stored in the row. The expiry fiber
+TAKE from the policy of the queue and stored in the row, as an absolute
+time. ACK and NACK are refused from the deadline on. The expiry fiber
 releases deliveries past their deadline once per `expiry_interval`, so a
-message comes back between the timeout and the timeout plus an interval
-(more behind a backlog); a deadline that passed while the broker was down
-is released by the first pass after the restart. A jump of the clock moves
-every deadline with it.
+message can be taken again between the deadline and the deadline plus an
+interval (more behind a backlog); a deadline that passed while the broker
+was down is released by the first pass after the restart. The stored
+deadlines do not move with the clock: a jump of the wall clock forward ends
+deliveries early, a jump back postpones their end.
 
 **The DLQ.** The NACK or the expiry of a message's delivery number
 `max_attempts` (by the policy of its queue) moves it to the queue
