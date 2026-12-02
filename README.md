@@ -459,7 +459,7 @@ What it returns:
 
 | | |
 |---|---|
-| `true, user_id[, metadata]` | 200: admitted. `user_id` is required for PLAIN and CURVE, at most 255 bytes without NUL; `metadata` is a table of byte strings without NUL |
+| `true, user_id[, metadata]` | 200: admitted. `user_id` is required for PLAIN and CURVE, at most 255 bytes of printable ASCII (RFC 27; anything else is refused, not rewritten); `metadata` is a table of byte strings without NUL |
 | `false[, reason]` | 400: refused. A `reason` goes into the status text as printable ASCII (`?` for any other byte), at most 255 bytes; libzmq does not pass it to the client |
 | `nil[, reason]` | 300: a temporary failure (a backend is unavailable); PLAIN and CURVE disconnect the client without an ERROR command, and it reconnects |
 | an error, anything else | 500: refused, logged with the mechanism, domain and address, and the type and code of a `box.error`: never the error's text, which may hold the credentials |
@@ -471,9 +471,9 @@ its fields. The exception is a request of fewer than two frames after its
 envelope: it has no request id to answer with, so it is dropped (and
 logged). libzmq never sends one. The connection gets `user_id` and the metadata as properties of its
 messages: `sock:recv({meta = {'X-Tenant'}})` returns them with `User-Id`.
-libzmq hands a property to the application as a C string, so a `user_id`
-or a metadata value with a NUL in it is an error of the handler (500), not
-a value cut short.
+libzmq hands a property to the application as a C string, so a metadata
+value with a NUL in it is an error of the handler (500), not a value cut
+short, and so is a `user_id` that is not printable ASCII.
 Metadata names are ZMTP property names (1 to 255 of `A-Za-z0-9-_.+`); the
 names libzmq sets (`User-Id`, `Socket-Type`, `Routing-Id`, `Peer-Address`,
 `Identity`, and its private `__fd`) are refused in any case, so are two

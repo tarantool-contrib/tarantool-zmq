@@ -409,6 +409,11 @@ g.test_nul_and_lengths = function(cg)
         { 'handshake_failed_auth', 500 })
     t.assert_equals({ try({ true, string.rep('u', 256) }) },
         { 'handshake_failed_auth', 500 })
+    -- A user id is printable ASCII (RFC 27).
+    t.assert_equals({ try({ true, 'alic\195\169' }) }, { 'handshake_failed_auth', 500 })
+    t.assert_equals({ try({ true, 'tab\tname' }) }, { 'handshake_failed_auth', 500 })
+    t.assert_equals({ try({ true, 'del\127' }) }, { 'handshake_failed_auth', 500 })
+    t.assert_equals(try({ true, ' ~printable~ ' }), 'ok')
     -- The longest user id and a long value come whole.
     local user, value = string.rep('u', 255), string.rep('v', 1000) .. '\1\255'
     result = { true, user, { ['X-Tenant'] = value } }

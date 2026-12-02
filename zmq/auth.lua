@@ -305,8 +305,10 @@ local function reply_of(req, id, ok, a, b)
         if (a == nil or a == '') and req.mechanism ~= 'NULL' then
             error(('zmq.auth: an allow of %s needs a user id'):format(req.mechanism), 0)
         end
-        if a ~= nil and (#a > TEXT_MAX or a:find('\0', 1, true)) then
-            error(('zmq.auth: the user id must be at most %d bytes without NUL')
+        -- RFC 27: a string of at most 255 ASCII characters; printable,
+        -- so that what an application reads and logs is what it compares.
+        if a ~= nil and (#a > TEXT_MAX or a:find('[^\32-\126]')) then
+            error(('zmq.auth: the user id must be at most %d bytes of printable ASCII')
                 :format(TEXT_MAX), 0)
         end
         return reply(id, '200', nil, a, encode_metadata(b))
