@@ -624,8 +624,9 @@ jobs:
         if: failure() || cancelled()
         run: grep -E 'Start test|marked as (fail|error)' /tmp/t/luatest.log | tail -n 40
 
-  # A tag v* that passed the gates is packed: the .tt archive, the binary
-  # rock, the source rock and the rockspec. In Ubuntu 22.04: a module needs
+  # A tag v* that passed the gates is packed: the binary rock, the source
+  # rock and the rockspec, and the notes of its release are taken from
+  # CHANGELOG.md. In Ubuntu 22.04: a module needs
   # glibc symbols no newer than the headers of its build, and that of
   # ubuntu-latest (2.39) would leave Ubuntu 22.04 and Debian 12 out; built
   # there the module needs 2.34, the minimum declared, which the check of
@@ -649,12 +650,23 @@ jobs:
           apt-get install -y --no-install-recommends \
             ca-certificates git build-essential pkg-config cmake binutils unzip
 
-      # The whole history: the version of the package is git describe's.
+      # The whole history, for the version of git describe. The VERSION
+      # file overrides it and names the version of the package; the pack
+      # below refuses a tag other than v<VERSION>.
       - uses: actions/checkout@v7
         with:
           submodules: true
           fetch-depth: 0
           persist-credentials: false
+
+      # The notes of the release, the section of the version in
+      # CHANGELOG.md: before the build, which a tag with none is not worth.
+      - name: Take the notes of the release
+        run: |
+          mkdir -p "$RUNNER_TEMP/notes"
+          .github/changelog-notes.sh "$GITHUB_REF_NAME" > "$RUNNER_TEMP/notes/notes.md" ||
+            { echo "::error::CHANGELOG.md has no section of $GITHUB_REF_NAME"; exit 1; }
+          cat "$RUNNER_TEMP/notes/notes.md"
 
       # The checkout belongs to the runner's user, not to root of the
       # container: git, which tt runs for the version, refuses it otherwise.
@@ -675,11 +687,14 @@ jobs:
 
       - name: Pack
         run: |
-          tt package pack --format tt,rock,rock-src
+          tt package pack --format rock,rock-src
           ls -l _build/pack
-          # A version off the tag, of a dirty tree or of commits after it,
-          # is not a release.
-          if ls _build/pack | grep -E 'dirty|[-.]dev\.'; then
+          # A version off the tag, of a dirty tree (1.0.0.dirty) or of
+          # commits after it (1.0.1.dev.1.g<sha>), is not a release. The
+          # LuaRocks version of the tag v1.0.0-rc1 is 1.0.0.rc1.
+          version=${GITHUB_REF_NAME#v}
+          if ls _build/pack | grep -E 'dirty|[-.]dev\.' ||
+              [ ! -f "_build/pack/zmq-${version//-/.}-1.rockspec" ]; then
             echo "::error::the packed version is not that of $GITHUB_REF_NAME"
             exit 1
           fi
@@ -701,14 +716,24 @@ jobs:
           .github/check-module.sh "$dir/lib/zmq/lib.so" .tarantool/bin/tarantool \
             .tarantool/include/tarantool/module.h 2.34
 
+      # The rocks and the rockspec alone: not the LuaRocks manifests nor
+      # the rock index tt writes beside them.
       - uses: actions/upload-artifact@v7
         with:
           name: pack
-          path: _build/pack/
+          path: |
+            _build/pack/*.rock
+            _build/pack/*.rockspec
+          if-no-files-found: error
+          retention-days: 7
+      - uses: actions/upload-artifact@v7
+        with:
+          name: notes
+          path: ${{ runner.temp }}/notes/notes.md
           if-no-files-found: error
           retention-days: 7
 
-  # The packs become a GitHub Release.
+  # The packs become a GitHub Release, with the notes of CHANGELOG.md.
   release:
     needs: pack
     runs-on: ubuntu-latest
@@ -720,6 +745,10 @@ jobs:
         with:
           name: pack
           path: pack
+      - uses: actions/download-artifact@v8
+        with:
+          name: notes
+          path: notes
 
       - name: Publish the release
         env:
@@ -727,12 +756,14 @@ jobs:
           GH_REPO: ${{ github.repository }}
           TAG: ${{ github.ref_name }}
         run: |
-          ls -l pack
+          ls -l pack notes
+          test -s notes/notes.md
           if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" pack/* --clobber
+            gh release upload "$TAG" pack/*.rock pack/*.rockspec --clobber
+            gh release edit "$TAG" --notes-file notes/notes.md
           else
             prerelease=
             case $TAG in *-*) prerelease=--prerelease ;; esac
-            gh release create "$TAG" pack/* --verify-tag \
-              --title "$TAG" --generate-notes $prerelease
+            gh release create "$TAG" pack/*.rock pack/*.rockspec --verify-tag \
+              --title "$TAG" --notes-file notes/notes.md $prerelease
           fi
