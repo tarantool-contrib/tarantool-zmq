@@ -25,7 +25,7 @@ local zmq = require('zmq')
 -- endpoint once it serves; when its stdin is closed it prints the number
 -- of transactions MVCC aborted by a conflict and exits.
 if arg[1] == 'serve' then
-    local mode, dir = arg[2], arg[3]
+    local mode, dir = arg[2], fio.abspath(arg[3])
     box.cfg({
         work_dir = dir,
         wal_mode = mode,
@@ -272,6 +272,9 @@ if arg[1] ~= nil then
 else
     base = assert(fio.tempdir())
 end
+-- Absolute: the broker process changes its directory to its work_dir, and
+-- then opens its log by the path it was given.
+base = fio.abspath(base)
 print(('queue bench: %s s per scenario, %d B payloads, %s'):format(duration, #PAYLOAD,
     _TARANTOOL))
 local ok, err = pcall(function()

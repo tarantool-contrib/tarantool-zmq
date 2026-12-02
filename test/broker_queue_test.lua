@@ -658,3 +658,81 @@ g.test_config_and_integers = function(cg)
         queue.apply(base)
     end, { BASE_CFG, q })
 end
+
+-- The bench of the queues, run as a user would: a process of its own,
+-- with a relative DIR. No broker of luatest's is needed.
+local gb = t.group('broker_queue_bench')
+
+---The tarantool this process runs, to run another: arg[-1], looked up in
+---PATH when it is a bare name; /proc/self/exe of Linux else.
+---@return string?
+local function tarantool()
+    local exe = arg[-1]
+    if exe ~= nil and not exe:find('/') then
+        for dir in (os.getenv('PATH') or ''):gmatch('[^:]+') do
+            local path = fio.pathjoin(dir, exe)
+            if fio.path.is_file(path) then
+                exe = path
+                break
+            end
+        end
+    end
+    if exe ~= nil and exe:find('/') and fio.path.is_file(exe) then
+        return fio.abspath(exe)
+    end
+    return fio.readlink('/proc/self/exe')
+end
+
+-- DIR relative to the current directory, which holds other files: the
+-- bench runs, makes its directory in DIR and removes that one alone.
+gb.test_relative_dir = function()
+    local popen = require('popen')
+    local clock = require('clock')
+    local cwd = assert(fio.tempdir())
+    local parent = fio.pathjoin(cwd, 'parent')
+    assert(fio.mkdir(parent))
+    local marker = fio.pathjoin(parent, 'marker')
+    local f = assert(fio.open(marker, { 'O_CREAT', 'O_WRONLY' }, tonumber('644', 8)))
+    f:write('keep')
+    f:close()
+    local exe = assert(tarantool(), 'no tarantool to run')
+    -- The modules this process finds from the root of the checkout (zmq of
+    -- zmq/, zmq.lib of .rocks/), for the bench to find from another
+    -- directory.
+    local env = {
+        PATH = os.getenv('PATH') or '/usr/bin:/bin',
+        LUA_PATH = ('%s/?.lua;%s/?/init.lua;%s/.rocks/share/tarantool/?.lua;' ..
+            '%s/.rocks/share/tarantool/?/init.lua;;'):format(root, root, root, root),
+        LUA_CPATH = ('%s/.rocks/lib/tarantool/?.so;;'):format(root),
+    }
+    local ph = assert(popen.new({ '/bin/sh', '-c', 'cd "$1" && exec "$2" "$3" "$4" "$5"',
+        'sh', cwd, exe, fio.pathjoin(example, 'queue_bench.lua'), 'parent', '0.05' }, {
+        stdin = popen.opts.DEVNULL, stdout = popen.opts.PIPE, stderr = popen.opts.STDOUT,
+        env = env,
+    }))
+    local deadline = clock.monotonic() + 120
+    local out = {}
+    while clock.monotonic() < deadline do
+        local chunk = ph:read({ timeout = deadline - clock.monotonic() })
+        if chunk == nil or chunk == '' then
+            break
+        end
+        out[#out + 1] = chunk
+    end
+    local status = ph:wait({ timeout = math.max(0.1, deadline - clock.monotonic()) })
+    if status == nil then
+        ph:signal(popen.signal.SIGKILL)
+        ph:wait()
+    end
+    ph:close()
+    local output = table.concat(out)
+    local left = fio.listdir(parent)
+    fio.rmtree(cwd)
+    local code ---@type integer?
+    if status ~= nil then
+        code = status.exit_code
+    end
+    t.fail_if(code ~= 0, 'the bench failed:\n' .. output)
+    t.assert_str_contains(output, 'wal.mode = fsync')
+    t.assert_equals(left, { 'marker' }, output)
+end
