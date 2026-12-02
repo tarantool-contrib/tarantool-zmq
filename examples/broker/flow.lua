@@ -436,15 +436,39 @@ local function owns(sub)
     return s ~= nil and s.epoch == sub.epoch
 end
 
----Whether this instance may push now: always without the role ha (no
----fence of the broker); under it, only while it is the serving leader
----(README-ha.md), so a demoted leader pushes nothing. It does not yield,
----and is asked right before each hand-over.
+---Whether this instance may push now, or (`write`) claim or give a claim
+---back: always without the role ha (no fence of the broker); under it,
+---only while it may serve, as a request (README-ha.md): the serving
+---leader, with the runtime the guarantees need. So a demoted leader, or
+---one that lost a prerequisite, pushes nothing. It does not yield, and is
+---asked right before each hand-over and before each section of storage().
+---@param write? boolean
 ---@return boolean
-local function may_push()
+local function may_push(write)
     local broker = package.loaded['broker']
     local fence = broker ~= nil and broker.fence or nil
-    return fence == nil or fence.serves == nil or fence.serves()
+    return fence == nil or fence.serves == nil or fence.serves(write)
+end
+
+---Run fn(...), a section of a subscription's fiber that touches the
+---spaces, counted with the broker's requests in flight, so that
+---broker.drain() waits for it (the activation of the role ha does before
+---it changes the spaces); entered only while may_push(write), with no
+---yield from that check to the count: a closed fence lets no new section
+---in. True and the results of fn; or false, and fn did not run.
+---@param write boolean
+---@param fn function
+---@return boolean entered
+---@return any ...
+local function storage(write, fn, ...)
+    if not may_push(write) then
+        return false
+    end
+    local broker = package.loaded['broker']
+    if broker == nil then
+        return true, fn(...)
+    end
+    return true, broker.in_flight(fn, ...)
 end
 
 ---Give back a delivery that a subscription claimed and will not push: the
@@ -453,7 +477,7 @@ end
 ---back. Only while its token is still the delivery and its deadline has
 ---not passed; past it, expiry releases the message as any other.
 ---@param token string
-local function release_claim(token)
+local function give_back(token)
     local ok, err = pcall(function()
         box.begin()
         local s = box.space.broker_queue
@@ -470,6 +494,16 @@ local function release_claim(token)
     end
     if not ok then
         log.warn('broker.flow: a claim not given back, expiry will: %s', tostring(err))
+    end
+end
+
+---give_back() as a section of storage(); while the fence is closed, the
+---claim is left to expiry.
+---@param token string
+local function release_claim(token)
+    if not storage(true, give_back, token) then
+        log.warn('broker.flow: a claim not given back while the instance does not serve; ' ..
+            'expiry will')
     end
 end
 
@@ -631,15 +665,17 @@ local function queue_turn(sub)
     end
     local claim = sub.claim
     if claim == nil then
-        if not may_push() then
-            -- Not the serving leader: nothing to claim for a push. Waits
-            -- as a hand-over to be tried again does: `dirty` stays, for
-            -- when it serves again.
+        local dirty = sub.dirty
+        sub.dirty = false
+        local entered, reply = storage(true, queue.handle, { 0, 'TAKE', sub.queue }, sub.meta)
+        if not entered then
+            -- The instance may not serve: nothing to claim for a push. It
+            -- waits as a hand-over to be tried again does, the change of
+            -- the source kept for when it serves again.
+            sub.dirty = dirty
             handoff_wait(sub)
             return
         end
-        sub.dirty = false
-        local reply = queue.handle({ 0, 'TAKE', sub.queue }, sub.meta)
         if reply == nil then
             wait_source(sub) -- a test hook dropped it
             return
@@ -670,7 +706,12 @@ local function queue_turn(sub)
     if not owns(sub) then
         end_sub(sub, 'stale') -- sub_loop gives the claim back
         return
-    elseif not claim_valid(claim.token) then
+    end
+    local entered, valid = storage(false, claim_valid, claim.token)
+    if not entered then
+        handoff_wait(sub) -- the claim is kept
+        return
+    elseif not valid then
         sub.claim = nil
         return
     end

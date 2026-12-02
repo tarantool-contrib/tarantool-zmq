@@ -648,12 +648,13 @@ end
 ---request, a reply that refuses it or nil, and `release(request, reply)`
 ---after, the reply to send in place of `reply`, which they send at once:
 ---nothing yields from the last check of release() to the send. Pushes
----(flow.lua) ask `serves()` right before each hand-over, which does not
----yield: they go only while it is true.
+---(flow.lua) ask `serves()` right before each hand-over, and
+---`serves(write)` before each section that touches the spaces, which
+---does not yield: they go only while it is true.
 ---@class broker.Fence
 ---@field admit fun(request: any): broker.Reply?
 ---@field release fun(request: any, reply: broker.Reply): broker.Reply
----@field serves? fun(): boolean
+---@field serves? fun(write?: boolean): boolean
 
 ---@type broker.Fence?
 M.fence = nil
@@ -745,14 +746,34 @@ local function on_message(frames, meta)
     return reply
 end
 
--- The requests in flight in the serving fibers: received, their reply not
--- sent yet. `idle` is broadcast when the count drops to zero.
+-- The requests in flight in the serving fibers (received, their reply not
+-- sent yet), and the sections of the fibers of flow.lua that touch the
+-- spaces. `idle` is broadcast when the count drops to zero.
 local inflight = 0
 local idle = fiber.cond() --[[@as broker.Cond]]
 
+---Run fn(...) counted in flight: drain() waits for it. Its results; it
+---raises what fn raises. Nothing yields before the count.
+---@param fn function
+---@return any ...
+function M.in_flight(fn, ...)
+    inflight = inflight + 1
+    local res = pack(pcall(fn, ...))
+    inflight = inflight - 1
+    if inflight == 0 then
+        idle:broadcast()
+    end
+    if not res[1] then
+        error(res[2], 0)
+    end
+    return unpack(res, 2, res.n)
+end
+
 ---Wait, `timeout` seconds at most, until no request is in flight in the
----serving fibers: true if none is. The role ha drains so before it makes
----the spaces synchronous, its fence closed (README-ha.md, Activation).
+---serving fibers and no section of flow.lua touches the spaces: true if
+---none does. The role ha drains so before it makes the spaces
+---synchronous, its fence closed (README-ha.md, Activation); flow.lua
+---enters no new section while the fence is closed.
 ---@param timeout number
 ---@return boolean
 function M.drain(timeout)
@@ -911,20 +932,12 @@ local function serve_loop(s)
                     -- Sent as soon as on_message() returns: under the role
                     -- ha, nothing yields from its last check of the leader
                     -- to the send (a send that does not wait).
-                    inflight = inflight + 1
-                    local done, err = pcall(function()
+                    M.in_flight(function()
                         local reply = on_message(frames, meta)
                         if reply ~= nil then
                             send_reply(sock, envelope, reply)
                         end
                     end)
-                    inflight = inflight - 1
-                    if inflight == 0 then
-                        idle:broadcast()
-                    end
-                    if not done then
-                        error(err, 0)
-                    end
                 end
             end
         end

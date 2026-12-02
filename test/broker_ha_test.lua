@@ -27,6 +27,7 @@ local example = fio.pathjoin(root, 'examples', 'broker')
 ---@diagnostic disable-next-line: inject-field
 package.path = example .. '/?.lua;' .. package.path
 local client = require('client')
+local consumer = require('consumer')
 local queue_client = require('queue_client')
 
 local g = t.group('broker_ha')
@@ -64,12 +65,14 @@ local function free_ports(n)
 end
 
 ---The config: a replicaset of a, b and c, each with the ROUTER of the
----broker on its own endpoint, CURVE with the secret key `server_secret`.
+---broker on its own endpoint, and the ROUTER of its pushes (flow.lua,
+---stage 5) on another, CURVE with the secret key `server_secret`.
 ---@param endpoints table<string, string>
+---@param flows table<string, string> the endpoints of the pushes
 ---@param server_secret string
----@param no_ha? boolean without the role ha: the broker of stages 1, 2 and 4 on the replicaset
+---@param no_ha? boolean without the role ha: the broker of stages 1, 2, 4 and 5 on the replicaset
 ---@return table
-local function make_config(endpoints, server_secret, no_ha)
+local function make_config(endpoints, flows, server_secret, no_ha)
     local b = cbuilder:new()
         :set_global_option('database.use_mvcc_engine', true)
         :set_global_option('database.txn_synchro_timeout', 365 * 86400)
@@ -84,7 +87,8 @@ local function make_config(endpoints, server_secret, no_ha)
             { 'broker', 'queue', 'ha', 'zmq.role' })
         :set_global_option('roles_cfg', {
             broker = { retention = { interval = 0.05 }, context = 'broker',
-                sockets = { 'broker' }, workers = 32 },
+                sockets = { 'broker' }, workers = 32,
+                flow = { socket = 'flow', lease = 1, poll = 0.05 } },
             queue = { expiry_interval = 0.05, default = { visibility_timeout = 1 } },
         })
         :use_group('g')
@@ -93,10 +97,16 @@ local function make_config(endpoints, server_secret, no_ha)
         b:add_instance(name, { roles_cfg = { ['zmq.role'] = {
             context = { name = 'broker' },
             on_change = not no_ha and 'ha.on_change' or nil,
-            sockets = { broker = {
-                type = 'router', bind = endpoints[name], when = 'any',
-                options = { curve_server = true, curve_secretkey = server_secret },
-            } },
+            sockets = {
+                broker = {
+                    type = 'router', bind = endpoints[name], when = 'any',
+                    options = { curve_server = true, curve_secretkey = server_secret },
+                },
+                flow = {
+                    type = 'router', bind = flows[name], when = 'any',
+                    options = { curve_server = true, curve_secretkey = server_secret },
+                },
+            },
         } } })
     end
     return b:config()
@@ -226,6 +236,21 @@ local function new_queue_client(cg, name)
     return q
 end
 
+---A push consumer of `name` (flow.lua) with a client of its own; closed
+---with the clients.
+---@param cg table
+---@param name string
+---@param window integer
+---@return broker.Consumer
+local function new_consumer(cg, name, window)
+    local opts = client_opts(cg, name)
+    local cons = assert(consumer.new({ client = new_client(cg, name), connect = cg.flows[name],
+        context = cg.ctx, window = window, server_key = opts.server_key,
+        public_key = opts.public_key, secret_key = opts.secret_key }))
+    table.insert(cg.consumers, cons)
+    return cons
+end
+
 ---Run fn(...) in a fiber: a channel that gets the table of its results.
 ---@param fn function
 ---@return table
@@ -299,16 +324,17 @@ local function reconnect(cg)
 end
 
 g.before_each(function(cg)
-    local ports = free_ports(#NAMES)
-    cg.endpoints, cg.all = {}, {}
+    local ports = free_ports(2 * #NAMES)
+    cg.endpoints, cg.flows, cg.all = {}, {}, {}
     for i, name in ipairs(NAMES) do
         cg.endpoints[name] = 'tcp://127.0.0.1:' .. ports[i]
+        cg.flows[name] = 'tcp://127.0.0.1:' .. ports[#NAMES + i]
         cg.all[i] = cg.endpoints[name]
     end
     cg.server_public, cg.server_secret = zmq.curve_keypair()
     cg.admin_keys = { zmq.curve_keypair() }
     local lua_path = example .. '/?.lua;' .. (os.getenv('LUA_PATH') or ';')
-    cg.cluster = cluster:new(make_config(cg.endpoints, cg.server_secret),
+    cg.cluster = cluster:new(make_config(cg.endpoints, cg.flows, cg.server_secret),
         { env = { LUA_PATH = lua_path } }, { auto_cleanup = false })
     cg.cluster:start()
     promote(cg, 'a')
@@ -318,10 +344,13 @@ g.before_each(function(cg)
             queues = { produce = true, consume = true } })
     end, { cg.admin_keys[1] })
     cg.ctx = zmq.context({ linger = 0 })
-    cg.clients = {}
+    cg.clients, cg.consumers = {}, {}
 end)
 
 g.after_each(function(cg)
+    for _, cons in ipairs(cg.consumers or {}) do
+        cons:close()
+    end
     for _, c in ipairs(cg.clients or {}) do
         c:close()
     end
@@ -877,21 +906,63 @@ gc.test_buffered_reply_wins_over_refusal = function(cg)
     t.assert_equals(cg.client.pending, {})
 end
 
+-- A runtime prerequisite of the role lost while subscriptions live
+-- (txn_synchro_timeout lowered below its bound): the leader neither pushes
+-- nor claims, as it refuses requests; nothing asks admit() first. Each
+-- consumer holds the one credit of its window with a message not finished,
+-- so the next message is published and not pushed; finishing it gives
+-- the credit back once the prerequisite is gone.
+g.test_prerequisite_lost_stops_pushing = function(cg)
+    local c = new_client(cg, 'a')
+    local topic, queue = unique('t'), unique('q')
+    local stream = new_consumer(cg, 'a', 1)
+    assert(stream:subscribe(unique('g'), topic, 0))
+    local q = new_consumer(cg, 'a', 1)
+    assert(q:consume(queue))
+    assert(c:publish(topic, 0, unique('p'), 1, 'a'))
+    assert(c:request('PUT', queue, unique('p'), 1, 'x'))
+    local first = assert(stream:recv(10))
+    local qfirst = assert(q:recv(10))
+    assert(c:publish(topic, 0, unique('p'), 1, 'b'))
+    assert(c:request('PUT', queue, unique('p'), 1, 'y'))
+    cg.cluster.a:exec(function()
+        box.cfg({ txn_synchro_timeout = 0.1 })
+    end)
+    stream:done(first)
+    q:done(qfirst)
+    local m = stream:recv(1)
+    t.assert_equals(m, nil, 'pushed without the prerequisites')
+    m = q:recv(0.1)
+    t.assert_equals(m, nil, 'pushed without the prerequisites')
+    -- y is never claimed (x, not acknowledged, may be ready again).
+    t.assert_equals(cg.cluster.a:exec(function(name)
+        local attempts = {}
+        for _, row in box.space.broker_queue.index.take:pairs({ name }) do
+            if row.payload == 'y' then
+                attempts[#attempts + 1] = { row.state, row.attempt }
+            end
+        end
+        return attempts
+    end, { queue }), { { 'ready', 0 } }, 'claimed without the prerequisites')
+    t.assert_equals(cg.cluster.a:exec(function() return require('ha').serving() end), false)
+end
+
 -- Activation: the role ha added by a reload to a replicaset whose broker
 -- serves already, its spaces asynchronous. a is the leader.
 local ga = t.group('broker_ha_activation')
 
 ga.before_each(function(cg)
-    local ports = free_ports(#NAMES)
-    cg.endpoints, cg.all = {}, {}
+    local ports = free_ports(2 * #NAMES)
+    cg.endpoints, cg.flows, cg.all = {}, {}, {}
     for i, name in ipairs(NAMES) do
         cg.endpoints[name] = 'tcp://127.0.0.1:' .. ports[i]
+        cg.flows[name] = 'tcp://127.0.0.1:' .. ports[#NAMES + i]
         cg.all[i] = cg.endpoints[name]
     end
     cg.server_public, cg.server_secret = zmq.curve_keypair()
     cg.admin_keys = { zmq.curve_keypair() }
     local lua_path = example .. '/?.lua;' .. (os.getenv('LUA_PATH') or ';')
-    cg.cluster = cluster:new(make_config(cg.endpoints, cg.server_secret, true),
+    cg.cluster = cluster:new(make_config(cg.endpoints, cg.flows, cg.server_secret, true),
         { env = { LUA_PATH = lua_path } }, { auto_cleanup = false })
     cg.cluster:start()
     t.helpers.retrying({ timeout = 30 }, function()
@@ -909,10 +980,13 @@ ga.before_each(function(cg)
             queues = { produce = true, consume = true } })
     end, { cg.admin_keys[1] })
     cg.ctx = zmq.context({ linger = 0 })
-    cg.clients = {}
+    cg.clients, cg.consumers = {}, {}
 end)
 
 ga.after_each(function(cg)
+    for _, cons in ipairs(cg.consumers or {}) do
+        cons:close()
+    end
     for _, c in ipairs(cg.clients or {}) do
         c:close()
     end
@@ -927,7 +1001,7 @@ end)
 ---@param cg table
 ---@return table
 local function activate(cg)
-    cg.cluster:sync(make_config(cg.endpoints, cg.server_secret))
+    cg.cluster:sync(make_config(cg.endpoints, cg.flows, cg.server_secret))
     for _, name in ipairs({ 'b', 'c' }) do
         cg.cluster[name]:exec(function()
             require('config'):reload()
@@ -1035,4 +1109,59 @@ ga.test_inflight_drained = function(cg)
     t.helpers.retrying({ timeout = 10 }, function()
         t.assert_equals({ c:publish(topic, 0, producer, 1, 'inflight') }, { 0, true })
     end)
+end
+
+-- A TAKE of a queue subscription (flow.lua) held before its commit when
+-- the activation starts: the activation waits for it before it makes the
+-- spaces synchronous, as for a request; and the claim is not pushed before
+-- the setup is done.
+ga.test_flow_take_drained = function(cg)
+    local queue = unique('q')
+    local q = new_consumer(cg, 'a', 1)
+    assert(q:consume(queue))
+    cg.cluster.a:exec(function()
+        local sock = assert(require('zmq.role').socket('flow'))
+        local real = sock.send_multipart
+        rawset(_G --[[@as table]], 'ha_pushes', {})
+        rawset(sock, 'send_multipart', function(self, parts, timeout)
+            if parts[2]:byte(1) == 0 then
+                local ha = package.loaded.ha
+                table.insert(rawget(_G --[[@as table]], 'ha_pushes') --[[@as table]],
+                    ha ~= nil and ha.serving() and box.space.broker_queue.is_sync)
+            end
+            return real(self, parts, timeout)
+        end)
+        rawset(_G --[[@as table]], 'ha_take_held', false)
+        rawset(_G --[[@as table]], 'ha_take_release', false)
+        require('queue').test_hooks.before_commit = function(op)
+            if op == 'TAKE' then
+                rawset(_G --[[@as table]], 'ha_take_held', true)
+                while not rawget(_G --[[@as table]], 'ha_take_release') do
+                    package.loaded.fiber.sleep(0.01)
+                end
+            end
+        end
+    end)
+    assert(new_client(cg, 'a'):request('PUT', queue, unique('p'), 1, 'x'))
+    t.helpers.retrying({ timeout = 10 }, function()
+        t.assert(cg.cluster.a:exec(function()
+            return rawget(_G --[[@as table]], 'ha_take_held')
+        end), 'the TAKE is held')
+    end)
+    local reloaded = activate(cg)
+    fiber.sleep(0.3)
+    -- The activation waits for the TAKE in flight.
+    t.assert_equals(reloaded:get(0), nil)
+    t.assert_equals(a_sync(cg), false)
+    cg.cluster.a:exec(function()
+        require('queue').test_hooks.before_commit = nil
+        rawset(_G --[[@as table]], 'ha_take_release', true)
+    end)
+    t.assert_equals(result(reloaded), { true })
+    t.assert_equals(a_sync(cg), true)
+    -- Pushed once the setup is done, not before.
+    t.assert_covers(assert(q:recv(10)), { payload = 'x' })
+    t.assert_equals(cg.cluster.a:exec(function()
+        return rawget(_G --[[@as table]], 'ha_pushes')
+    end), { true })
 end

@@ -332,6 +332,30 @@ local function recheck_prerequisites()
     return false
 end
 
+---Why this instance may not serve now, or nil if it may: the one check
+---of a request on arrival (admit), of a reply right before its send
+---(release) and of a push or a claim of flow.lua (serves). The runtime
+---prerequisites are checked again, and the fence closes when one is
+---missing; then the serving flag and the leadership; with `write`, for
+---what may write, the replicaset must have its quorum of instances
+---registered too. Nothing yields.
+---@param write boolean
+---@return 'setup'|'leader'|'quorum'|nil
+local function ineligible(write)
+    if serving then
+        recheck_prerequisites()
+    end
+    if not serving and M.is_leader() then
+        return 'setup'
+    elseif not (serving and M.is_leader()) then
+        return 'leader'
+    end
+    if write and not quorum_registered() then
+        return 'quorum'
+    end
+    return nil
+end
+
 ---The first check, before the request is handled: a request that comes
 ---while this instance is not the serving leader gets NOT_LEADER and is not
 ---handled; nil lets it through.
@@ -339,16 +363,13 @@ end
 ---@return table?
 local function admit(request)
     local id = type(request) == 'table' and request[1] or nil
-    if serving then
-        recheck_prerequisites()
-    end
-    if not serving and M.is_leader() then
+    local why = ineligible(true)
+    if why == 'setup' then
         return not_leader(id, false, 'this instance is the leader but does not serve ' ..
             'yet: its HA setup is not done')
-    elseif not (serving and M.is_leader()) then
+    elseif why == 'leader' then
         return not_leader(id, false)
-    end
-    if not quorum_registered() then
+    elseif why == 'quorum' then
         return not_leader(id, false, 'the replicaset has fewer instances than its quorum yet')
     end
     return nil
@@ -380,19 +401,22 @@ local function release(request, reply)
         reply = confirmed_take(reply)
     end
     -- The check: nothing yields from here to the return.
-    if not (serving and M.is_leader()) then
+    if ineligible(false) ~= nil then
         serving = false
         return not_leader(id, reply.unknown == true or (reply.ok == true and not READS[op]))
     end
     return reply
 end
 
----The check of a push (flow.lua), right before its hand-over: whether
----this instance is the serving leader, as the last check of release(); if
----not, it stops serving. Nothing yields.
+---The check of a push (flow.lua), right before its hand-over, and of a
+---section of a subscription that reads or writes the spaces, before it
+---starts (`write`: a TAKE claim, a claim given back): whether this
+---instance may serve, as admit() and release() check it; if not, it stops
+---serving, as release() does. Nothing yields.
+---@param write? boolean
 ---@return boolean
-local function serves()
-    if not (serving and M.is_leader()) then
+local function serves(write)
+    if ineligible(write == true) ~= nil then
         serving = false
         return false
     end

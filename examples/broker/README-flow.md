@@ -152,10 +152,16 @@ and ends the subscription when that reply comes.
 * **Only the serving leader pushes (stage 3).** Under the role `ha`
   ([README-ha.md](README-ha.md)), SUBSCRIBE and CONSUME are fenced as any
   request, and every push asks the fence again, last of the checks above
-  and with no yield before the hand-over: an instance that is not the
-  serving leader (demoted, or its HA setup not done) pushes nothing and
-  claims nothing; its subscriptions wait, as at a full HWM, and push again
-  if it serves again. What they read is read-confirmed, and a queue claim
+  and with no yield before the hand-over; so does every section of a
+  subscription that touches the spaces (a TAKE claim, the claim read
+  again, a claim given back) before it starts. It is the check that a
+  request gets: the serving leader, with the runtime prerequisites of
+  the role checked again (a claim also needs the quorum of instances
+  registered). An instance that is not the serving leader (demoted, its
+  HA setup not done, a prerequisite lost) pushes nothing and claims
+  nothing; its subscriptions wait, as at a full HWM, and push again if it
+  serves again. Those sections count as requests in flight: the
+  activation of the role waits for them before it changes the spaces. What they read is read-confirmed, and a queue claim
   is pushed only once it is confirmed. A consumer of a demoted leader
   gets nothing until it subscribes on the new one.
 * **At least once, as before.** A stream subscription starts at the
