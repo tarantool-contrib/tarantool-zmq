@@ -1,0 +1,480 @@
+-- zmq.auth: authentication of the connections of a context by ZAP, the
+-- ZeroMQ Authentication Protocol (RFC 27), from Lua.
+--
+--   local auth = zmq.auth.zap(function(req)
+--       if req.mechanism == 'CURVE' and known[req.public_key] then
+--           return true, known[req.public_key].name, { ['X-Tenant'] = 't1' }
+--       end
+--       return false, 'unknown key'
+--   end, { workers = 4, timeout = 1 })
+--
+-- libzmq asks the handler bound to inproc://zeromq.zap.01 of the context
+-- of a socket about each handshake of a PLAIN or CURVE server socket, and
+-- of a NULL socket whose `zap_domain` is set. What it does when nothing is
+-- bound there (libzmq 4.3.5): PLAIN refuses every client, CURVE and NULL
+-- admit every client. So the handler starts before the protected sockets
+-- bind or connect, and stops after they are closed.
+--
+-- The request and the reply (RFC 27), on a ROUTER: after the envelope of
+-- the session, [version, request id, domain, address, identity, mechanism,
+-- credentials...] and [version, request id, status code, status text,
+-- user id, metadata]. The identity frame is the routing id of the server
+-- socket that runs the handshake, not anything of the client (issue #21).
+--
+-- Results of the handler:
+--   true, user_id[, metadata]  200; user_id is required for PLAIN and CURVE
+--   false[, reason]            400, a permanent refusal
+--   nil[, reason]              300, a temporary failure
+--   an error, a wrong result   500, logged without the request
+--   no result within timeout   500, logged; the handler fiber is cancelled
+--                              and a late result dropped
+
+local fiber = require('fiber')
+local log = require('log')
+local clock = require('clock') --[[@as {monotonic: fun(): number}]]
+local serve = require('zmq.serve')
+
+---@type zmq.lib
+local lib = require('zmq.lib')
+
+local M = {}
+
+local ZAP_ENDPOINT = 'inproc://zeromq.zap.01'
+local ZAP_VERSION = '1.0'
+
+local DEFAULT_WORKERS = 1
+local DEFAULT_TIMEOUT = 5
+
+-- The longest metadata a reply carries, encoded, bytes.
+local METADATA_MAX = 64 * 1024
+
+-- Property names a handler cannot set: libzmq sets them, or gives them a
+-- meaning of their own (Socket-Type is checked, Identity is the routing id).
+local RESERVED = {
+    ['user-id'] = true,
+    ['socket-type'] = true,
+    ['routing-id'] = true,
+    ['peer-address'] = true,
+    ['identity'] = true,
+}
+
+local STATUS_TEXT = {
+    ['200'] = 'OK',
+    ['300'] = 'Temporary failure',
+    ['400'] = 'Access denied',
+    ['500'] = 'Internal error',
+}
+
+---@param level integer
+---@param fmt string
+---@param ... any
+---@return never
+local function usage_error(level, fmt, ...)
+    error(fmt:format(...), level + 1)
+end
+
+-- {{{ Metadata
+
+---A 4-byte big-endian length.
+---@param n integer
+---@return string
+local function u32be(n)
+    return string.char(math.floor(n / 0x1000000) % 0x100,
+        math.floor(n / 0x10000) % 0x100, math.floor(n / 0x100) % 0x100, n % 0x100)
+end
+
+---The metadata frame of a reply: ZMTP properties, each a name of 1 to 255
+---bytes of [A-Za-z0-9-_.+], its length in one byte before it, and a value
+---of any bytes, its length in 4 big-endian bytes before it. Raises on a
+---table that is not that.
+---@param metadata any
+---@return string
+local function encode_metadata(metadata)
+    if metadata == nil then
+        return ''
+    end
+    if type(metadata) ~= 'table' then
+        error(('zmq.auth: metadata must be a table, got %s'):format(type(metadata)), 0)
+    end
+    local names = {}
+    for name, value in pairs(metadata) do
+        if type(name) ~= 'string' or #name == 0 or #name > 255 or
+                name:find('[^%w%-_%.%+]') then
+            error(('zmq.auth: metadata name %q is not a ZMTP property name'):format(
+                tostring(name)), 0)
+        end
+        if RESERVED[name:lower()] then
+            error(('zmq.auth: metadata name %q is reserved'):format(name), 0)
+        end
+        if type(value) ~= 'string' then
+            error(('zmq.auth: metadata %q must be a string, got %s'):format(name,
+                type(value)), 0)
+        end
+        names[#names + 1] = name
+    end
+    -- A stable order, for the same frame from the same table.
+    table.sort(names)
+    local parts, size = {}, 0
+    for _, name in ipairs(names) do
+        local value = metadata[name] --[[@as string]]
+        size = size + 1 + #name + 4 + #value
+        if size > METADATA_MAX then
+            error(('zmq.auth: metadata is longer than %d bytes'):format(METADATA_MAX), 0)
+        end
+        parts[#parts + 1] = string.char(#name) .. name .. u32be(#value) .. value
+    end
+    return table.concat(parts)
+end
+
+-- }}}
+
+-- {{{ The handler
+
+---A ZAP request, as the handler gets it.
+---@class zmq.ZapRequest
+---@field version string "1.0"
+---@field mechanism "NULL"|"PLAIN"|"CURVE"|string
+---@field domain string the zap_domain of the server socket, "" if not set
+---@field address string the IP address of the peer, "" for inproc
+---@field identity string the routing id of the server socket (not of the client: libzmq sends its own), "" if not set
+---@field username? string PLAIN
+---@field password? string PLAIN
+---@field public_key? string CURVE: the client's long-term public key, Z85 (40 characters)
+
+---@alias zmq.ZapHandler fun(req: zmq.ZapRequest): (boolean?, string?, table<string, string>?)
+
+---@class zmq.ZapOpts
+---@field context? zmq.Context the context to serve; the default context if not given
+---@field workers? integer the fibers that handle requests at once, 1 by default
+---@field timeout? number seconds a request has, 5 by default: then the reply is 500
+---@field domain? string serve this ZAP domain only: requests of other domains get 400
+
+---A ZAP handler of a context: zmq.auth.zap().
+---@class zmq.Zap
+---@field package socket zmq.Socket the ROUTER bound to inproc://zeromq.zap.01
+---@field package server zmq.Server
+---@field package denied boolean
+---@field package epoch integer the deny() calls so far
+---@field package stopped boolean
+---@field package running table<table, true> the requests whose handler runs
+local Zap = {}
+
+local zap_mt = {
+    __index = Zap,
+    __tostring = function() return 'zmq.auth.zap' end,
+}
+
+---The frames of a reply after the envelope.
+---@param id string the request id
+---@param code string
+---@param text? string
+---@param user_id? string
+---@param metadata? string
+---@return string[]
+local function reply(id, code, text, user_id, metadata)
+    return { ZAP_VERSION, id, code, text or STATUS_TEXT[code], user_id or '',
+        metadata or '' }
+end
+
+---What the log says of a request: never its credentials.
+---@param req zmq.ZapRequest
+---@return string
+local function describe(req)
+    return ('%s from %q, domain %q'):format(req.mechanism, req.address, req.domain)
+end
+
+---The request of the frames of a ZAP request, or nil and why it is not one.
+---@param body string[]
+---@return zmq.ZapRequest|nil req
+---@return string? err
+local function parse(body)
+    if #body < 6 then
+        return nil, ('%d frames'):format(#body)
+    end
+    local req = {
+        version = body[1],
+        domain = body[3],
+        address = body[4],
+        identity = body[5],
+        mechanism = body[6],
+    }
+    if req.version ~= ZAP_VERSION then
+        return nil, ('version %q'):format(req.version)
+    end
+    local mechanism, n = req.mechanism, #body - 6
+    if mechanism == 'NULL' then
+        if n ~= 0 then
+            return nil, 'NULL with credentials'
+        end
+    elseif mechanism == 'PLAIN' then
+        if n ~= 2 then
+            return nil, ('PLAIN with %d credential frames'):format(n)
+        end
+        req.username, req.password = body[7], body[8]
+    elseif mechanism == 'CURVE' then
+        if n ~= 1 or #body[7] ~= 32 then
+            return nil, 'CURVE without a 32-byte key'
+        end
+        req.public_key = lib.z85_encode(body[7] --[[@as string]])
+    else
+        return nil, ('mechanism %q'):format(mechanism)
+    end
+    return req
+end
+
+---The reply frames of a handler's results. Raises on results that are
+---not a reply.
+---@param req zmq.ZapRequest
+---@param id string
+---@param ok any
+---@param a any
+---@param b any
+---@return string[]
+local function reply_of(req, id, ok, a, b)
+    if ok == true then
+        if a ~= nil and type(a) ~= 'string' then
+            error(('zmq.auth: the user id must be a string, got %s'):format(type(a)), 0)
+        end
+        if (a == nil or a == '') and req.mechanism ~= 'NULL' then
+            error(('zmq.auth: an allow of %s needs a user id'):format(req.mechanism), 0)
+        end
+        return reply(id, '200', nil, a, encode_metadata(b))
+    elseif ok == false or ok == nil then
+        if a ~= nil and type(a) ~= 'string' then
+            error(('zmq.auth: the reason must be a string, got %s'):format(type(a)), 0)
+        end
+        return reply(id, ok == false and '400' or '300', a)
+    end
+    error(('zmq.auth: the handler must return true, false or nil, got %s'):format(
+        type(ok)), 0)
+end
+
+---Run the handler for `req` in a fiber of its own, up to the timeout: the
+---reply frames.
+---@param self zmq.Zap
+---@param handler zmq.ZapHandler
+---@param timeout number
+---@param req zmq.ZapRequest
+---@param id string
+---@return string[]
+local function run(self, handler, timeout, req, id)
+    local epoch = self.epoch
+    local cond = serve.cond()
+    local call = { done = false } ---@type {done: boolean, ok?: boolean, res?: table, fiber?: table}
+    local f = fiber.new(function()
+        call.res = { pcall(handler, req) }
+        call.done = true
+        cond:signal()
+    end)
+    f:name('zmq.auth.zap', { truncate = true })
+    call.fiber = f
+    self.running[call] = true
+    local deadline = clock.monotonic() + timeout
+    while not call.done and not self.stopped do
+        local left = deadline - clock.monotonic()
+        if left <= 0 then
+            break
+        end
+        cond:wait(left)
+    end
+    self.running[call] = nil
+    if not call.done then
+        if f:status() ~= 'dead' then
+            f:cancel()
+        end
+        if not self.stopped then
+            log.error('zmq.auth: the handler took longer than %s s: %s', timeout,
+                describe(req))
+        end
+        return reply(id, '500')
+    end
+    local res = call.res --[[@as table]]
+    if not res[1] then
+        log.error('zmq.auth: the handler failed: %s (on %s)', tostring(res[2]),
+            describe(req))
+        return reply(id, '500')
+    end
+    local ok, frames = pcall(reply_of, req, id, res[2], res[3], res[4])
+    if not ok then
+        log.error('%s (on %s)', tostring(frames), describe(req))
+        return reply(id, '500')
+    end
+    ---@cast frames string[]
+    -- An allow of a request that deny() overtook.
+    if frames[3] == '200' and (self.denied or self.epoch ~= epoch) then
+        return reply(id, '400')
+    end
+    return frames
+end
+
+-- }}}
+
+local ZAP_USAGE = 'zmq.auth.zap(handler[, {context = , workers = , timeout = , domain = }])'
+
+---Serve ZAP for a context: bind a ROUTER to inproc://zeromq.zap.01 of it
+---and answer each request by `handler`, run in up to `workers` fibers at
+---once, `timeout` seconds each. Returns once bound: the sockets bound or
+---connected after it are authenticated by it. Raises if the context has a
+---ZAP handler already (EADDRINUSE), of this thread or of another one.
+---@param handler zmq.ZapHandler
+---@param opts? zmq.ZapOpts
+---@return zmq.Zap
+function M.zap(handler, opts)
+    if type(handler) ~= 'function' and
+       not (type(handler) == 'table' and getmetatable(handler) ~= nil and
+            getmetatable(handler).__call ~= nil) then
+        usage_error(2, 'Usage: %s: handler must be a function', ZAP_USAGE)
+    end
+    if opts ~= nil and type(opts) ~= 'table' then
+        usage_error(2, 'Usage: %s: options must be a table', ZAP_USAGE)
+    end
+    opts = opts or {}
+    for key in pairs(opts) do
+        if key ~= 'context' and key ~= 'workers' and key ~= 'timeout' and
+                key ~= 'domain' then
+            usage_error(2, "Usage: %s: unknown option '%s'", ZAP_USAGE, tostring(key))
+        end
+    end
+    local ctx = opts.context
+    if ctx == nil then
+        ctx = require('zmq').default_context()
+    elseif type(ctx) ~= 'table' or type(ctx.socket) ~= 'function' then
+        usage_error(2, 'Usage: %s: context must be a zmq context', ZAP_USAGE)
+    end
+    ---@cast ctx zmq.Context
+    local workers = opts.workers or DEFAULT_WORKERS
+    if not serve.is_integer(workers, 1) then
+        usage_error(2, 'Usage: %s: workers must be an integer >= 1', ZAP_USAGE)
+    end
+    local timeout = opts.timeout or DEFAULT_TIMEOUT
+    if type(timeout) ~= 'number' or not (timeout > 0) then
+        usage_error(2, 'Usage: %s: timeout must be a number > 0', ZAP_USAGE)
+    end
+    local domain = opts.domain
+    if domain ~= nil and type(domain) ~= 'string' then
+        usage_error(2, 'Usage: %s: domain must be a string', ZAP_USAGE)
+    end
+
+    local sock, err = ctx:socket('router', { linger = 0 })
+    if sock == nil then
+        error(err, 2)
+    end
+    local ok, berr = sock:bind(ZAP_ENDPOINT)
+    if not ok then
+        sock:close(0)
+        error(berr, 2)
+    end
+
+    local self = setmetatable({
+        socket = sock,
+        denied = false,
+        epoch = 0,
+        stopped = false,
+        running = {},
+    }, zap_mt) --[[@as zmq.Zap]]
+
+    ---@param body string[]
+    ---@return string[]?
+    local function handle(body)
+        local id = body[2]
+        if id == nil then
+            log.error('zmq.auth: a ZAP request of %d frames dropped', #body)
+            return nil
+        end
+        local req, perr = parse(body)
+        if req == nil then
+            log.error('zmq.auth: a ZAP request refused: %s', perr)
+            return reply(id, '400')
+        end
+        if self.denied then
+            return reply(id, '400')
+        end
+        if domain ~= nil and req.domain ~= domain then
+            return reply(id, '400')
+        end
+        return run(self, handler, timeout, req, id)
+    end
+
+    self.server = sock:serve(handle, {
+        workers = workers,
+        multipart = true,
+        -- Only what handle() does not catch comes here, a failed send
+        -- among them: never the request, which holds credentials.
+        on_error = function(e, body)
+            log.error('zmq.auth: %s', tostring(e))
+            if type(body) == 'table' and body[2] ~= nil then
+                return reply(body[2], '500')
+            end
+            return nil
+        end,
+    })
+    return self
+end
+
+---@param self any
+---@param usage string
+local function check_zap(self, usage)
+    if getmetatable(self) ~= zap_mt then
+        usage_error(3, 'Usage: %s', usage)
+    end
+end
+
+---Refuse (400) every handshake from now on, without asking the handler,
+---and an allow of a request in progress. Connections admitted before stay:
+---closing them is the application's job.
+---@return true
+function Zap:deny()
+    check_zap(self, 'zap:deny()')
+    self.denied = true
+    self.epoch = self.epoch + 1
+    return true
+end
+
+---Ask the handler again, after deny().
+---@return true
+function Zap:allow()
+    check_zap(self, 'zap:allow()')
+    self.denied = false
+    return true
+end
+
+---Stop serving: unbind inproc://zeromq.zap.01 and close the socket; the
+---requests in progress get no reply (their handshakes fail by the
+---handshake_ivl of their sockets), their handler fibers are cancelled.
+---From now on the context has no handler: PLAIN refuses every client, CURVE
+---admits every client, NULL with a zap_domain admits every client. Stop
+---the protected sockets first. The context may get a new handler then.
+---@return true
+function Zap:stop()
+    check_zap(self, 'zap:stop()')
+    if self.stopped then
+        return true
+    end
+    self.stopped = true
+    self.server:stop()
+    local sock = self.socket
+    if not sock:is_closed() then
+        -- The unbind is at once: a new zap() may bind right after.
+        sock:unbind(ZAP_ENDPOINT)
+        sock:close(0)
+    end
+    for call in pairs(self.running) do
+        local f = call.fiber
+        if f ~= nil and f:status() ~= 'dead' then
+            f:cancel()
+        end
+    end
+    return true
+end
+
+---Whether the handler serves: not stopped, and its socket open (a term of
+---its context in this thread closes it).
+---@return boolean
+function Zap:is_running()
+    check_zap(self, 'zap:is_running()')
+    return not self.stopped and self.server:is_running()
+end
+
+M.ENDPOINT = ZAP_ENDPOINT
+
+return M

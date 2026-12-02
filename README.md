@@ -128,7 +128,7 @@ for projects that depend on the rock.
 | `ctx:shutdown()`, `ctx:is_closed()` | `zmq_ctx_shutdown`: waits on its sockets fail with ETERM, in every thread; a socket closed after it closes with linger 0, dropping its queue (but not one whose close took its linger before: see the notes); the name opens a new context from then on |
 | `sock:bind(ep)`, `sock:connect(ep[, timeout])`, `sock:unbind(ep)`, `sock:disconnect(ep)` | `true` or `nil, err` |
 | `sock:send(data[, timeout \| {timeout =, more =}])` | one frame |
-| `sock:recv([timeout \| {timeout =, meta =}])` | one frame; with `meta = true` also its metadata: `Socket-Type`, `Routing-Id`, `Peer-Address`, `User-Id` |
+| `sock:recv([timeout \| {timeout =, meta =}])` | one frame; with `meta = true` also its metadata: `Socket-Type`, `Routing-Id`, `Peer-Address`, `User-Id`; with `meta` an array of names (`{'X-Tenant'}`), those properties too: the metadata of a ZAP handler (see Authentication) |
 | `sock:send_multipart(parts[, timeout])`, `sock:recv_multipart([timeout \| {timeout =, meta =}])` | every frame of a message |
 | `sock.opts.<name>` | socket options by the lower-case name of the `ZMQ_` constant: `sock.opts.sndhwm = 1000`, `sock.opts.linger = 0.5`, `sock.opts.last_endpoint` |
 | `sock:close([linger])`, `sock:is_closed()` | fibers waiting on the socket get ENOTSOCK; its queued messages have `linger` s (else `sock.opts.linger`) to go, taken now (see the notes), 0 if the context is shut down by then. A socket garbage-collected without `close()` drops them (linger 0) |
@@ -139,6 +139,7 @@ for projects that depend on the rock.
 | `proxy:pause()`, `proxy:resume()`, `proxy:stats()`, `proxy:stop()`, `proxy:is_running()` | `pause()` takes effect between messages; `stats()`: `{frontend = {messages_in =, bytes_in =, messages_out =, bytes_out =}, backend = {...}, capture_dropped =}` (frames and bytes), also once stopped; `stop()` waits, yielding, for the thread to end, and fails with the error that ended the proxy before, if any (ETERM: the context was shut down). A proxy that is garbage-collected stops |
 | `zmq.channel(name[, opts])` | a named channel of the process, for fibers and threads: see Channels |
 | `zmq.curve_keypair()`, `zmq.curve_public(secret)` | CURVE keys, Z85 |
+| `zmq.auth.zap(handler[, opts])` | a ZAP handler of a context, for PLAIN and CURVE: see Authentication (ZAP) |
 | `zmq.z85_encode(data)`, `zmq.z85_decode(text)` | |
 | `zmq._VERSION`, `zmq.libzmq_version`, `zmq.strerror(errno)`, `zmq.has(capability)` | |
 | `zmq.socket_types`, `zmq.socket_options`, `zmq.context_options`, `zmq.monitor_events` | the names the module knows, from `zmq.h` |
@@ -173,9 +174,9 @@ Notes:
 * CURVE encrypts, but a CURVE server (`curve_server = true`) authenticates
   no one by itself: without a ZAP handler in its context, libzmq 4.3.5
   accepts every client key (PLAIN without one refuses every client). To
-  admit only known keys, serve ZAP on `inproc://zeromq.zap.01` of the
-  context (a helper is planned: #7). `zmq.role` warns about such sockets
-  (see Role).
+  admit only known keys, start `zmq.auth.zap()` on the context before the
+  server binds or connects (see Authentication (ZAP)). `zmq.role` warns
+  about such sockets (see Role).
 * `bind` to a host name resolves it in the calling thread.
 * A fiber cancelled while it waits gets ECANCELED; `zmq.poll()` raises
   FiberIsCancelled.
@@ -406,6 +407,105 @@ print(#sums, sums[10])                                -- 10 20
 client:close()
 server:stop()
 ```
+
+## Authentication (ZAP)
+
+`zmq.auth.zap(handler[, opts])` serves ZAP, the ZeroMQ Authentication
+Protocol ([RFC 27](https://rfc.zeromq.org/spec/27/)), for a context: libzmq
+asks it about each handshake of a PLAIN or CURVE server socket of the
+context, and of a NULL socket with a `zap_domain`. It binds a ROUTER to
+`inproc://zeromq.zap.01` of the context and answers each request by
+`handler`, in fibers (`zmq/auth.lua`).
+
+```lua
+local known = {}  -- Z85 public key -> {name = , tenant = }, or a space
+local auth = zmq.auth.zap(function(req)
+    local client = known[req.public_key]
+    if client == nil then
+        return false, 'unknown key'                              -- 400
+    end
+    return true, client.name, { ['X-Tenant'] = client.tenant }   -- 200
+end, { workers = 4, timeout = 1 })
+
+local pull = assert(zmq.socket('pull', {
+    curve_server = true, curve_secretkey = server_secret,
+    bind = 'tcp://0.0.0.0:5555',
+}))
+local data, meta = pull:recv({ meta = { 'X-Tenant' } })
+-- meta['User-Id'] is client.name, meta['X-Tenant'] client.tenant
+```
+
+`opts`: `context` (the default context if not given), `workers` (the
+requests handled at once, 1 by default), `timeout` (seconds a request has,
+5 by default), `domain` (serve this ZAP domain only: requests of other
+domains get 400 without the handler, an empty domain among them). It
+returns once the bind succeeded. A context has one handler at most: a
+second `zap()` on it, in any thread, raises a `ZMQError` with `EADDRINUSE`.
+
+`handler(req)` runs in a fiber of its own. `req`:
+
+* `mechanism`: `'NULL'`, `'PLAIN'` or `'CURVE'`; `version`: `'1.0'`;
+* `domain`: the `zap_domain` of the server socket, `''` if not set;
+* `address`: the IP address of the peer;
+* `identity`: the routing id of the **server** socket, not of the client:
+  libzmq sends its own socket's (#21). Nothing can be authorised by it;
+* `username`, `password` (PLAIN); `public_key`, the client's long-term key
+  in Z85 (CURVE): the key the CURVE handshake proved the client holds.
+
+What it returns:
+
+| | |
+|---|---|
+| `true, user_id[, metadata]` | 200: admitted. `user_id` is required for PLAIN and CURVE; `metadata` is a table of strings |
+| `false[, reason]` | 400: refused |
+| `nil[, reason]` | 300: a temporary failure (a backend is unavailable); PLAIN and CURVE disconnect the client without an ERROR command, and it reconnects |
+| an error, anything else | 500: refused, logged with the mechanism, domain and address only, never the credentials |
+| nothing within `timeout` | 500, logged; the handler fiber is cancelled and a late result is dropped. It is a fiber timeout: CPU-bound Lua is not interrupted |
+
+A request of another version than 1.0, or a malformed one, gets 400 and is
+logged. The connection gets `user_id` and the metadata as properties of its
+messages: `sock:recv({meta = {'X-Tenant'}})` returns them with `User-Id`.
+Metadata names are ZMTP property names (1 to 255 of `A-Za-z0-9-_.+`); the
+names libzmq sets (`User-Id`, `Socket-Type`, `Routing-Id`, `Peer-Address`,
+`Identity`) are refused, and so is metadata of more than 64 KiB: an error of
+the handler. A peer can send properties of its own (`ZMQ_METADATA` of
+libzmq, `X-` names): the handler's win over a peer's of the same name, so
+trust only the names the handler always sets.
+
+**Order.** What counts is the moment of the handshake, not when a socket is
+made:
+
+* start: `zmq.auth.zap()` first, then bind or connect the protected
+  sockets (server sockets that connect included);
+* stop: first stop the protected traffic (close or unbind the protected
+  sockets), then `auth:stop()`.
+
+`auth:stop()` unbinds and closes the handler's socket at once (a new
+handler can start right after); requests in progress get no reply, and
+their handshakes fail by the `handshake_ivl` of their sockets. From then on
+the context has no handler, and libzmq 4.3.5 falls back: PLAIN refuses
+every client, **CURVE admits every client key**, NULL with a `zap_domain`
+admits every client. `auth:is_running()` is false once stopped or once its
+socket is closed (a `ctx:term()` in its thread).
+
+`auth:deny()` answers 400 to every new handshake without asking the
+handler, and to a request in progress whose handler then allows it.
+Connections admitted before stay: closing them is the application's job.
+`auth:allow()` asks the handler again.
+
+ZAP admits a connection; it does not authorise what the connection then
+does (topics, methods, tenants): request handlers do that from the
+`User-Id` and the metadata of each message. PLAIN sends the password in
+clear: use it only on a trusted network. The `zap_domain` socket option
+selects a policy: the handler gets it as `req.domain`.
+
+**Threads.** A handler serves its own context only, and belongs to the
+thread (Lua state) that started it: its fibers run there. For a shared
+context, start it in one thread, the tx thread as a rule, before any
+thread binds or connects a protected socket; the sockets of every thread
+of that context are served by it. If that thread terminates the context
+or ends while sockets of other threads still listen, the context is left
+without a handler, and CURVE is open.
 
 ## Channels
 
@@ -670,12 +770,13 @@ linger as well.
 its `inproc://` endpoints by opening the context of the role by its name
 (`context.name`): `zmq.context({name = 'bus'})`.
 
-**CURVE without ZAP.** The role has no ZAP setting yet (#7). A socket with
-`curve_server = true` therefore admits every client key (libzmq 4.3.5
-accepts every key when its context has no ZAP handler): CURVE encrypts the
+**CURVE without ZAP.** The role has no ZAP setting yet. A socket with
+`curve_server = true` admits every client key unless its context has a ZAP
+handler (libzmq 4.3.5 accepts every key without one): CURVE encrypts the
 traffic but authenticates no one. The role logs a warning for each such
-socket on every apply. Until #7, keep such endpoints on networks whose
-clients are all trusted.
+socket on every apply. A `zmq.auth.zap()` started on the role's named
+context (`context.name`) serves its sockets, for the handshakes after it
+starts (see Authentication (ZAP)); the warning stays.
 
 ## Changes from 0.1
 
@@ -703,7 +804,8 @@ clients are all trusted.
   (`send_value`, `recv_value`, ...), `sock:messages()`, `sock:serve()` and
   `zmq.rpc`; `zmq.channel`, named channels between fibers and threads
   (queue, broadcast, latest) with Go-style close; the application role
-  `zmq.role`.
+  `zmq.role`; `zmq.auth.zap`, a ZAP handler for PLAIN and CURVE, and
+  `recv({meta = {names}})`.
 * `zmq.Message` (`msg_new`, `msg_send`, `msg_recv`) is removed.
 * `ctx:shutdown()` is `zmq_ctx_shutdown`; `ctx:term()` frees the context.
 * The linger of a socket applies to an explicit close only (`close()`,

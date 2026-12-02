@@ -17,7 +17,7 @@
 
 ---@class zmq.RecvOpts
 ---@field timeout? number seconds to wait; `nil` waits forever, `0` does not wait
----@field meta? boolean also return the metadata of the message
+---@field meta? boolean|string[] also return the metadata of the message; an array names more properties to return (those of a ZAP handler: "X-Tenant", ...)
 
 ---@alias zmq.SocketType
 ---| "pair"

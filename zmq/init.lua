@@ -410,27 +410,48 @@ end
 
 local META_PROPERTIES = { 'Socket-Type', 'Routing-Id', 'Peer-Address', 'User-Id' }
 
----The metadata of the frame `ud` received last.
+---The metadata of the frame `ud` received last: the properties of
+---META_PROPERTIES, and those of `extra` if a table.
 ---@param ud userdata
+---@param extra boolean|string[]
 ---@return table<string, string>
-local function frame_meta(ud)
+local function frame_meta(ud, extra)
     local meta = {}
     for _, name in ipairs(META_PROPERTIES) do
         meta[name] = lib.meta(ud, name)
     end
+    if type(extra) == 'table' then
+        for _, name in ipairs(extra) do
+            meta[name] = lib.meta(ud, name)
+        end
+    end
     return meta
 end
 
----Split the argument of recv: a timeout or {timeout =, meta =}.
+---Split the argument of recv: a timeout or {timeout =, meta =}. `meta` is
+---false (none), true, or an array of more property names.
 ---@param opts any
 ---@param usage string
 ---@return number? timeout
----@return boolean meta
+---@return boolean|string[] meta
 local function recv_args(opts, usage)
     if type(opts) == 'table' then
         local o = opts --[[@as zmq.RecvOpts]]
         check_timeout(o.timeout, usage)
-        return o.timeout, o.meta == true
+        local meta = o.meta
+        if type(meta) == 'table' then
+            for i, name in ipairs(meta) do
+                if type(name) ~= 'string' then
+                    usage_error(3, 'Usage: %s: meta[%d] must be a string', usage, i)
+                end
+            end
+            return o.timeout, meta
+        end
+        if meta ~= nil and type(meta) ~= 'boolean' then
+            usage_error(3, 'Usage: %s: meta must be a boolean or an array of names',
+                usage)
+        end
+        return o.timeout, meta == true
     end
     check_timeout(opts, usage)
     return opts --[[@as number?]], false
@@ -474,7 +495,9 @@ end
 local RECV_USAGE = 'socket:recv([timeout | {timeout = , meta = }])'
 
 ---Receive one frame. With `meta = true`, also its metadata: a table of
----"Socket-Type", "Routing-Id", "Peer-Address", "User-Id" that it has.
+---"Socket-Type", "Routing-Id", "Peer-Address", "User-Id" that it has; with
+---`meta` an array of names, those properties too (the metadata a ZAP
+---handler gave the connection: see zmq.auth).
 ---@param opts? number|zmq.RecvOpts a timeout in seconds, or options
 ---@return string|nil data
 ---@return zmq.Error|table<string, string>|nil err_or_meta
@@ -486,7 +509,7 @@ function Socket:recv(opts)
         return nil, err
     end
     if meta then
-        local m = frame_meta(ud)
+        local m = frame_meta(ud, meta)
         return take_frame(ud, size), m
     end
     return take_frame(ud, size)
@@ -541,7 +564,7 @@ function Socket:recv_multipart(opts)
             return nil, err
         end
         if meta and m == nil then
-            m = frame_meta(ud)
+            m = frame_meta(ud, meta)
         end
         parts[#parts + 1] = take_frame(ud, size)
     until F.rmore(ud) == 0
@@ -1328,6 +1351,9 @@ return require('zmq.sugar').install({
     ---A named channel of the process, for fibers and threads: see
     ---zmq/channel.lua.
     channel = require('zmq.channel').channel,
+    ---Authentication of the connections of a context: zmq.auth.zap(), a ZAP
+    ---handler (zmq/auth.lua).
+    auth = require('zmq.auth'),
     curve_keypair = curve_keypair,
     curve_public = curve_public,
     z85_encode = z85_encode,
