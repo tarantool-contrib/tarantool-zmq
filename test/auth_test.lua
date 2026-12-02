@@ -557,9 +557,12 @@ g.test_handler_keeps_its_worker = function(cg)
         r = assert(d:recv_multipart(2))
         t.assert_equals({ r[3], r[4] }, { '2', '500' })
     end)
+    -- The first handler ends, and frees the worker, by itself.
+    t.helpers.retrying({ timeout = 2 }, function()
+        t.assert_equals(z:handlers(), 0)
+    end)
     t.assert_equals(calls, 1)
     t.assert_equals(max_live, 1)
-    t.assert_equals(z:handlers(), 0)
 
     -- stop() cancels a handler and waits for it to end, up to its timeout.
     assert(d:send_multipart({ '', '1.0', '3', 'd', '', '', 'NULL' }, 1))
@@ -631,6 +634,69 @@ g.test_deny = function(cg)
     t.assert_equals(handshake(mon), 'ok')
     assert(c:send('allowed', 1))
     t.assert_equals(srv:recv(2), 'allowed')
+end
+
+-- A queued request gets its 500 by its deadline also while every worker is
+-- held by a handler that outlives its cancellation, and only that reply.
+g.test_queued_deadline_without_worker = function(cg)
+    local calls = 0
+    local z = start(cg, function()
+        calls = calls + 1
+        local t0 = clock.monotonic()
+        while clock.monotonic() - t0 < 0.8 do
+            pcall(fiber.sleep, 0.01) -- a cancellation is caught
+        end
+        return true, 'u'
+    end, { workers = 1, timeout = 0.2 })
+    local d = assert(cg.ctx:socket('dealer', { connect = zmq.auth.ENDPOINT, linger = 0 }))
+    errors_logged(function()
+        assert(d:send_multipart({ '', '1.0', '1', 'd', '', '', 'NULL' }, 1))
+        local r = assert(d:recv_multipart(2))
+        t.assert_equals({ r[3], r[4] }, { '1', '500' })
+        -- The first handler still holds the worker.
+        local t0 = clock.monotonic()
+        assert(d:send_multipart({ '', '1.0', '2', 'd', '', '', 'NULL' }, 1))
+        r = assert(d:recv_multipart(2))
+        t.assert_equals({ r[3], r[4] }, { '2', '500' })
+        t.assert_lt(clock.monotonic() - t0, 0.45)
+        t.assert_equals(z:handlers(), 1)
+        -- Once the worker is free, nothing more comes for it.
+        t.assert_equals(d:recv_multipart(0.8), nil)
+    end)
+    t.assert_equals(z:handlers(), 0)
+    t.assert_equals(calls, 1)
+end
+
+-- A request that finds the queue full gets 500 at once, without the
+-- handler.
+g.test_queue_full = function(cg)
+    local release = fiber.cond()
+    local calls = {}
+    start(cg, function(req)
+        calls[#calls + 1] = req.domain
+        if req.domain == 'one' then
+            release:wait(2)
+        end
+        return true, 'u'
+    end, { workers = 1, queue = 1, timeout = 2 })
+    local d = assert(cg.ctx:socket('dealer', { connect = zmq.auth.ENDPOINT, linger = 0 }))
+    assert(d:send_multipart({ '', '1.0', '1', 'one', '', '', 'NULL' }, 1))
+    fiber.sleep(0.05) -- the first runs
+    assert(d:send_multipart({ '', '1.0', '2', 'two', '', '', 'NULL' }, 1)) -- queued
+    local lines = errors_logged(function()
+        assert(d:send_multipart({ '', '1.0', '3', 'three', '', '', 'NULL' }, 1))
+        local r = assert(d:recv_multipart(1))
+        t.assert_equals({ r[3], r[4] }, { '3', '500' })
+    end)
+    t.assert_str_contains(table.concat(lines, '\n'), 'queue is full')
+    release:broadcast()
+    local codes = {}
+    for _ = 1, 2 do
+        local r = assert(d:recv_multipart(2))
+        codes[r[3]] = r[4]
+    end
+    t.assert_equals(codes, { ['1'] = '200', ['2'] = '200' })
+    t.assert_equals(calls, { 'one', 'two' })
 end
 
 -- A request that waits in the queue when deny() comes is refused without
@@ -798,6 +864,10 @@ g.test_usage = function(cg)
         function() zmq.auth.zap(plain_handler(), { context = 1 }) end)
     t.assert_error_msg_contains('workers must be an integer',
         function() zmq.auth.zap(plain_handler(), { context = cg.ctx, workers = 0 }) end)
+    for _, bad in ipairs({ 0, 1.5, math.huge, '1' }) do
+        t.assert_error_msg_contains('queue must be an integer >= 1',
+            zmq.auth.zap, plain_handler(), { context = cg.ctx, queue = bad })
+    end
     for _, bad in ipairs({ 0, -1, math.huge, 0 / 0, '1' }) do
         t.assert_error_msg_contains('timeout must be a finite number > 0',
             zmq.auth.zap, plain_handler(), { context = cg.ctx, timeout = bad })

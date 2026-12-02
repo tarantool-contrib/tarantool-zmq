@@ -438,7 +438,9 @@ local data, meta = pull:recv({ meta = { 'X-Tenant' } })
 `opts`: `context` (the default context if not given), `workers` (the
 requests handled at once, 1 by default), `timeout` (seconds a request has
 from when it is received, waiting for a worker included: a finite number,
-5 by default), `domain` (serve this ZAP domain only: requests of other
+5 by default), `queue` (the requests that may wait for a worker, 1000 by
+default: a request that finds the queue full gets 500 at once, without the
+handler, and is logged), `domain` (serve this ZAP domain only: requests of other
 domains get 400 without the handler, an empty domain among them). It
 returns once the bind succeeded. A context has one handler at most: a
 second `zap()` on it, in any thread, raises a `ZMQError` with `EADDRINUSE`.
@@ -461,7 +463,7 @@ What it returns:
 | `false[, reason]` | 400: refused. A `reason` goes into the status text as printable ASCII (`?` for any other byte), at most 255 bytes; libzmq does not pass it to the client |
 | `nil[, reason]` | 300: a temporary failure (a backend is unavailable); PLAIN and CURVE disconnect the client without an ERROR command, and it reconnects |
 | an error, anything else | 500: refused, logged with the mechanism, domain and address, and the type and code of a `box.error`: never the error's text, which may hold the credentials |
-| nothing within `timeout` | 500 at once, logged; the handler fiber is cancelled and a late result is dropped. Its worker stays taken until the fiber ends, so no more handlers run at once than `workers`, also those that catch their cancellation. CPU-bound Lua is not interrupted, but what it returns after the deadline is a timeout all the same; a request that waited for a worker past its deadline gets 500 without the handler |
+| nothing within `timeout` | 500 at once, logged; the handler fiber is cancelled and a late result is dropped. Its worker stays taken until the fiber ends, so no more handlers run at once than `workers`, also those that catch their cancellation. CPU-bound Lua is not interrupted, but what it returns after the deadline is a timeout all the same; a request that waits for a worker past its deadline gets 500 at its deadline, without the handler, also while every worker is taken |
 
 A request of another version than 1.0, or a malformed one, gets 400 and is
 logged by its kind ("unsupported version", "unknown mechanism", ...), not

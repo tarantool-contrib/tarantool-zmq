@@ -45,6 +45,7 @@ local ZAP_VERSION = '1.0'
 
 local DEFAULT_WORKERS = 1
 local DEFAULT_TIMEOUT = 5
+local DEFAULT_QUEUE = 1000
 
 local ETERM = 156384765 -- ZMQ_HAUSNUMERO + 53, not an errno of the system
 
@@ -181,6 +182,7 @@ end
 ---@field context? zmq.Context the context to serve; the default context if not given
 ---@field workers? integer the fibers that handle requests at once, 1 by default
 ---@field timeout? number seconds a request has, 5 by default: then the reply is 500
+---@field queue? integer the requests that may wait for a worker, 1000 by default: one more gets 500
 ---@field domain? string serve this ZAP domain only: requests of other domains get 400
 
 ---A ZAP handler of a context: zmq.auth.zap().
@@ -191,8 +193,10 @@ end
 ---@field package epoch integer the deny() calls so far
 ---@field package stopped boolean stop() was called
 ---@field package closed boolean the receiver ended: the socket is gone
----@field package queue zmq.ZapJob[] the requests that wait for a worker
+---@field package queue zmq.ZapJob[] the requests that wait for a worker, oldest first
+---@field package queue_max integer
 ---@field package ready zmq.Cond the workers wait on it for a request
+---@field package queued zmq.Cond the expirer waits on it for a request or the deadline of the oldest
 ---@field package live table<zmq.ZapCall, true> the calls whose handler fiber has not ended
 ---@field package exited zmq.Cond broadcast when a handler fiber ends
 local Zap = {}
@@ -331,6 +335,13 @@ end
 ---@field finished? number clock.monotonic() when the handler returned
 ---@field fiber? table
 ---@field cond zmq.Cond
+
+---Let the request of an answered job go: its credentials are not kept
+---longer than needed.
+---@param job zmq.ZapJob
+local function release(job)
+    job.req = nil --[[@as zmq.ZapRequest]]
+end
 
 ---Send a reply after its envelope; a reply that cannot go is logged.
 ---@param self zmq.Zap
@@ -479,17 +490,54 @@ local function receiver(self, domain)
                     send(self, envelope, reply(id, '400'))
                 else
                     local queue = self.queue
-                    queue[#queue + 1] = {
-                        envelope = envelope, id = id, req = req,
-                        deadline = now + self.timeout, epoch = self.epoch,
-                    }
-                    self.ready:signal()
+                    if #queue >= self.queue_max then
+                        log.error('zmq.auth: the queue is full (%d requests): %s',
+                            #queue, describe(req --[[@as zmq.ZapRequest]]))
+                        send(self, envelope, reply(id, '500'))
+                    else
+                        queue[#queue + 1] = {
+                            envelope = envelope, id = id, req = req,
+                            deadline = now + self.timeout, epoch = self.epoch,
+                        }
+                        self.ready:signal()
+                        self.queued:signal()
+                    end
                 end
             end
         end
     end
     self.closed = true
     self.ready:broadcast()
+    self.queued:broadcast()
+end
+
+---The fiber that answers 500 to the requests that wait for a worker past
+---their deadline, whether a worker is free or not. Every request has the
+---same timeout, so the oldest has the first deadline.
+---@param self zmq.Zap
+local function expirer(self)
+    local queue = self.queue
+    while not ended(self) do
+        local job = queue[1]
+        local ok = true
+        if job == nil then
+            ok = pcall(self.queued.wait, self.queued)
+        else
+            local left = job.deadline - clock.monotonic()
+            if left <= 0 then
+                table.remove(queue, 1)
+                log.error('zmq.auth: a request waited for a worker longer than %s s: %s',
+                    self.timeout, describe(job.req))
+                send(self, job.envelope, reply(job.id, '500'))
+                release(job)
+            else
+                ok = pcall(self.queued.wait, self.queued, left)
+            end
+        end
+        if not ok then
+            return -- cancelled
+        end
+    end
 end
 
 ---A worker: handle the requests of the queue, one at a time.
@@ -513,6 +561,7 @@ local function worker(self, handler)
             frames = reply(job.id, '500')
         end
         send(self, job.envelope, frames --[[@as string[] ]])
+        release(job)
         -- A handler fiber that did not end by the deadline keeps the
         -- worker until it does (it is cancelled): no more handlers run at
         -- once than there are workers.
@@ -526,7 +575,8 @@ end
 
 -- }}}
 
-local ZAP_USAGE = 'zmq.auth.zap(handler[, {context = , workers = , timeout = , domain = }])'
+local ZAP_USAGE =
+    'zmq.auth.zap(handler[, {context = , workers = , timeout = , queue = , domain = }])'
 
 ---Serve ZAP for a context: bind a ROUTER to inproc://zeromq.zap.01 of it
 ---and answer each request by `handler`, run in up to `workers` fibers at
@@ -549,7 +599,7 @@ function M.zap(handler, opts)
     opts = opts or {}
     for key in pairs(opts) do
         if key ~= 'context' and key ~= 'workers' and key ~= 'timeout' and
-                key ~= 'domain' then
+                key ~= 'queue' and key ~= 'domain' then
             usage_error(2, "Usage: %s: unknown option '%s'", ZAP_USAGE, tostring(key))
         end
     end
@@ -567,6 +617,10 @@ function M.zap(handler, opts)
     local timeout = opts.timeout or DEFAULT_TIMEOUT
     if type(timeout) ~= 'number' or not (timeout > 0) or timeout == math.huge then
         usage_error(2, 'Usage: %s: timeout must be a finite number > 0', ZAP_USAGE)
+    end
+    local queue_max = opts.queue or DEFAULT_QUEUE
+    if not serve.is_integer(queue_max, 1) then
+        usage_error(2, 'Usage: %s: queue must be an integer >= 1', ZAP_USAGE)
     end
     local domain = opts.domain
     if domain ~= nil and type(domain) ~= 'string' then
@@ -591,11 +645,14 @@ function M.zap(handler, opts)
         stopped = false,
         closed = false,
         queue = {},
+        queue_max = queue_max,
         ready = serve.cond(),
+        queued = serve.cond(),
         live = {},
         exited = serve.cond(),
     }, zap_mt) --[[@as zmq.Zap]]
     fiber.new(receiver, self, domain):name('zmq.auth.zap', { truncate = true })
+    fiber.new(expirer, self):name('zmq.auth.zap', { truncate = true })
     for _ = 1, workers do
         fiber.new(worker, self, handler):name('zmq.auth.zap', { truncate = true })
     end
@@ -624,6 +681,7 @@ function Zap:deny()
         local job = queue[i]
         queue[i] = nil
         send(self, job.envelope, reply(job.id, '400'))
+        release(job)
     end
     return true
 end
@@ -691,9 +749,11 @@ function Zap:stop(timeout)
         end
         local queue = self.queue
         for i = #queue, 1, -1 do
+            release(queue[i])
             queue[i] = nil
         end
         self.ready:broadcast()
+        self.queued:broadcast()
     end
     local me = fiber.self()
     for call in pairs(self.live) do
