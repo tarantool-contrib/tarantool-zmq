@@ -1774,13 +1774,18 @@ local function needs_reopen(old, new)
         not same(old.options, new.options)
 end
 
----What the socket has bound: a bind of the config -> its address.
+---What the socket has bound, to bind again: a bind of the config -> its
+---address. Not an ipc://* bind: libzmq makes a directory of its own for
+---its path and removes it on close, so it is bound anew (a new path).
 ---@param e zmq.role.Entry
 ---@return table<string, string>
 local function copy_bound(e)
     local had = {}
     for ep, addr in pairs(e.bound) do
-        had[ep] = addr
+        local t, address = split_endpoint(ep)
+        if not (t == 'ipc' and address ~= nil and address:sub(1, 1) == '*') then
+            had[ep] = addr
+        end
     end
     return had
 end

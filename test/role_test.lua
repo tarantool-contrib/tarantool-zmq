@@ -1549,6 +1549,45 @@ g.test_context_change_keeps_the_address = function(cg)
     t.assert_equals(jobs_state(cg)[2], { ep })
 end
 
+---Send to the address socket jobs of p advertises for its first bind; what
+---the socket receives.
+---@param cg table
+---@return any
+local function delivered_to_jobs(cg)
+    local ep = cg.cluster.p:exec(function()
+        return require('zmq.role').status().jobs.bind[1]
+    end)
+    local push = assert(cg.ctx:socket('push', { connect = ep }))
+    t.assert(push:send('job', 5))
+    local got = cg.cluster.p:exec(function()
+        return assert(require('zmq.role').socket('jobs')):recv(5)
+    end)
+    push:close(0)
+    return got
+end
+
+g.test_ipc_wildcard_reopens = function(cg)
+    t.skip_if(not zmq.has('ipc'), 'no ipc')
+    reload_ok(cg, jobs_cfg(cg, { bind = 'ipc://*' }))
+    -- libzmq removes the directory of an ipc://* path on close: the new
+    -- socket binds ipc://* anew, a new path.
+    reload_ok(cg, jobs_cfg(cg, { bind = 'ipc://*', options = { rcvhwm = 123 } }))
+    t.assert_equals(jobs_state(cg)[1], 'open')
+    t.assert_equals(delivered_to_jobs(cg), 'job')
+end
+
+g.test_ipc_wildcard_in_a_new_context = function(cg)
+    t.skip_if(not zmq.has('ipc'), 'no ipc')
+    local function config(context)
+        return make_config(cg, { p = { context = context, sockets = {
+            jobs = { type = 'pull', bind = 'ipc://*' } } } })
+    end
+    reload_ok(cg, config({ io_threads = 1 }))
+    reload_ok(cg, config({ io_threads = 2 }))
+    t.assert_equals(jobs_state(cg)[1], 'open')
+    t.assert_equals(delivered_to_jobs(cg), 'job')
+end
+
 -- What libzmq of the module (4.3.5) does with endpoints bound twice: a
 -- path a listener has can be bound again, by another socket or by the same
 -- one, and the close of the old listener leaves the file of the new one.

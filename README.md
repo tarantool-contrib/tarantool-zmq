@@ -557,7 +557,12 @@ I/O thread, after the close returns), and opened again if the new one fails,
 on the addresses it had bound (`tcp://127.0.0.1:*` keeps its port; no other
 is taken in its place); if that fails too, the socket is failed and the
 error of the reload says so. A bind that stays in the config keeps its
-address across a reopen and a change of the context too. A new bind that overlaps an old one of the same socket is done the same
+address across a reopen and a change of the context too, but for
+`ipc://*`: libzmq makes a directory of its own for that path and removes it
+on close, so a reopen (new socket first: an `ipc://*` bind overlaps
+nothing), a rollback or a change of the context binds it anew, with a new
+path (`role.status()` has it). Give an explicit path where peers need a
+stable one. A new bind that overlaps an old one of the same socket is done the same
 way: if the old bind cannot be bound again either, the error says so.
 After an in-place change, whatever failed, the state follows what is in
 effect: a socket with no endpoint left is closed and failed (the health
