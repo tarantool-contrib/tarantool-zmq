@@ -579,7 +579,9 @@ the hooks run right after the `when: rw` sockets are closed, and on
 `ro -> rw` before they are opened. The hooks are the `on_change` of the
 config first, then those of `require('zmq.role').on_change(fn)`, in the
 order they came; they run on transitions only (not on the first apply), may
-yield, must not reload the config, and their errors are logged.
+yield, must not reload the config, and their errors are logged. If the mode
+changes again while they run, the role opens nothing for the transition
+they saw and follows the new one (the hooks then see it too).
 
 **`when: rw` is not fencing.** The role learns of `rw -> ro` after the
 instance is already read-only, and it closes a socket only after the busy

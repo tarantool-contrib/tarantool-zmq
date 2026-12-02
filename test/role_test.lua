@@ -1065,6 +1065,56 @@ g.test_alerts_of_names_alike = function(cg)
     busy2:close(0)
 end
 
+g.test_promotion_rechecks_the_mode_after_the_hooks = function(cg)
+    local roles_cfg = { i2 = { sockets = {
+        events = { type = 'pub', bind = tcp(cg.ports.ev2), when = 'rw' } } } }
+    reload_ok(cg, make_config(cg, roles_cfg))
+    cg.cluster.i2:exec(function()
+        local fiber = require('fiber')
+        local role = require('zmq.role')
+        local entered, release = fiber.channel(1), fiber.channel()
+        local seen = {}
+        rawset(_G --[[@as table]], 'test_entered', entered)
+        rawset(_G --[[@as table]], 'test_release', release)
+        rawset(_G --[[@as table]], 'test_seen', seen)
+        rawset(_G --[[@as table]], 'test_hook', role.on_change(function(old, new)
+            seen[#seen + 1] = old .. '->' .. new
+            if new == 'rw' then
+                entered:put(true)
+                release:get()
+            end
+        end))
+    end)
+    -- i2 becomes rw; its hook waits while it goes ro again.
+    cg.cluster:sync(make_config(cg, roles_cfg, { leader = 'i2' }))
+    cg.cluster.i1:exec(function() require('config'):reload() end)
+    local res = cg.cluster.i2:exec(function()
+        local fiber = require('fiber')
+        local cfg = require('config')
+        local role = require('zmq.role')
+        local reloading = fiber.new(function() return pcall(cfg.reload, cfg) end)
+        reloading:set_joinable(true)
+        assert(rawget(_G --[[@as table]], 'test_entered'):get(10))
+        box.cfg({ read_only = true })
+        -- Whether the role makes a socket from here on.
+        local ctx = assert(role.context())
+        local opened = false
+        rawset(ctx, 'socket', function(...)
+            opened = true
+            return getmetatable(ctx).__index.socket(...)
+        end)
+        rawget(_G --[[@as table]], 'test_release'):put(true)
+        reloading:join()
+        t.helpers.retrying({ timeout = 5 }, function()
+            t.assert_equals(role.mode(), 'ro')
+        end)
+        rawset(ctx, 'socket', nil)
+        return { opened, role.socket('events') == nil,
+                 rawget(_G --[[@as table]], 'test_seen') }
+    end)
+    t.assert_equals(res, { false, true, { 'ro->rw', 'rw->ro' } })
+end
+
 -- What zmq.role builds on for ipc endpoints, in the libzmq of the module
 -- (4.3.5): a path a listener has can be bound again, by another socket or
 -- by the same one, and the close of the old listener leaves the file of the

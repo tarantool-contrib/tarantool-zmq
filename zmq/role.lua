@@ -43,7 +43,8 @@
 -- `when: rw | ro` follows box.info.ro, re-read on every on_event of the
 -- role. On a change of the mode the role closes the sockets whose `when`
 -- no longer holds, calls the on_change hooks (old, new), then opens the
--- sockets whose `when` now holds. Listening on rw only is not fencing: the
+-- sockets whose `when` now holds, unless the mode changed while the hooks
+-- ran: then it follows that change instead. Listening on rw only is not fencing: the
 -- node is already read-only when the role learns it.
 --
 -- apply, on_event, stop and the functions of the module that change the
@@ -1824,30 +1825,35 @@ local function call_hooks(old, new)
 end
 
 ---Follow a change of the mode: close what no longer applies, call the
----hooks, open what now applies.
+---hooks, open what now applies. The hooks may yield: if the mode changed
+---meanwhile, nothing opens, and the change that came is followed instead.
 ---@param new 'rw'|'ro'
 local function transition(new)
-    local old = state.mode
-    if old == new then
-        return
-    end
-    state.mode = new
-    log.info('zmq.role: %s -> %s', tostring(old), new)
-    for _, e in pairs(state.sockets) do
-        if not wanted(e.spec) then
-            ensure(e, true)
+    while state.mode ~= new do
+        local old = state.mode
+        state.mode = new
+        log.info('zmq.role: %s -> %s', tostring(old), new)
+        for _, e in pairs(state.sockets) do
+            if not wanted(e.spec) then
+                ensure(e, true)
+            end
         end
-    end
-    call_hooks(old --[[@as 'rw'|'ro']], new)
-    local specs = {}
-    for name, e in pairs(state.sockets) do
-        specs[name] = e.spec
-    end
-    for _, name in ipairs(open_order(state.sockets, specs)) do
-        local e = state.sockets[name]
-        if e ~= nil and wanted(e.spec) and e.sock == nil then
-            ensure(e, true)
+        call_hooks(old --[[@as 'rw'|'ro']], new)
+        local now = current_mode()
+        if now == new then
+            local specs = {}
+            for name, e in pairs(state.sockets) do
+                specs[name] = e.spec
+            end
+            for _, name in ipairs(open_order(state.sockets, specs)) do
+                local e = state.sockets[name]
+                if e ~= nil and wanted(e.spec) and e.sock == nil then
+                    ensure(e, true)
+                end
+            end
+            return
         end
+        new = now
     end
 end
 
