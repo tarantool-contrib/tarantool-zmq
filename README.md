@@ -824,7 +824,9 @@ difference:
 | `when` | opens or closes the socket |
 | `handler`, `workers`, `decode`, `multipart`, `on_error` | restarts the server on the same socket |
 | `context` (but `linger`, `zap`, `zap_options`) | closes every socket, terminates the context and opens everything in a new one (logged) |
-| `context.zap`, `context.zap_options` | closes the protected sockets, replaces the ZAP handler, opens them again on the addresses they had (see ZAP below); a `zap` removed stops the handler after the other changes |
+| `context.zap` | swaps the function in the ZAP handler that runs: nothing closes, no gap (see ZAP below) |
+| `context.zap_options` | closes the protected sockets, restarts the ZAP handler, opens them again on the addresses they had (see ZAP below) |
+| `context.zap` removed | stops the handler once the other changes are done, unless a protected socket failed to change |
 | a socket removed | stops its server, closes it |
 
 A reopen opens the new socket before it closes the old one, unless their
@@ -982,14 +984,33 @@ order:
   every socket, stops the handler, and starts it in the new context before
   the sockets open.
 
-**Changing the handler** (`zap` or `zap_options`) on reload has a gap: a
-context has one handler at most (`zmq.auth.zap()` refuses a second one,
-`EADDRINUSE`), so the new one cannot start next to the old one. The role
-closes the protected sockets of the context, stops the old handler,
-starts the new one, then opens the sockets again on the addresses they had
-(`tcp://host:*` keeps its port). Between the close and the open those
-endpoints do not listen: clients reconnect, and nothing is admitted
-without a handler. The other sockets are not touched.
+**Changing the function** (`zap`) on reload has no gap: the role runs one
+`zmq.auth.zap()` per context, whose handler calls the function of the
+config through a slot, and a reload swaps the function in that slot. No
+socket closes and the handler keeps its socket; a handshake whose decision
+a swap overtook is decided again by the new function, so once the reload
+returns the new function decides every handshake.
+
+**Changing `zap_options`** (`workers`, `timeout`, `queue`, `domain`) restarts
+the handler, and that has a gap: a context has one handler at most
+(`zmq.auth.zap()` refuses a second one, `EADDRINUSE`), so the new one cannot
+start next to the old one. The role closes its protected sockets, stops the
+old handler, starts the new one, then opens the sockets again on the
+addresses they had (`tcp://host:*` keeps its port). Between the close and
+the open those endpoints do not listen: clients reconnect. The other sockets
+are not touched.
+
+**What the role guarantees, and for what.** The order above covers the
+sockets the role owns. The handler serves the whole context: on a named
+context (`context.name`) the sockets that the application opens, in the tx
+thread or another one, are served by it too, and a restart or removal of
+the handler changes their policy as well; the role does not close them.
+An application that keeps protected sockets on the role's context
+coordinates with the reloads itself (closes them first, or keeps them out
+of that context). A close is a close of the socket object: libzmq closes the
+socket, its listeners and the handshakes in progress in its I/O thread,
+after `close()` returns; a handshake that the old handler was answering
+when it stopped gets no reply and fails.
 
 **A handler that fails to start** (the context has a handler already, of
 the application or of another thread on a named context; too many
@@ -1001,8 +1022,9 @@ apply is (an alert of the config, `zmq.role: zap: ...; retrying`, after the
 first retry fails); once it runs, the protected sockets open, on the
 addresses they had if a change of the handler closed them.
 
-The connections that a handler admitted stay when it is removed; when it
-is replaced, those of the protected sockets close with them. Authentication
+The connections that a handler admitted stay when it is removed or its
+function swapped; when it restarts, those of the protected sockets close
+with them. Authentication
 (ZAP) describes what the handler returns and how a request times out.
 
 **CURVE without ZAP.** A socket with `curve_server = true` admits every

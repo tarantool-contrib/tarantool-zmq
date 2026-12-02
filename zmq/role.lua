@@ -54,10 +54,11 @@
 -- socket is closed (on stop, or once a reload removes it: after the
 -- sockets of that reload). While it is configured and does not run, no
 -- protected socket (curve_server, plain_server, a zap_domain) is open: a
--- start that fails leaves them failed and retried. A changed handler
--- cannot start next to the old one (one per context): the protected
--- sockets are closed, the handler replaced, then they open again on the
--- addresses they had.
+-- start that fails leaves them failed and retried. The handler that runs
+-- calls the function of the config through a slot (dispatcher()): another
+-- function is swapped in without a gap. Other zap_options restart it, and
+-- a context has one at most: the protected sockets of the role are closed,
+-- the handler restarted, then they open again on the addresses they had.
 --
 -- apply, on_event, stop and the functions of the module that change the
 -- state run under one latch: Tarantool calls on_event in the middle of an
@@ -199,6 +200,7 @@ local ZAP_OPTION_KEYS = { workers = true, timeout = true, queue = true, domain =
 ---@field zap_spec? zmq.role.ZapSpec the ZAP handler of the config
 ---@field zap? zmq.Zap the ZAP handler that runs
 ---@field zap_key? zmq.role.ZapSpec what it runs
+---@field zap_slot? {fn: function} the policy it calls (dispatcher())
 ---@field zap_error? string why it failed to start
 
 ---A handler of a socket, from the config or from app code.
@@ -1945,11 +1947,33 @@ end
 ---@param a zmq.role.ZapSpec?
 ---@param b zmq.role.ZapSpec?
 ---@return boolean
-local function same_zap(a, b)
+local function same_zap_options(a, b)
     if a == nil or b == nil then
         return a == b
     end
-    return a.handler.fn == b.handler.fn and same(a.options, b.options)
+    return same(a.options, b.options)
+end
+
+---The handler that the role gives zmq.auth.zap(): it calls the policy of
+---`slot`, the function of the config, which a reload swaps. A decision
+---that a swap overtook is taken again by the new policy: once the swap
+---returns, no handshake is decided by the old one.
+---@param slot {fn: function}
+---@return zmq.ZapHandler
+local function dispatcher(slot)
+    return function(req)
+        while true do
+            local fn = slot.fn
+            local res = { n = 0 }
+            local function keep(...)
+                res = { n = select('#', ...), ... }
+            end
+            keep(fn(req))
+            if slot.fn == fn then
+                return unpack(res, 1, res.n)
+            end
+        end
+    end
 end
 
 ---Close the protected sockets that are open, to open again on the
@@ -1975,7 +1999,7 @@ local function stop_zap()
     if z == nil then
         return
     end
-    state.zap, state.zap_key = nil, nil
+    state.zap, state.zap_key, state.zap_slot = nil, nil, nil
     local ok, err = pcall(z.stop, z, state.stop_timeout)
     if not ok then
         log.error('zmq.role: zap: stop: %s', message_of(err))
@@ -1999,24 +2023,32 @@ ensure_zap = function(runtime)
         set_zap_alert(nil)
         return true
     end
-    if zap_running() and same_zap(state.zap_key, spec) then
+    if zap_running() and same_zap_options(state.zap_key, spec) then
+        -- Another function: swapped in the handler that runs, at once and
+        -- without a gap.
+        local slot = state.zap_slot --[[@as {fn: function}]]
+        if slot.fn ~= spec.handler.fn then
+            slot.fn = spec.handler.fn
+            log.info('zmq.role: zap: %s runs', spec.handler.name)
+        end
+        state.zap_key = spec
         return true
     end
     if state.zap ~= nil then
-        log.warn('zmq.role: zap: the handler changed: the protected sockets are ' ..
-            'closed until %s runs', spec.handler.name)
+        log.warn('zmq.role: zap: the options changed: the protected sockets are ' ..
+            'closed until the handler runs again')
     end
     local closed = close_protected()
     stop_zap()
     local o = spec.options
-    ---@type zmq.ZapHandler
-    local handler = spec.handler.fn
-    local ok, z = pcall(auth.zap, handler, {
+    local slot = { fn = spec.handler.fn }
+    local ok, z = pcall(auth.zap, dispatcher(slot), {
         context = state.ctx, workers = o.workers, timeout = o.timeout,
         queue = o.queue, domain = o.domain,
     })
     if ok then
         state.zap, state.zap_key, state.zap_error = z, spec, nil
+        state.zap_slot = slot
         set_zap_alert(nil)
         log.info('zmq.role: zap: %s runs', spec.handler.name)
         return true

@@ -320,7 +320,12 @@ end)
 
 local ZAP_FIRST = { zap = 'test.role_handlers.zap_first',
                     zap_options = { workers = 2, timeout = 2 } }
-local ZAP_SECOND = { zap = 'test.role_handlers.zap_second' }
+-- The function of ZAP_FIRST changed, its options not.
+local ZAP_SECOND = { zap = 'test.role_handlers.zap_second',
+                     zap_options = { workers = 2, timeout = 2 } }
+-- The options of ZAP_SECOND changed: the handler restarts.
+local ZAP_SECOND_3 = { zap = 'test.role_handlers.zap_second',
+                       zap_options = { workers = 3, timeout = 2 } }
 
 g.test_curve_admits_the_known_key_only = function(cg)
     local port = cg.ports.sec
@@ -352,32 +357,126 @@ end
 
 g.test_reload_replaces_the_handler = function(cg)
     local port = cg.ports.sec
+    local function sock_id()
+        return cg.cluster.i1:exec(function()
+            return tostring(require('zmq.role').socket('sec'))
+        end)
+    end
     reload_ok(cg, make_config({ i1 = sec_cfg(cg, port, ZAP_FIRST) }))
     t.assert_equals(admitted(cg, cg.cluster.i1, port, cg.first), 'first')
+    local before = sock_id()
+    -- Another function: swapped in the handler that runs, nothing closes,
+    -- stops or opens.
     instrument(cg.cluster.i1, true)
     reload_ok(cg, make_config({ i1 = sec_cfg(cg, port, ZAP_SECOND) }))
-    -- The protected socket is closed before the old handler stops and
-    -- opens again once the new one runs: it never listens without one.
+    t.assert_equals(events_of(cg.cluster.i1), {})
+    t.assert_equals(sock_id(), before)
+    t.assert_equals(admitted(cg, cg.cluster.i1, port, cg.first, 1), nil)
+    t.assert_equals(admitted(cg, cg.cluster.i1, port, cg.second), 'second')
+    -- Other options restart the handler: the protected socket is closed
+    -- before the old one stops and opens again, on its address, once the
+    -- new one runs.
+    instrument(cg.cluster.i1, true)
+    reload_ok(cg, make_config({ i1 = sec_cfg(cg, port, ZAP_SECOND_3) }))
     t.assert_equals(events_of(cg.cluster.i1), {
         { 'close', true }, { 'stop', false }, { 'start', false }, { 'open', true },
     })
     t.assert_equals(cg.cluster.i1:exec(function()
         return require('zmq.role').status().sec.bind
     end), { tcp(port) })
-    t.assert_equals(admitted(cg, cg.cluster.i1, port, cg.first, 1), nil)
     t.assert_equals(admitted(cg, cg.cluster.i1, port, cg.second), 'second')
-    -- The same handler with other options is replaced the same way.
+    -- An unchanged handler is left alone.
     instrument(cg.cluster.i1, true)
-    reload_ok(cg, make_config({ i1 = sec_cfg(cg, port, { zap = ZAP_SECOND.zap,
-        zap_options = { workers = 3 } }) }))
-    t.assert_equals(events_of(cg.cluster.i1), {
-        { 'close', true }, { 'stop', false }, { 'start', false }, { 'open', true },
-    })
-    -- An unchanged handler is not.
-    instrument(cg.cluster.i1, true)
-    reload_ok(cg, make_config({ i1 = sec_cfg(cg, port, { zap = ZAP_SECOND.zap,
-        zap_options = { workers = 3 } }) }))
+    reload_ok(cg, make_config({ i1 = sec_cfg(cg, port, ZAP_SECOND_3) }))
     t.assert_equals(events_of(cg.cluster.i1), {})
+end
+
+g.test_function_swap_under_load = function(cg)
+    local port = cg.ports.sec
+    reload_ok(cg, make_config({ i1 = sec_cfg(cg, port, ZAP_FIRST) }))
+    -- The instance keeps what `sec` receives: {data, User-Id}.
+    cg.cluster.i1:exec(function()
+        local fiber = require('fiber')
+        local role = require('zmq.role')
+        local kept = {}
+        local run = { on = true }
+        rawset(_G --[[@as table]], 'test_got', kept)
+        rawset(_G --[[@as table]], 'test_drain', run)
+        fiber.new(function()
+            while run.on do
+                local s = role.socket('sec')
+                if s == nil then
+                    fiber.sleep(0.01)
+                else
+                    local data, meta = s:recv({ timeout = 0.05, meta = true })
+                    if data ~= nil then
+                        kept[#kept + 1] = { data, meta['User-Id'] or '' }
+                    end
+                end
+            end
+        end)
+    end)
+    ---Whether `tag` came, with its User-Id.
+    local function got(tag)
+        return cg.cluster.i1:exec(function(tg)
+            for _, m in ipairs(rawget(_G --[[@as table]], 'test_got') --[[@as table[] ]]) do
+                if m[1] == tg then
+                    return m[2]
+                end
+            end
+        end, { tag })
+    end
+    local function sock_id()
+        return cg.cluster.i1:exec(function()
+            return tostring(require('zmq.role').socket('sec'))
+        end)
+    end
+    local before = sock_id()
+    -- Clients of a key no policy admits, handshaking all the time.
+    local fiber = require('fiber')
+    local load = { on = true, n = 0 }
+    local fibers = {}
+    for _ = 1, 4 do
+        fibers[#fibers + 1] = fiber.new(function()
+            while load.on do
+                local c = send_from(cg, port, cg.other, 'intruder')
+                load.n = load.n + 1
+                fiber.sleep(0.02)
+                c:close(0)
+            end
+        end)
+    end
+    local open = {}
+    for i = 1, 6 do
+        local new, old = cg.second, cg.first
+        local zap = ZAP_SECOND
+        if i % 2 == 0 then
+            new, old, zap = cg.first, cg.second, ZAP_FIRST
+        end
+        reload_ok(cg, make_config({ i1 = sec_cfg(cg, port, zap) }))
+        -- Once the swap returns: the new policy admits, the old one no
+        -- more.
+        open[#open + 1] = send_from(cg, port, old, 'stale-' .. i)
+        open[#open + 1] = send_from(cg, port, new, 'fresh-' .. i)
+        t.helpers.retrying({ timeout = 5 }, function()
+            t.assert_equals(got('fresh-' .. i), i % 2 == 0 and 'first' or 'second')
+        end)
+    end
+    load.on = false
+    fiber.sleep(0.5)
+    for _, c in ipairs(open) do
+        c:close(0)
+    end
+    cg.cluster.i1:exec(function()
+        rawget(_G --[[@as table]], 'test_drain').on = false
+    end)
+    t.assert_gt(load.n, 20)
+    -- Never closed: no interval without the handler.
+    t.assert_equals(sock_id(), before)
+    for i = 1, 6 do
+        t.assert_equals(got('stale-' .. i), nil)
+    end
+    t.assert_equals(got('intruder'), nil)
 end
 
 g.test_handler_stops_after_the_sockets = function(cg)
@@ -554,7 +653,7 @@ g.test_failed_replacement_keeps_the_addresses = function(cg)
         restore[#restore + 1] = unbreak
         rawset(_G --[[@as table]], 'test_unbreak', unbreak)
     end)
-    local errs = reload(cg, cfg(ZAP_SECOND))
+    local errs = reload(cg, cfg(ZAP_SECOND_3))
     t.assert_str_contains(errs.i1 or '', 'context.zap: test failure')
     t.assert_equals(sec_state(cg.cluster.i1)[1], 'failed')
     t.assert_equals(bound(), {})
