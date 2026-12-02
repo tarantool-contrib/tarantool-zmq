@@ -285,6 +285,18 @@ What this guarantees:
   request of it is `UNAUTHENTICATED`, also if its peer sent a `User-Id` of
   its own. The tests serve an endpoint without CURVE to check it, and
   forge a handshake with a `User-Id` on it;
+* a reply goes only to the connection that sent its request, or nowhere
+  (its client retries): the broker serves only peers whose routing id the
+  ROUTER made, `0x00` and a counter of the socket that starts at a random
+  value and never repeats, and keeps `router_handover` off (an apply
+  fails if `zmq.role` sets it), so no other peer takes the route of a
+  request in progress, even after its client went away. Clients must not
+  set `routing_id`: a request from a peer that chose its own id is
+  dropped, unanswered (logged at verbose level). libzmq does not refuse a
+  chosen id that starts with `0x00`, which its docs reserve: such a peer
+  could take the route of a gone client only by guessing the counter's
+  value for it, 32 random bits. A reopen makes a new ROUTER, and the
+  replies of the old one are dropped;
 * the traffic of a CURVE endpoint is encrypted and authenticated per
   message.
 

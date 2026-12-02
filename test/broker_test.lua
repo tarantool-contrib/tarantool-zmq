@@ -968,6 +968,116 @@ g.test_reopen_during_commit = function(cg)
     end
 end
 
+---A DEALER of the principal of every right to the broker's endpoint over
+---CURVE, with the routing id `routing_id` (libzmq's own if nil).
+---@param cg table
+---@param routing_id? string
+---@return zmq.Socket
+local function raw_dealer(cg, routing_id)
+    return assert(cg.ctx:socket('dealer', {
+        connect = cg.endpoint, linger = 0, routing_id = routing_id,
+        curve_serverkey = cg.server_public,
+        curve_publickey = cg.admin_keys[1], curve_secretkey = cg.admin_keys[2],
+    }))
+end
+
+---The ids of the replies that `sock` gets within `timeout` seconds.
+---@param sock zmq.Socket
+---@param timeout number
+---@return any[]
+local function reply_ids(sock, timeout)
+    local ids = {}
+    local deadline = fiber.clock() + timeout
+    while true do
+        local left = deadline - fiber.clock()
+        local data = left > 0 and sock:recv(left) or nil
+        if data == nil then
+            return ids
+        end
+        table.insert(ids, msgpack.decode(data).id)
+    end
+end
+
+-- A client that sets its own routing id gets no reply: a route of an id
+-- that a peer chose could be taken by the next peer of that id.
+g.test_own_routing_id = function(cg)
+    local topic = unique('t')
+    local sock = raw_dealer(cg, 'mine')
+    sock:send(msgpack.encode({ 1, 'PUBLISH', topic, 0, unique('p'), 1, 'a' }))
+    t.assert_equals(reply_ids(sock, 1), {})
+    sock:close(0)
+    t.assert_equals(new_client(cg):fetch(topic, 0, 0, 10), {})
+end
+
+-- The reply to a request whose client went away is not delivered to the
+-- next client, whether it sets the routing id of the first or not.
+g.test_reply_to_gone_client = function(cg)
+    local topic = unique('t')
+    t.assert_equals({ new_client(cg):publish(topic, 0, unique('p'), 1, 'secret') },
+        { 0, false })
+    for _, rid in ipairs({ 'same-id', false }) do
+        cg.server:exec(function()
+            rawset(_G --[[@as table]], 'broker_release', false)
+            rawset(_G --[[@as table]], 'broker_parked', 0)
+            require('broker').test_hooks.drop_reply = function(request)
+                if request[2] == 'FETCH' then
+                    rawset(_G --[[@as table]], 'broker_parked',
+                        rawget(_G --[[@as table]], 'broker_parked') + 1)
+                    while not rawget(_G --[[@as table]], 'broker_release') do
+                        package.loaded.fiber.sleep(0.01)
+                    end
+                end
+                return false
+            end
+        end)
+        local first = raw_dealer(cg, rid or nil)
+        first:send(msgpack.encode({ 1, 'FETCH', topic, 0, 0, 10 }))
+        -- With its own id, the fixed broker drops it before the hook.
+        pcall(t.helpers.retrying, { timeout = 1 }, function()
+            t.assert_equals(cg.server:exec(function()
+                return rawget(_G --[[@as table]], 'broker_parked')
+            end), 1)
+        end)
+        first:close(0)
+        fiber.sleep(0.2)
+        local second = raw_dealer(cg, rid or nil)
+        second:send(msgpack.encode({ 2, 'FETCH', unique('t'), 0, 0, 10 }))
+        fiber.sleep(0.2)
+        cg.server:exec(function() rawset(_G --[[@as table]], 'broker_release', true) end)
+        local ids = reply_ids(second, 1)
+        second:close(0)
+        for _, id in ipairs(ids) do
+            t.assert_not_equals(id, 1, 'the reply to the first client')
+        end
+        if not rid then
+            t.assert_equals(ids, { 2 })
+        end
+    end
+end
+
+-- An apply fails if the config of zmq.role sets router_handover on a
+-- socket that the broker serves.
+g.test_router_handover_refused = function(cg)
+    local err = cg.server:exec(function(cfg)
+        local config = require('config')
+        local own = rawget(config, 'get')
+        local get = config.get
+        rawset(config, 'get', function(self, path)
+            local v = get(self, path)
+            if path == 'roles_cfg' then
+                local mp = package.loaded.msgpack
+                v = mp.decode(mp.encode(v))
+                v['zmq.role'].sockets.broker.options.router_handover = true
+            end
+            return v
+        end)
+        local ok, e = pcall(function() require('broker').apply(cfg) end)
+        rawset(config, 'get', own)
+        return not ok and tostring(e) or 'applied'
+    end, { BROKER_CFG })
+    t.assert_str_contains(err, 'router_handover')
+end
+
 -- client.new takes the three CURVE keys together, or none: with some of
 -- them it would connect without CURVE.
 g.test_client_keys = function(cg)

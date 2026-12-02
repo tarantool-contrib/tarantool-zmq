@@ -733,6 +733,7 @@ end
 ---which with 64 fibers made every request cost milliseconds).
 ---@class broker.Serving
 ---@field get_socket fun(): zmq.Socket?
+---@field handover_off? zmq.Socket the socket whose router_handover was set off last
 ---@field receiving boolean a fiber has the turn
 ---@field turn broker.Cond signalled when the turn is free
 
@@ -747,10 +748,41 @@ local function receive(s)
     while true do
         local sock = s.get_socket()
         if sock ~= nil and not sock:is_closed() then
+            if s.handover_off ~= sock then
+                -- Off by default; a route must never pass to another peer
+                -- (is_own_route()).
+                sock.opts.router_handover = false
+                s.handover_off = sock
+            end
             return sock, sock:recv_multipart({ meta = authz.PROPERTIES })
         end
         fiber.sleep(SOCKET_POLL)
     end
+end
+
+---Whether `routing_id` is one that the ROUTER made for its peer: a reply
+---to it reaches the connection that sent the request, or none. In the
+---vendored libzmq 4.3.5:
+---
+--- * router.cpp:452-458 (identify_peer): a peer that sends no routing id
+---   gets 0x00 and the next value of a 32-bit counter of the socket,
+---   which starts at a random value (router.cpp:21) and never goes back;
+--- * router.cpp:466-473: a peer whose id has a route already is ignored
+---   unless router_handover is on (router.cpp:110-112), which the broker
+---   keeps off (receive(), check_role_cfg());
+--- * options.cpp:324-330 and mechanism.cpp:240-241: a peer may send any id
+---   of 1 to 255 bytes, which the ROUTER takes as it is.
+---
+---So an id a peer chose, which another peer may choose once the first is
+---gone, starts with any byte; refusing those that do not start with 0x00
+---refuses every readable id. libzmq's docs reserve the ids that start
+---with 0x00 (doc/zmq_setsockopt.txt:917-918) but its code does not refuse
+---one: a peer that chose one could take the route of a peer gone before
+---its reply only by guessing the counter's value for it, 32 random bits.
+---@param routing_id string
+---@return boolean
+local function is_own_route(routing_id)
+    return routing_id:byte(1) == 0
 end
 
 ---A fiber of serve(): it takes the turn, receives a message with its
@@ -803,9 +835,14 @@ local function serve_loop(s)
                         frames[i - n] = parts[i]
                     end
                 end
-                local reply = on_message(frames, meta)
-                if reply ~= nil then
-                    send_reply(sock, envelope, reply)
+                if not is_own_route(parts[1] or '') then
+                    ---@diagnostic disable-next-line: undefined-field
+                    log.verbose('broker: a request dropped: its client set its routing id')
+                else
+                    local reply = on_message(frames, meta)
+                    if reply ~= nil then
+                        send_reply(sock, envelope, reply)
+                    end
                 end
             end
         end
@@ -1061,13 +1098,32 @@ local function start_zap(cfg)
     zap_state = { ctx = ctx, zap = res --[[@as zmq.Zap]], key = key, name = name, opts = opts }
 end
 
+---Raise if zmq.role's config sets router_handover on a socket of
+---`sockets`: a new peer could take the route of a request in progress.
+---@param role_cfg table
+---@param sockets string[]
+local function check_handover(role_cfg, sockets)
+    local specs = type(role_cfg.sockets) == 'table' and role_cfg.sockets or {}
+    for _, name in ipairs(sockets) do
+        local spec = specs[name]
+        local opts = type(spec) == 'table' and spec.options or nil
+        for k, v in pairs(type(opts) == 'table' and opts or {}) do
+            if type(k) == 'string' and k:lower() == 'router_handover' and v then
+                error(('broker: router_handover of the socket %s of zmq.role must be ' ..
+                    'off: a reply would go to whichever peer took the route'):format(name), 0)
+            end
+        end
+    end
+end
+
 ---Raise unless the sockets to serve are in the context that start_zap()
 ---starts the handler on: zmq.role's `context.name` as configured (its
 ---context if it runs outside the config) must be the broker's `context`.
 ---A socket of another context has no handler of the broker's: its
----requests would all be UNAUTHENTICATED.
+---requests would all be UNAUTHENTICATED. Nor may the config set
+---router_handover on them.
 ---@param cfg broker.Config
-local function check_context(cfg)
+local function check_role_cfg(cfg)
     local sockets = cfg.sockets or { 'broker' }
     if #sockets == 0 then
         return
@@ -1077,6 +1133,7 @@ local function check_context(cfg)
     local role_cfg = ok and type(roles_cfg) == 'table' and roles_cfg['zmq.role'] or nil
     local theirs
     if type(role_cfg) == 'table' then
+        check_handover(role_cfg, sockets)
         theirs = type(role_cfg.context) == 'table' and role_cfg.context.name or nil
     else
         local zrole = package.loaded['zmq.role']
@@ -1211,7 +1268,7 @@ function M.apply(cfg)
         authz.create_schema()
     end
     cfg = cfg or {}
-    check_context(cfg)
+    check_role_cfg(cfg)
     start_zap(cfg)
     start_serving(cfg)
     local r = cfg.retention or {}
