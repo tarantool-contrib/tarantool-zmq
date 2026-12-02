@@ -1,7 +1,8 @@
 -- The methods of sockets on top of send and recv: values through a codec
 -- (zmq/codec.lua), the messages() iterator and serve() (zmq/serve.lua),
--- and the zmq.rpc module (zmq/rpc.lua). zmq/init.lua installs them with
--- its last lines; nothing else of it depends on this file.
+-- and the zmq.rpc and zmq.credit modules (zmq/rpc.lua, zmq/credit.lua).
+-- zmq/init.lua installs them with its last lines; nothing else of it
+-- depends on this file.
 --
 -- None of this touches the fast path: send() and recv() stay what they
 -- are; the codec of a socket is looked up only by the methods here.
@@ -167,12 +168,12 @@ end
 local SOCKET_USAGE = 'context:socket(type[, options])'
 
 ---Install the methods on the socket class of zmq/init.lua, the `codec`
----option on context:socket(), and the `rpc` module on `zmq`.
+---option on context:socket(), and the `rpc` and `credit` modules on `zmq`.
 ---@generic T: table
 ---@param zmq T the module table of zmq/init.lua
 ---@param Socket table the method table of sockets
 ---@param Context table the method table of contexts
----@return T & {rpc: zmq.rpc} zmq
+---@return T & {rpc: zmq.rpc, credit: zmq.credit} zmq
 function M.install(zmq, Socket, Context)
     socket_classes[Socket] = true
     for name, fn in pairs(methods) do
@@ -211,6 +212,7 @@ function M.install(zmq, Socket, Context)
     end
 
     zmq.rpc = require('zmq.rpc')
+    zmq.credit = require('zmq.credit')
     return zmq
 end
 

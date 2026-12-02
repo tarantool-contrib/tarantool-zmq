@@ -539,6 +539,126 @@ of that context are served by it. If that thread terminates the context
 or ends while sockets of other threads still listen, the context is left
 without a handler, and CURVE is open.
 
+## Flow control (zmq.credit)
+
+`zmq.credit` (`zmq/credit.lua`) bounds, per peer, the messages a ROUTER has
+sent that the peer has not finished: a slow consumer holds at most its
+window, and a sender to it waits for a credit of that peer only, while the
+others go on.
+
+HWM is not enough for that: at a full HWM a ROUTER without
+`router_mandatory` drops silently; with it, a send to that peer gets
+EAGAIN, and POLLOUT means "some peer is ready", so a sender to the slow
+peer has nothing to wait on; and neither tells a slow peer from a gone
+one.
+
+```lua
+-- the server: the flow is the only reader of the ROUTER
+local router = assert(zmq.socket('router', { bind = 'tcp://127.0.0.1:5560' }))
+local flow = zmq.credit.router(router, {
+    max_sessions = 1000, lease = 10,
+    on_session_end = function(s) log.info('%s: %s', s.peer, s.reason) end,
+})
+fiber.create(function()
+    while true do
+        local peer, data = flow:recv()       -- the DATA of the dealers
+        if peer == nil then break end        -- the flow is closed
+        assert(flow:send(peer, 're: ' .. data, 5))
+    end
+end)
+
+-- a client: grants credits as it finishes messages
+local dealer = assert(zmq.socket('dealer', { connect = 'tcp://127.0.0.1:5560' }))
+local inbox = assert(zmq.credit.dealer(dealer, { window = 100, batch = 10 }))
+inbox:send('hello')                          -- to flow:recv(), no credit
+for msg in inbox:messages() do
+    handle(msg.data)
+    msg:done()                               -- once: a second done() raises
+end
+```
+
+| | |
+|---|---|
+| `zmq.credit.router(router[, opts])` | a `zmq.credit.Flow` on a ROUTER socket, which it sets `router_mandatory` and `router_handover` on and reads from then on (do not `recv()` on it). `opts`: `max_sessions` (1000 by default: a HELLO past it is refused), `lease` (seconds a session lives without a frame of its peer; none by default), `on_session_end(info)`, `queue` (DATA of the dealers kept for `recv()`, 1000 by default) |
+| `flow:send(peer, data[, timeout])` | one DATA frame to the session of the routing id `peer`, waiting for a credit of that session: `true`, or `nil, err`: ENOTCONN (no session), ETIMEDOUT (no credit in time, or the HWM of that peer stayed full), ECONNRESET (the session ended meanwhile, `err.session_end` says why), EHOSTUNREACH (the peer is gone: its session ends). A cancelled fiber raises FiberIsCancelled |
+| `flow:recv([timeout])` | `peer, data` of the next DATA of a dealer, or `nil, err` (ETIMEDOUT; EPIPE once the flow is closed) |
+| `flow:inflight(peer)` | the DATA sent to the session and not done, as the peer last told; nil without a session |
+| `flow:sessions()` | an array of `{peer =, epoch =, window =, sent =, inflight =, credits =, waiters =}` |
+| `flow:close()`, `flow:is_closed()` | ends every session (the peers get a BYE), stops reading; the socket stays open |
+| `zmq.credit.dealer(dealer[, opts])` | a `zmq.credit.Inbox` on a DEALER socket connected to one ROUTER of a flow, which it reads from then on; `nil, err` when its monitor cannot be made. `opts`: `window` (100 by default), `batch` (`window / 10` by default; more than `window` raises), `interval` (seconds between resends, 1 by default, a third of the server's lease at most) |
+| `inbox:messages([timeout])`, `inbox:recv([timeout])` | the messages, `msg.data` the payload; the iterator ends when the inbox is closed or `timeout` passes; `recv` fails with ETIMEDOUT or EPIPE (closed) |
+| `msg:done()` | the message is finished; `batch` of them grant `batch` credits more. A second call raises |
+| `inbox:send(data[, timeout])` | a DATA frame to the server, which `flow:recv()` gets; credit plays no part in it |
+| `inbox:status()` | `{epoch =, acked =, window =, done =, limit =, connected =, bye =}`: `bye` is the reason of the last BYE of the server (`'max_sessions'`, ...) |
+| `inbox:close()`, `inbox:is_closed()` | ends the session (a BYE), the iterators end; the socket stays open |
+
+**Sessions.** A reconnect is invisible to the application, and the peer may
+come back with the same routing id, so the server keeps its state per
+session: a routing id and an epoch. The inbox starts a session with a new
+epoch after every successful handshake of its connection (its socket
+monitor: `tcp://` and `ipc://`; `inproc://` has no handshake, so it has the
+one session started when the inbox is made), with `window` credits. A HELLO
+of a new epoch ends the session that routing id had (its senders get
+ECONNRESET, `on_session_end` is called) and starts a fresh one, which
+inherits nothing. A session also ends when no frame comes from its peer for
+`lease` seconds (the inbox resends its credit on its timer, which keeps an
+idle session alive), when a send gets EHOSTUNREACH, on a BYE of the inbox,
+and on `flow:close()`. `on_session_end(info)` gets the fields of
+`flow:sessions()` and `reason`: `'reset'`, `'expired'`, `'unreachable'`,
+`'bye'`, `'closed'`; it runs in the fibers of the flow (its reader among
+them), so keep it short.
+
+**Credits.** The inbox grants cumulatively: a CREDIT tells the server how
+many DATA of the session it may have sent in all, `done() + window`, after
+every `batch` of `done()` and on its timer, so a CREDIT that is lost or
+repeated is harmless; `batch` at most `window` keeps the two sides from
+waiting for each other. Senders of one session wait in turn (FIFO), each
+woken by a credit for it; a credit taken by a send that then times out, or
+whose fiber is cancelled, before the frame goes to libzmq is returned. A
+frame is handed over without waiting (`ZMQ_DONTWAIT`, atomic); while the
+HWM of that peer is full, it is tried again after 1 ms doubling to 50 ms
+until the deadline. A credit is the receiver's permission, not a slot in
+the pipe: `sndhwm` and the window are separate.
+
+**What credit does not do.** It bounds the work a receiver has not
+finished; it does not deliver. The messages in a pipe are lost when their
+connection goes, and a session that expired is neither disconnected nor
+delivered. Also:
+
+* DATA carry no epoch. A DATA of the server that comes before the
+  acknowledgement of the HELLO was sent for the session before: it is
+  delivered, and its `done()` grants nothing. With a pipe per connection
+  on the DEALER (`immediate = true`, or a `disconnect()` and `connect()` of
+  the application), DATA of the old connection that the inbox reads after
+  that acknowledgement count for the new session: the server may then have
+  up to the old window more in flight, once. A connecting DEALER without
+  `immediate` keeps one pipe across reconnects and has no such case.
+* An inbox works with one connection: a DEALER connected to several
+  ROUTERs sends its HELLO and credits to one of them in turn.
+* The flow is the only reader of its ROUTER, so `zmq.rpc` and
+  `sock:serve()` cannot share the socket with it (yet). While its `recv()`
+  queue is full, the flow reads nothing more, control frames included, and
+  no lease runs out meanwhile.
+* `max_sessions` bounds the sessions; the senders waiting are the
+  application's fibers, bounded by it.
+
+**Wire format** (`zmq/credit.lua`). One frame per message (after the
+routing id on the ROUTER); its first byte is the kind. Control frames are a
+msgpack array after it:
+
+| Kind | Byte | Direction | Body |
+|---|---|---|---|
+| DATA | `0x00` | both | the payload as is |
+| HELLO | `0x01` | dealer -> server | `[epoch, window]`: starts a session |
+| HELLO | `0x01` | server -> dealer | `[epoch, lease]`: the acknowledgement (`lease` 0: none) |
+| CREDIT | `0x02` | dealer -> server | `[epoch, limit]`: DATA of the session up to `limit` in all |
+| BYE | `0x03` | both | `[epoch, reason]`: the session is over, or the HELLO is refused |
+
+A HELLO of the current epoch is acknowledged again; a CREDIT of a session
+the server does not have gets a BYE (`'no session'`), and the inbox starts
+a new one. Frames of another epoch, and frames that are none of these, are
+dropped.
+
 ## Channels
 
 `zmq.channel(name[, opts])` is a channel between fibers and threads (Lua
@@ -837,7 +957,8 @@ starts (see Authentication (ZAP)); the warning stays.
   `zmq.rpc`; `zmq.channel`, named channels between fibers and threads
   (queue, broadcast, latest) with Go-style close; the application role
   `zmq.role`; `zmq.auth.zap`, a ZAP handler for PLAIN and CURVE, and
-  `recv({meta = {names}})`.
+  `recv({meta = {names}})`; `zmq.credit`, per-peer credit-based flow
+  control over ROUTER/DEALER.
 * `zmq.Message` (`msg_new`, `msg_send`, `msg_recv`) is removed.
 * `ctx:shutdown()` is `zmq_ctx_shutdown`; `ctx:term()` frees the context.
 * The linger of a socket applies to an explicit close only (`close()`,
