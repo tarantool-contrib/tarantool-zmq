@@ -748,6 +748,38 @@ g.test_refused_config_fails_closed = function(cg)
     t.assert_equals(state(), { false, 'NOT_LEADER' })
 end
 
+-- The retries of a setup that failed: a generation that fails while the
+-- retry of an earlier one sleeps is still retried. Once the fault is gone,
+-- a request succeeds within the backoff bound, with no status event nor
+-- apply.
+g.test_setup_retried_for_newest_generation = function(cg)
+    cg.cluster.a:exec(function()
+        local ha = require('ha')
+        rawset(_G --[[@as table]], 'ha_fail_setup', true)
+        ha.test_hooks.before_make_sync = function()
+            if rawget(_G --[[@as table]], 'ha_fail_setup') == true then
+                error('injected: the setup fails', 0)
+            end
+        end
+        -- Generation A fails; its retries fail and back off.
+        ha.apply({})
+        package.loaded.fiber.sleep(0.5)
+        -- Generation B fails too; then the fault goes.
+        ha.apply({})
+        rawset(_G --[[@as table]], 'ha_fail_setup', false)
+    end)
+    local started = fiber.clock()
+    t.helpers.retrying({ timeout = 3 }, function()
+        t.assert_equals(cg.cluster.a:exec(function()
+            local reply = require('ha').handle({ 1, 'CURSOR', 'g', 't', 0 },
+                require('authz').metadata('admin'))
+            return (reply or {}).ok
+        end), true)
+    end)
+    -- Within the longest backoff, and some slack.
+    t.assert_lt(fiber.clock() - started, 2)
+end
+
 -- The client against fake instances: two ROUTERs of the test process.
 local gc = t.group('broker_ha_client')
 

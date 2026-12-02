@@ -30,6 +30,11 @@ M.test_hooks = {}
 ---@class ha.Watcher
 ---@field unregister fun(self: ha.Watcher)
 
+---What is used of fiber.cond(): Tarantool ships no EmmyLua types of it.
+---@class ha.Cond
+---@field wait fun(self: ha.Cond, timeout?: number): boolean
+---@field signal fun(self: ha.Cond)
+
 ---What is used of a fiber: Tarantool ships no EmmyLua types of it.
 ---@class ha.Fiber
 ---@field name fun(self: ha.Fiber, name: string)
@@ -137,9 +142,18 @@ local accepted = nil
 ---@type ha.Watcher?
 local watcher
 
--- The fiber that runs a failed schema setup again (setup_loop), or nil.
+-- The scheduler of the setups that run again (setup_loop): one fiber at
+-- a time, started on demand, which works on the newest accepted
+-- generation whenever it wakes up. `setup_owner` is the token of the
+-- registered one: a fiber clears the registration only if it is its own.
+-- retry_setup() signals `setup_wakeup` and resets `setup_delay`.
 ---@type ha.Fiber?
 local setup_fiber
+---@type table?
+local setup_owner
+local setup_wakeup = fiber.cond() --[[@as ha.Cond]]
+---@type number
+local setup_delay = SETUP_BACKOFF_FIRST
 
 ---@param code string
 ---@param message string
@@ -492,30 +506,41 @@ local function try_setup()
     return true
 end
 
----Run the schema setup again until it is done, with a backoff, while the
----instance is writable and the generation it started under is current and
----accepted.
-local function setup_loop()
-    local gen = generation
-    local delay = SETUP_BACKOFF_FIRST
+---The scheduler: on each wake-up (the backoff passed, or retry_setup()
+---signalled), the setup of the newest generation, if it is accepted and
+---its schema not ready, while the instance is writable; ends when there is
+---nothing to do. A setup that a newer apply made stale fails, and the next
+---wake-up takes the newer generation.
+---@param token table the registration of this fiber
+local function setup_loop(token)
     while true do
-        fiber.sleep(delay)
-        if gen ~= generation or accepted ~= gen or schema_ready or box.info.ro or
-            try_setup() then
+        setup_wakeup:wait(setup_delay)
+        fiber.testcancel()
+        if accepted ~= generation or schema_ready or box.info.ro or try_setup() then
             break
         end
-        delay = math.min(delay * 2, SETUP_BACKOFF_MAX)
+        setup_delay = math.min(setup_delay * 2, SETUP_BACKOFF_MAX)
     end
-    setup_fiber = nil
+    -- Nothing yields from the check above to here: a retry_setup() that
+    -- came meanwhile found this fiber registered and signalled it, and it
+    -- did the setup of that generation.
+    if setup_owner == token then
+        setup_fiber, setup_owner = nil, nil
+    end
 end
 
----Start setup_loop() unless it runs.
+---Have the scheduler run the setup again, from the first backoff: signal
+---it, or start it if none runs.
 local function retry_setup()
-    if setup_fiber == nil then
-        local f = fiber.new(setup_loop) --[[@as ha.Fiber]]
-        f:name('ha.setup')
-        setup_fiber = f
+    setup_delay = SETUP_BACKOFF_FIRST
+    if setup_fiber ~= nil then
+        setup_wakeup:signal()
+        return
     end
+    local token = {}
+    local f = fiber.new(setup_loop, token) --[[@as ha.Fiber]]
+    f:name('ha.setup')
+    setup_fiber, setup_owner = f, token
 end
 
 ---The hook of zmq.role on a change of the mode (`on_change: ha.on_change`):
@@ -617,7 +642,7 @@ function M.stop()
     end
     if setup_fiber ~= nil then
         setup_fiber:cancel()
-        setup_fiber = nil
+        setup_fiber, setup_owner = nil, nil
     end
     if watcher ~= nil then
         watcher:unregister()

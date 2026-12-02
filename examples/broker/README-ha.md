@@ -227,7 +227,10 @@ the listener opens.
 from "leader": the setup of the hook is verified (the six spaces, their
 indexes, `is_sync` on each) before the instance serves. A setup that fails
 or is incomplete runs again, with a backoff from 50 ms doubled up to 1 s,
-while the instance is writable; until it is done, requests get
+while the instance is writable, by one scheduler that takes the newest
+accepted config at each run (a setup that fails under a newer one resets
+its backoff; a test fails two in a row and checks that the leader serves
+within the bound once the fault goes); until it is done, requests get
 `NOT_LEADER`. A `box.status` event serves again only an instance whose
 schema is ready and still complete; otherwise it starts the setup again.
 The test fails the setup of a new leader partway (one space left not
