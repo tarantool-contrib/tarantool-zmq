@@ -833,6 +833,61 @@ g.test_app_handler_invalid_for_a_new_type = function(cg)
     end)
 end
 
+g.test_serve_during_a_removal = function(cg)
+    local function config(with_jobs)
+        local rc = { stop_timeout = 10, sockets = {} }
+        if with_jobs then
+            rc.sockets.jobs = { type = 'pull', bind = tcp(cg.ports.a) }
+        end
+        return make_config(cg, { p = rc })
+    end
+    reload_ok(cg, config(true))
+    cg.cluster.p:exec(function()
+        local fiber = require('fiber')
+        local busy, release = fiber.channel(1), fiber.channel()
+        rawset(_G --[[@as table]], 'test_busy', busy)
+        rawset(_G --[[@as table]], 'test_release', release)
+        require('zmq.role').serve('jobs', function()
+            busy:put(true)
+            release:get()
+        end)
+    end)
+    local push = assert(cg.ctx:socket('push', { connect = tcp(cg.ports.a) }))
+    assert(push:send('one'))
+    cg.cluster.p:exec(function()
+        assert(rawget(_G --[[@as table]], 'test_busy'):get(5))
+    end)
+    -- The removal waits for the busy handler, holding the latch; serve()
+    -- waits for it and finds no socket.
+    cg.cluster:sync(config(false))
+    local res = cg.cluster.p:exec(function()
+        local fiber = require('fiber')
+        local cfg = require('config')
+        local role = require('zmq.role')
+        local reloading = fiber.new(function() return pcall(cfg.reload, cfg) end)
+        reloading:set_joinable(true)
+        fiber.sleep(0.2)
+        local serving = fiber.new(function()
+            return pcall(role.serve, 'jobs', function() end)
+        end)
+        serving:set_joinable(true)
+        fiber.sleep(0.1)
+        local waited = serving:status() ~= 'dead'
+        rawget(_G --[[@as table]], 'test_release'):put(true)
+        local _, rok = reloading:join()
+        local _, sok, serr = serving:join()
+        return { waited, rok, sok, tostring(serr), role.socket('jobs') == nil }
+    end)
+    t.assert_equals({ res[1], res[2], res[3], res[5] }, { true, true, false, true })
+    t.assert_str_contains(res[4], "no socket 'jobs'")
+    -- Added again: no handler of before takes its messages.
+    reload_ok(cg, config(true))
+    assert(push:send('two'))
+    t.assert_equals(cg.cluster.p:exec(function()
+        return assert(require('zmq.role').socket('jobs')):recv(5)
+    end), 'two')
+end
+
 -- What zmq.role builds on for ipc endpoints, in the libzmq of the module
 -- (4.3.5): a path a listener has can be bound again, by another socket or
 -- by the same one, and the close of the old listener leaves the file of the

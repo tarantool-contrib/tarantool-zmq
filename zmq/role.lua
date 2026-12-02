@@ -2061,23 +2061,9 @@ function M.serve(name, handler, opts)
         error(('Usage: %s: options must be a table'):format(SERVE_USAGE), 2)
     end
     opts = opts or {}
-    local e = state.sockets[name]
-    if e == nil then
-        error(("zmq.role: no socket '%s' in the config"):format(name), 2)
-    end
-    if e.spec.handler ~= nil then
-        error(("zmq.role: socket '%s' has a handler in the config"):format(name), 2)
-    end
     if handler ~= nil then
-        if not SERVABLE[e.spec.type] then
-            error(('Usage: %s: a rep, router, pull, sub or dealer socket, not %s')
-                :format(SERVE_USAGE, e.spec.type), 2)
-        end
         if opts.workers ~= nil and not serve.is_integer(opts.workers, 1) then
             error(('Usage: %s: workers must be an integer >= 1'):format(SERVE_USAGE), 2)
-        end
-        if e.spec.type == 'rep' and (opts.workers or 1) ~= 1 then
-            error(('Usage: %s: workers must be 1 for a rep socket'):format(SERVE_USAGE), 2)
         end
         for _, key in ipairs({ 'decode', 'multipart' }) do
             if opts[key] ~= nil and type(opts[key]) ~= 'boolean' then
@@ -2088,7 +2074,25 @@ function M.serve(name, handler, opts)
             error(('Usage: %s: on_error must be a function'):format(SERVE_USAGE), 2)
         end
     end
+    -- The socket as it is once the latch is ours: an apply may change or
+    -- remove it meanwhile.
     locked(function()
+        local e = state.sockets[name]
+        if e == nil then
+            error(("zmq.role: no socket '%s' in the config"):format(name), 0)
+        end
+        if e.spec.handler ~= nil then
+            error(("zmq.role: socket '%s' has a handler in the config"):format(name), 0)
+        end
+        if handler ~= nil then
+            if not SERVABLE[e.spec.type] then
+                error(('Usage: %s: a rep, router, pull, sub or dealer socket, not %s')
+                    :format(SERVE_USAGE, e.spec.type), 0)
+            end
+            if e.spec.type == 'rep' and (opts.workers or 1) ~= 1 then
+                error(('Usage: %s: workers must be 1 for a rep socket'):format(SERVE_USAGE), 0)
+            end
+        end
         if handler == nil then
             state.app_handlers[name] = nil
         else
