@@ -704,7 +704,9 @@ local function context_spec(value, path)
         if key == 'zap' then
             spec.zap = {
                 handler = func_ref(v, p),
-                options = zap_options(value.zap_options or {}, path .. '.zap_options'),
+                -- The defaults when it is absent only: false is no map.
+                options = zap_options(value.zap_options == nil and {} or value.zap_options,
+                    path .. '.zap_options'),
             }
         elseif key == 'zap_options' then -- with zap
         elseif key == 'name' then

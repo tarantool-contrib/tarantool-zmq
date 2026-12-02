@@ -513,6 +513,9 @@ g.test_validate = function(cg)
             'context.zap_options.domain: expected a string, got number')
         t.assert_equals(err({ zap = good, zap_options = { size = 1 } }),
             'context.zap_options.size: unknown field')
+        -- Not the defaults: only an absent zap_options is.
+        t.assert_equals(err({ zap = good, zap_options = false }),
+            'context.zap_options: expected a map, got boolean')
         t.assert_equals(err({ zap = good, zap_options = { workers = 2, timeout = 1,
             queue = 10, domain = 'd' } }), 'ok')
         -- The handler's socket counts in max_sockets.
