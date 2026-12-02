@@ -1593,6 +1593,53 @@ end
 -- one, and the close of the old listener leaves the file of the new one.
 -- tcp ports and inproc names cannot be bound twice. zmq.role closes the old
 -- listener first in all three cases: the old one could not get a path back.
+-- A change that the handler of app code cannot serve is refused: the
+-- socket does not become it later either, on a change of the mode.
+g.test_refused_change_is_not_opened_later = function(cg)
+    local function jobs(stype)
+        return make_config(cg, { i1 = { sockets = { jobs = { type = stype,
+            bind = tcp(cg.ports.c), when = 'rw' } } } })
+    end
+    reload_ok(cg, jobs('pull'))
+    cg.cluster.i1:exec(function()
+        local got = {}
+        rawset(_G --[[@as table]], 'test_jobs', got)
+        require('zmq.role').serve('jobs', function(msg)
+            got[#got + 1] = msg
+        end, { workers = 2 })
+    end)
+    local errs = reload(cg, jobs('pub'))
+    t.assert_str_contains(errs.i1 or '', 'sockets.jobs: the handler of zmq.role.serve()')
+    -- rw -> ro -> rw: jobs closes and opens again.
+    cg.cluster.i1:exec(function()
+        local role = require('zmq.role')
+        box.cfg({ read_only = true })
+        t.helpers.retrying({ timeout = 5 }, function()
+            t.assert_equals(role.mode(), 'ro')
+            t.assert_equals(role.socket('jobs'), nil)
+        end)
+        box.cfg({ read_only = false })
+        t.helpers.retrying({ timeout = 5 }, function()
+            t.assert_equals(role.mode(), 'rw')
+            t.assert_not_equals(role.socket('jobs'), nil)
+        end)
+    end)
+    t.assert_equals(cg.cluster.i1:exec(function()
+        local role = require('zmq.role')
+        local st = role.status().jobs
+        local s = assert(role.socket('jobs'))
+        return { s.opts.type == require('zmq').socket_types.pull, st.state, st.bind,
+                 (role.health_check()) }
+    end), { true, 'open', { tcp(cg.ports.c) }, true })
+    local push = assert(cg.ctx:socket('push', { connect = tcp(cg.ports.c) }))
+    assert(push:send('after', 1))
+    t.helpers.retrying({ timeout = 5 }, function()
+        t.assert_equals(cg.cluster.i1:exec(function()
+            return #rawget(_G --[[@as table]], 'test_jobs')
+        end), 1)
+    end)
+end
+
 local gi = t.group('role_ipc')
 
 gi.before_each(function(cg)

@@ -1537,6 +1537,12 @@ local function open_entry(e, rebind, pin)
     if zerr ~= nil then
         return nil, zerr
     end
+    -- A backstop: a socket that the handler of app code cannot serve does
+    -- not open (apply refuses such a change before).
+    local herr = app_handler_error(e.name, e.spec)
+    if herr ~= nil then
+        return nil, herr
+    end
     pin = pin or e.pin
     rebind = rebind or e.rebind
     local opened, err = open_socket(e.name, e.spec, rebind, pin)
@@ -2379,8 +2385,10 @@ local function apply_entry(name, spec, ctx_changed)
         state.sockets[name] = e
         return ensure(e, false)
     end
-    e.want = want
+    -- What the config wants becomes e.want only once it is accepted: a
+    -- refused change never opens later (a retry, a change of the mode).
     if same(e.spec, spec) and not ctx_changed then
+        e.want = want
         if e.sock ~= nil then
             -- What it has is what the config wants: no difference to
             -- report.
@@ -2401,6 +2409,7 @@ local function apply_entry(name, spec, ctx_changed)
     end
     if same(e.spec, spec) then
         -- The context changed: the socket opens in the new one.
+        e.want = want
         return ensure(e, false)
     end
     -- A handler of app code that cannot serve the new socket: the change
@@ -2409,6 +2418,7 @@ local function apply_entry(name, spec, ctx_changed)
     if herr ~= nil then
         return nil, herr
     end
+    e.want = want
     local ok, err = update_entry(e, spec)
     if not ok and e.status ~= 'failed' and e.sock == nil then
         e.status, e.error = 'failed', err --[[@as string]]
