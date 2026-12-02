@@ -217,10 +217,15 @@ alone.
 `producer_id` and `seq`) again after `retry_after`, doubled at each refusal
 up to 1 s, times a random factor from 0.5 to 1.5 so that producers refused
 together do not come back together, for `retry_later_timeout` seconds at
-most (5 by default; 0 returns RETRY_LATER at once). Each round is a full
-call, with its own `timeout` and `retries`. A RETRY_LATER that outlasts the
-backoff is returned with `unknown = true` if an attempt of the call got no
-reply (that one may have been committed); a publish of the same `seq`
+most (5 by default; 0 returns RETRY_LATER at once); `retries` bounds the
+attempts that time out or get NOT_LEADER (README-ha.md): one retry loop
+handles the three. The call stays registered until it returns, and
+takes the replies that came before each resend: the OK of an earlier
+attempt that timed out, coming during a backoff, is the reply of the call,
+and nothing is sent again. A refusal that does not account for every
+attempt sent (a RETRY_LATER that outlasts the backoff, or another code
+after an attempt that got no reply) is returned with `unknown = true`:
+that attempt may have been committed, and a publish of the same `seq`
 tells, as after a TIMEOUT. Since the retries keep `(producer_id, seq)`,
 a message is published once however many times it was refused (the
 tests: at the bound K, the K+1-th concurrent publish of a producer is

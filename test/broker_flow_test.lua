@@ -787,6 +787,80 @@ g.test_one_pending_claim = function(cg)
     end
 end
 
+---A ROUTER of the test process that answers the requests it gets with
+---`script(n, request)`: the replies (maps, `id` set here) to send, each
+---after its `delay` field, seconds, if it has one. Its frames, in order.
+---@param cg table
+---@param script fun(n: integer, request: table): table[]
+---@return string endpoint
+---@return table[] requests
+local function scripted_broker(cg, script)
+    local msgpack = require('msgpack')
+    local router = assert(cg.ctx:socket('router', { bind = 'tcp://127.0.0.1:*', linger = 0 }))
+    local requests = {}
+    fiber.create(function()
+        while not router:is_closed() do
+            local parts = router:recv_multipart(0.1)
+            if parts ~= nil then
+                local request = msgpack.decode(parts[#parts])
+                requests[#requests + 1] = request
+                for _, reply in ipairs(script(#requests, request)) do
+                    local delay = reply.delay
+                    reply.delay, reply.id = nil, request[1]
+                    fiber.create(function()
+                        if delay ~= nil then
+                            fiber.sleep(delay)
+                        end
+                        if not router:is_closed() then
+                            router:send_multipart({ parts[1], msgpack.encode(reply) }, 0)
+                        end
+                    end)
+                end
+            end
+        end
+    end)
+    return router.opts.last_endpoint, requests
+end
+
+-- The OK of an attempt that timed out, coming while the call backs off
+-- after a RETRY_LATER to a later attempt, is the reply of the call: it is
+-- taken, and nothing is sent again.
+g.test_client_late_ok_during_backoff = function(cg)
+    local endpoint, requests = scripted_broker(cg, function(n)
+        if n == 1 then
+            -- The first attempt: its OK comes late, during the backoff.
+            return { { ok = true, offset = 7, duplicate = false, delay = 0.4 } }
+        elseif n == 2 then
+            return { { ok = false, code = 'RETRY_LATER', retry_after = 0.5, unknown = false } }
+        end
+        return {}
+    end)
+    local c = assert(client.new({ connect = endpoint, context = cg.ctx, timeout = 0.3,
+        retries = 3, retry_later_timeout = 5 }))
+    table.insert(cg.clients, c)
+    t.assert_equals({ c:publish('t', 0, 'p', 1, 'x') }, { 7, false })
+    fiber.sleep(0.5)
+    t.assert_equals(#requests, 2, 'sent again after the reply came')
+end
+
+-- A final refusal that does not account for every attempt sent says the
+-- outcome is unknown: the attempt that got no reply may have been done.
+g.test_client_final_refusal_unknown = function(cg)
+    local endpoint = scripted_broker(cg, function(n)
+        if n == 2 then
+            return { { ok = false, code = 'RETRY_LATER', retry_after = 0.01, unknown = false } }
+        elseif n == 3 then
+            return { { ok = false, code = 'SEQ_CONFLICT', seq = 1 } }
+        end
+        return {}
+    end)
+    local c = assert(client.new({ connect = endpoint, context = cg.ctx, timeout = 0.2,
+        retries = 3, retry_later_timeout = 5 }))
+    table.insert(cg.clients, c)
+    local _, err = c:publish('t', 0, 'p', 1, 'x')
+    t.assert_covers(err, { code = 'SEQ_CONFLICT', unknown = true })
+end
+
 -- The fibers survive a reopen of the flow socket: the consumer's session
 -- ends with the old socket, and it subscribes again on its new one.
 g.test_socket_reopen = function(cg)
