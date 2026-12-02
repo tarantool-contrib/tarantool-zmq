@@ -54,7 +54,7 @@ PUB/SUB socket types: nothing here is a ZeroMQ PUB/SUB.
 | `[id, 'FETCH', topic, partition, offset, limit]` | `messages`: up to `limit` (1 to 1000) arrays `[offset, payload]` from `offset` on; empty at the end |
 | `[id, 'COMMIT', group, topic, partition, offset]` | `cursor`: the message at `offset` is acknowledged by `group` |
 | `[id, 'CURSOR', group, topic, partition]` | `cursor`: the first offset that `group` has not acknowledged |
-| `[id, 'SEEK', group, topic, partition, offset]` | `cursor`: set to `offset` |
+| `[id, 'SEEK', group, topic, partition, offset]` | `cursor`: set to `offset`, then moved over the acknowledgements recorded from there with no gap |
 
 `topic`, `group` and `producer_id` are strings of 1 to 255 bytes with no NUL;
 `partition`, `seq` and offsets integers from 0 to 2^53 - 1, as MP_UINT
@@ -83,7 +83,8 @@ All of them are of one instance, as long as its data directory lives.
 `box.commit()` has returned, so the message is in the WAL. With
 `wal.mode: write` (the config's) the write is done, which survives a crash of
 the Tarantool process but not one of the machine; with `fsync` the WAL is
-synced to the disk too. A lost disk is lost data: there is no replica.
+synced to the disk too. The role refuses `wal.mode: none`, where nothing of
+this holds. A lost disk is lost data: there is no replica.
 
 **A failed publish published nothing.** Every failure reply comes from a
 transaction that was rolled back or never begun (a batch is all or nothing).
@@ -135,12 +136,19 @@ then sends.
 COMMIT acknowledges one offset; the cursor is the first offset not
 acknowledged, so acknowledging 0, 2 and 3 moves it to 1, and acknowledging 1
 then moves it to 4. Acknowledgements above the cursor are kept until the
-cursor passes them. Delivery is at least once: a consumer that dies after it
-processed a message and before its COMMIT gets the message again. A new
+cursor passes them, and are gone with it. Delivery is at least once within
+the retention window: a consumer that dies after it processed a message and
+before its COMMIT gets the message again, unless retention deleted it
+meanwhile (retention does not wait for groups; the group then gets
+`OFFSET_EXPIRED`, below). A new
 group starts at the earliest offset kept: CURSOR answers that offset, and
-the group is stored, there, by its first COMMIT at or above it (or SEEK). COMMIT, and SEEK to the same offset, can be
-retried; a SEEK repeated after other COMMITs of the group moves the cursor
-back again.
+the group is stored, there, by its first COMMIT at or above it (or SEEK).
+SEEK sets the cursor and then moves it over the acknowledgements already
+recorded from there with no gap: after COMMIT 1 and 2 with the cursor at
+0, SEEK 1 answers 3; a SEEK back below the cursor does not bring back the
+acknowledgements the cursor passed. COMMIT, and SEEK to the same offset,
+can be retried; a SEEK repeated after other COMMITs of the group moves the
+cursor back again.
 
 **Retention by TTL and size.** A fiber of the role passes over every
 partition each `retention.interval` seconds (1 by default) and deletes, in

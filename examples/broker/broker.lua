@@ -382,7 +382,8 @@ local function get_cursor(group, topic, partition)
     end)
 end
 
----Set the cursor of a group, forgetting its acknowledgements below it.
+---Set the cursor of a group, forgetting its acknowledgements below it, and
+---move it over those recorded from there with no gap.
 ---@return broker.Reply
 local function seek(group, topic, partition, offset)
     return with_group(group, topic, partition, function(earliest, next_offset)
@@ -659,6 +660,10 @@ function M.apply(cfg)
     M.validate(cfg)
     if not box.cfg.memtx_use_mvcc_engine then
         error('broker: needs database.use_mvcc_engine = true', 0)
+    end
+    -- An OK of PUBLISH means "in the WAL": there must be one.
+    if box.cfg.wal_mode == 'none' then
+        error('broker: needs wal.mode write or fsync, not none', 0)
     end
     if not box.info.ro then
         local s = box.schema.space.create('broker_messages', {

@@ -339,6 +339,15 @@ g.test_cursor_gap = function(cg)
     t.assert_equals(c:commit(other, topic, 0, 1), 0)
     t.assert_equals(c:seek(other, topic, 0, 2), 2)
     t.assert_equals(c:commit(other, topic, 0, 2), 4)
+    -- SEEK sets the cursor, then moves it over the acknowledgements already
+    -- recorded from there with no gap.
+    local third = unique('g')
+    t.assert_equals(c:commit(third, topic, 0, 1), 0)
+    t.assert_equals(c:commit(third, topic, 0, 2), 0)
+    t.assert_equals(c:seek(third, topic, 0, 1), 3)
+    -- Back: the acknowledgements the cursor passed are gone with it.
+    t.assert_equals(c:seek(third, topic, 0, 0), 0)
+    t.assert_equals(c:commit(third, topic, 0, 0), 1)
 end
 
 -- Retention by size and by TTL against a lagging group: the group gets
