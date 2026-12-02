@@ -964,6 +964,8 @@ end
 ---@field ctx zmq.Context the broker's reference to the context
 ---@field zap zmq.Zap
 ---@field key string the context name and the settings
+---@field name string the context name
+---@field opts table the options of zmq.auth.zap()
 
 ---@type broker.ZapState?
 local zap_state
@@ -1007,18 +1009,40 @@ local function start_zap(cfg)
                 'without the ZAP handler: put broker before zmq.role in roles', 0)
         end
     end
-    -- New settings or another context: the old handler goes first, as a
-    -- context has one at most. A handshake in between is admitted with no
-    -- User-Id, and every request on that connection refused.
-    stop_zap()
+    local old = zap_state
+    if old ~= nil and old.name == name then
+        -- New settings: the old handler goes first, as a context has one
+        -- at most. A handshake in between is admitted without the
+        -- broker's properties, and every request on that connection
+        -- refused. If the new one fails to start, the old one starts
+        -- again, and a corrected apply replaces it as this one would.
+        local opts = { context = old.ctx, workers = z.workers, timeout = z.timeout }
+        old.zap:stop()
+        local ok, res = pcall(zmq.auth.zap, authz.zap_handler, opts)
+        if not ok then
+            local restarted, again = pcall(zmq.auth.zap, authz.zap_handler, old.opts)
+            if restarted then
+                old.zap = again --[[@as zmq.Zap]]
+            else
+                log.error('broker: the ZAP handler not started again: %s', tostring(again))
+            end
+            error(res, 0)
+        end
+        zap_state = { ctx = old.ctx, zap = res --[[@as zmq.Zap]], key = key, name = name,
+            opts = opts }
+        return
+    end
+    -- Another context: the new handler starts first, so the old one runs
+    -- on if it fails.
     local ctx = zmq.context({ name = name })
-    local ok, res = pcall(zmq.auth.zap, authz.zap_handler,
-        { context = ctx, workers = z.workers, timeout = z.timeout })
+    local opts = { context = ctx, workers = z.workers, timeout = z.timeout }
+    local ok, res = pcall(zmq.auth.zap, authz.zap_handler, opts)
     if not ok then
         ctx:term()
         error(res, 0)
     end
-    zap_state = { ctx = ctx, zap = res --[[@as zmq.Zap]], key = key }
+    stop_zap()
+    zap_state = { ctx = ctx, zap = res --[[@as zmq.Zap]], key = key, name = name, opts = opts }
 end
 
 ---Raise unless the sockets to serve are in the context that start_zap()

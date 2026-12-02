@@ -291,7 +291,9 @@ What it does not:
   no `User-Id`. Such connections can do nothing (above), but they stay
   connected and must reconnect once a handler runs again. The same holds
   for a handshake during a reload that changes the `zap` settings (the old
-  handler stops before the new one starts: a context has one) and for
+  handler stops before the new one starts: a context has one; if the new
+  one fails to start, the old one starts again, the apply fails, and a
+  corrected one replaces it) and for
   handshakes on the sockets of `zmq.role` while the broker role is removed;
 * names are the principal's own: two principals see the same topics and
   groups; the rights say who may use which. There are no tenants;

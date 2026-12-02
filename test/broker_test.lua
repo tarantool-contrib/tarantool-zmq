@@ -852,6 +852,32 @@ g.test_forged_principal = function(cg)
     t.assert_equals({ new_client(cg):publish(topic, 0, unique('p'), 1, 'a') }, { 0, false })
 end
 
+-- A ZAP handler of new settings that fails to start leaves the old one
+-- running: new connections are still admitted with their principal, and
+-- a corrected apply then succeeds.
+g.test_zap_restart_fails = function(cg)
+    local topic = unique('t')
+    local err = cg.server:exec(function(cfg)
+        local auth = require('zmq').auth --[[@as table]]
+        local zap = auth.zap
+        rawset(auth, 'zap', function()
+            rawset(auth, 'zap', zap)
+            error('injected', 0)
+        end)
+        cfg.zap = { workers = 2 }
+        local ok, e = pcall(function() require('broker').apply(cfg) end)
+        rawset(auth, 'zap', zap)
+        return not ok and tostring(e) or 'applied'
+    end, { BROKER_CFG })
+    t.assert_equals(err, 'injected')
+    t.assert_equals({ new_client(cg):publish(topic, 0, unique('p'), 1, 'a') }, { 0, false })
+    cg.server:exec(function(cfg)
+        cfg.zap = { workers = 2 }
+        require('broker').apply(cfg)
+    end, { BROKER_CFG })
+    t.assert_equals({ new_client(cg):publish(topic, 0, unique('p'), 1, 'b') }, { 1, false })
+end
+
 -- authz.put refuses what is not a principal, and a key that another
 -- principal has.
 g.test_put_checks = function(cg)
