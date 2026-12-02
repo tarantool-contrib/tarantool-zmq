@@ -947,6 +947,42 @@ g.test_prerequisite_lost_stops_pushing = function(cg)
     t.assert_equals(cg.cluster.a:exec(function() return require('ha').serving() end), false)
 end
 
+-- The quorum of instances registered is a transient guard: a claim that
+-- meets it (synchro_quorum raised above the instances) is refused, and
+-- nothing is claimed, but the leader keeps serving; once the quorum is
+-- back, with no status event and no apply, a request and a push succeed.
+g.test_quorum_guard_transient = function(cg)
+    local c = new_client(cg, 'a')
+    local topic, queue = unique('t'), unique('q')
+    assert(c:publish(topic, 0, unique('p'), 1, 'a'))
+    local q = new_consumer(cg, 'a', 1)
+    assert(q:consume(queue))
+    assert(c:request('PUT', queue, unique('p'), 1, 'x'))
+    local first = assert(q:recv(10))
+    assert(c:request('PUT', queue, unique('p'), 1, 'y'))
+    cg.cluster.a:exec(function()
+        box.cfg({ replication_synchro_quorum = 4 })
+    end)
+    q:done(first)
+    t.assert_equals(q:recv(0.3), nil, 'claimed without the quorum')
+    t.assert_equals(cg.cluster.a:exec(function(name)
+        local states = {}
+        for _, row in box.space.broker_queue.index.take:pairs({ name }) do
+            if row.payload == 'y' then
+                states[#states + 1] = { row.state, row.attempt }
+            end
+        end
+        local fence = require('broker').fence --[[@as broker.Fence]]
+        local serves = fence.serves --[[@as fun(write?: boolean): boolean]]
+        return { serves(true), require('ha').serving(), states }
+    end, { queue }), { false, true, { { 'ready', 0 } } })
+    cg.cluster.a:exec(function()
+        box.cfg({ replication_synchro_quorum = 2 })
+    end)
+    t.assert_equals(c:fetch(topic, 0, 0, 1), { { 0, 'a' } })
+    t.assert_not_equals(q:recv(10), nil, 'no push once the quorum is back')
+end
+
 -- Activation: the role ha added by a reload to a replicaset whose broker
 -- serves already, its spaces asynchronous. a is the leader.
 local ga = t.group('broker_ha_activation')

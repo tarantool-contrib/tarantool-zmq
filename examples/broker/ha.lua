@@ -334,11 +334,17 @@ end
 
 ---Why this instance may not serve now, or nil if it may: the one check
 ---of a request on arrival (admit), of a reply right before its send
----(release) and of a push or a claim of flow.lua (serves). The runtime
----prerequisites are checked again, and the fence closes when one is
----missing; then the serving flag and the leadership; with `write`, for
----what may write, the replicaset must have its quorum of instances
----registered too. Nothing yields.
+---(release) and of a push or a claim of flow.lua (serves), so that the
+---three never differ. Nothing yields.
+---
+---The reasons are of two kinds. Persistent: a runtime prerequisite lost
+---(checked again here: the fence closes, `serving` cleared), and the
+---setup of this generation not done (`serving` false already, 'setup' or
+---'leader'); only a status event, a setup or an apply opens the fence
+---again. Transient: the leadership lost while serving ('leader'), and,
+---with `write`, for what may write, the quorum of instances not
+---registered ('quorum'): only this operation is refused, the flags stay,
+---and the next one is checked again.
 ---@param write boolean
 ---@return 'setup'|'leader'|'quorum'|nil
 local function ineligible(write)
@@ -379,8 +385,9 @@ end
 ---sends the reply: if it fails, the reply is NOT_LEADER instead, with
 ---`unknown = true` for an operation that may have changed something (a
 ---write answered `ok`) or whose reply already said that its outcome is
----unknown (a commit that stopped waiting), and the instance stops serving.
----Nothing yields from the check to the return, and the fiber sends the
+---unknown (a commit that stopped waiting). The check is ineligible():
+---a lost prerequisite closes the fence, a lost leadership refuses this
+---reply only. Nothing yields from the check to the return, and the fiber sends the
 ---reply at once.
 ---@param request any
 ---@param reply table
@@ -402,7 +409,6 @@ local function release(request, reply)
     end
     -- The check: nothing yields from here to the return.
     if ineligible(false) ~= nil then
-        serving = false
         return not_leader(id, reply.unknown == true or (reply.ok == true and not READS[op]))
     end
     return reply
@@ -411,16 +417,11 @@ end
 ---The check of a push (flow.lua), right before its hand-over, and of a
 ---section of a subscription that reads or writes the spaces, before it
 ---starts (`write`: a TAKE claim, a claim given back): whether this
----instance may serve, as admit() and release() check it; if not, it stops
----serving, as release() does. Nothing yields.
+---instance may serve, as admit() and release() check it. Nothing yields.
 ---@param write? boolean
 ---@return boolean
 local function serves(write)
-    if ineligible(write == true) ~= nil then
-        serving = false
-        return false
-    end
-    return true
+    return ineligible(write == true) == nil
 end
 
 ---The fencing of the broker's serving fibers under the role.

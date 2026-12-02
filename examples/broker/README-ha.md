@@ -191,9 +191,13 @@ send, the network and the client come after the check, so a reply that
 passed it can reach the client after the leadership changed (below), or
 never. A failed check replies `NOT_LEADER` in place of the reply,
 delivery (FETCH, TAKE) and acknowledgement (PUBLISH, PUT, COMMIT, ACK...)
-alike, and the instance stops serving: a local flag, cleared also by the
-hook `ha.on_change` of zmq.role on `rw -> ro`, and set again only when the
-instance is the leader again (the hook on `ro -> rw`, or a `box.status`
+alike. The check is one for the request, the reply and a push
+(`ineligible()` of `ha.lua`). A lost leadership, or (for what may write)
+fewer instances registered than the quorum, refuses only that operation,
+and the next one is checked again; the instance stops serving only when
+a runtime prerequisite is lost (below), or by the hook `ha.on_change` of
+zmq.role on `rw -> ro`: a local flag, set again only when the instance
+is the leader again (the hook on `ro -> rw`, or a `box.status`
 event in which it is) and its schema is ready (below). The test holds a
 FETCH, a COMMIT and a PUBLISH on the leader after their work, makes another
 instance the leader, checks that the old one is read-only with its listener
