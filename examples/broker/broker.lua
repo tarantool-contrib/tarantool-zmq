@@ -262,25 +262,27 @@ end
 ---the request is published.
 ---@return broker.Reply
 local function publish(topic, partition, producer_id, first_seq, payloads)
-    return with_latch(producer_key(producer_id), with_latch,
-        partition_key(topic, partition), function()
-            local reply, err = try_publish(topic, partition, producer_id,
+    local function locked()
+        local reply, err = try_publish(topic, partition, producer_id,
+            first_seq, payloads)
+        if err ~= nil and type(err) == 'cdata' and
+            err.code == box.error.TUPLE_FOUND then
+            -- A dedup key taken by a commit that the lookup did not see
+            -- (the latches leave no such case known): look again, now that
+            -- it is rolled back, which gives the original offset or
+            -- SEQ_CONFLICT with its seq.
+            reply, err = try_publish(topic, partition, producer_id,
                 first_seq, payloads)
-            if err ~= nil and type(err) == 'cdata' and
-                err.code == box.error.TUPLE_FOUND then
-                -- A dedup key taken by a commit that the lookup did not see
-                -- (the latches leave no such case known): look again, now
-                -- that it is rolled back, which gives the original offset
-                -- or SEQ_CONFLICT with its seq.
-                reply, err = try_publish(topic, partition, producer_id,
-                    first_seq, payloads)
-            end
-            if err ~= nil then
-                log.error('broker: publish: %s', tostring(err))
-                return failure('INTERNAL', tostring(err))
-            end
-            return reply
-        end)
+        end
+        if err ~= nil then
+            log.error('broker: publish: %s', tostring(err))
+            return failure('INTERNAL', tostring(err))
+        end
+        return reply
+    end
+    return with_latch(producer_key(producer_id), function()
+        return with_latch(partition_key(topic, partition), locked)
+    end)
 end
 
 ---@return broker.Reply
@@ -471,8 +473,14 @@ CHECKS.payloads = function(v)
     return v
 end
 
----The operations: the names of their arguments, in order, and the function.
----@type table<string, {args: string[], check?: fun(...): string?, fn: fun(...): broker.Reply}>
+---An operation: the names of its arguments, in order, a check of them
+---together, and the function.
+---@class broker.Op
+---@field args string[]
+---@field check? fun(...): string?
+---@field fn fun(...): broker.Reply
+
+---@type table<string, broker.Op>
 local OPS = {
     PUBLISH = {
         args = { 'topic', 'partition', 'producer_id', 'seq', 'payload' },

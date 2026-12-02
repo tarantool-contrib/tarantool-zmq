@@ -132,8 +132,8 @@ g.test_large_integers = function(cg)
     t.assert_equals(c:fetch(topic, 2 ^ 50, 0, 10), { { 0, 'a' }, { 1, 'b' } })
     local _, err = c:publish(topic, 0, producer, 2 ^ 53, 'c')
     t.assert_covers(err, { code = 'BAD_REQUEST' })
-    _, err = c:publish_batch(topic, 0, producer, top - 1, { 'x', 'y', 'z' })
-    t.assert_covers(err, { code = 'BAD_REQUEST' })
+    local _, berr = c:publish_batch(topic, 0, producer, top - 1, { 'x', 'y', 'z' })
+    t.assert_covers(berr, { code = 'BAD_REQUEST' })
     t.assert_equals(c:publish_batch(topic, 0, unique('p'), top - 2, { 'x', 'y', 'z' }),
         { 0, 1, 2 })
     -- Retention reads such a partition back from its tuple as cdata, and
@@ -305,9 +305,9 @@ g.test_seq_race_across_partitions = function(cg)
         local c = new_client(cg)
         local topic, producer = unique('t'), unique('p')
         cg.server:exec(function()
-            rawset(_G, 'broker_release', false)
+            rawset(_G --[[@as table]], 'broker_release', false)
             require('broker').test_hooks.before_commit = function()
-                while not rawget(_G, 'broker_release') do
+                while not rawget(_G --[[@as table]], 'broker_release') do
                     package.loaded.fiber.sleep(0.01)
                 end
             end
@@ -323,7 +323,7 @@ g.test_seq_race_across_partitions = function(cg)
         fiber.sleep(0.05)
         fiber.create(batch_first and single or batch)
         fiber.sleep(0.2)
-        cg.server:exec(function() rawset(_G, 'broker_release', true) end)
+        cg.server:exec(function() rawset(_G --[[@as table]], 'broker_release', true) end)
         t.helpers.retrying({ timeout = 5 }, function()
             t.assert(results.single ~= nil and results.batch ~= nil)
         end)
@@ -331,9 +331,9 @@ g.test_seq_race_across_partitions = function(cg)
         if batch_first then
             first, second = second, first
         end
-        t.assert_not_equals(first[1], nil, 'the first one is published')
-        t.assert_equals(second[1], nil)
-        t.assert_covers(second[2], { code = 'SEQ_CONFLICT', seq = 5 })
+        t.assert(first[1] ~= nil, 'the first one is published')
+        t.assert(second[1] == nil, 'the second one is not')
+        t.assert_covers(second[2] or {}, { code = 'SEQ_CONFLICT', seq = 5 })
         t.assert_equals(c:fetch(topic, batch_first and 0 or 1, 0, 10), {})
     end
 end
@@ -507,7 +507,7 @@ g.test_retention_rejects_bad_config = function(cg)
             local ok, err = pcall(broker.apply, { retention = r })
             table.insert(res, ok and 'accepted' or tostring(err))
         end
-        local ok, err = pcall(broker.apply, { retention = { max_messages = 0 / 0 } })
+        local ok, err = pcall(broker.apply, { retention = { max_messages = (0 / 0) --[[@as integer]] } })
         table.insert(res, ok and 'accepted' or tostring(err))
         return res
     end)

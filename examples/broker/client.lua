@@ -57,7 +57,7 @@ local mp = msgpack.new()
 ---@field socket broker.Socket the DEALER
 ---@field timeout number
 ---@field retries integer
----@field package pending table<integer, broker.Channel> the channels of the calls waiting, by id
+---@field pending table<integer, broker.Channel> internal: the channels of the calls waiting, by id
 ---@field package last_id integer
 local Client = {}
 Client.__index = Client
@@ -173,11 +173,11 @@ end
 ---`producer_id`: publishing it again, after a TIMEOUT too, gives the
 ---original offset and `duplicate = true`.
 ---@param topic string
----@param partition integer
+---@param partition number
 ---@param producer_id string
----@param seq integer
+---@param seq number
 ---@param payload string
----@return integer? offset
+---@return number? offset
 ---@return broker.Error|boolean|nil duplicate_or_err
 function Client:publish(topic, partition, producer_id, seq, payload)
     local reply, err = self:request('PUBLISH', topic, partition, producer_id, seq, payload)
@@ -190,11 +190,11 @@ end
 ---Publish messages of seqs first_seq, first_seq + 1, ... in one
 ---transaction: all of them or none.
 ---@param topic string
----@param partition integer
+---@param partition number
 ---@param producer_id string
----@param first_seq integer
+---@param first_seq number
 ---@param payloads string[]
----@return integer[]? offsets
+---@return number[]? offsets
 ---@return broker.Error|boolean|nil duplicate_or_err
 function Client:publish_batch(topic, partition, producer_id, first_seq, payloads)
     local reply, err = self:request('PUBLISH_BATCH', topic, partition, producer_id,
@@ -207,10 +207,10 @@ end
 
 ---Up to `limit` messages from `offset` on, each `{offset, payload}`.
 ---@param topic string
----@param partition integer
----@param offset integer
----@param limit integer
----@return {[1]: integer, [2]: string}[]? messages
+---@param partition number
+---@param offset number
+---@param limit number
+---@return {[1]: number, [2]: string}[]? messages
 ---@return broker.Error? err
 function Client:fetch(topic, partition, offset, limit)
     local reply, err = self:request('FETCH', topic, partition, offset, limit)
@@ -220,9 +220,9 @@ end
 ---Acknowledge the message at `offset` for `group`: the new cursor.
 ---@param group string
 ---@param topic string
----@param partition integer
----@param offset integer
----@return integer? cursor
+---@param partition number
+---@param offset number
+---@return number? cursor
 ---@return broker.Error? err
 function Client:commit(group, topic, partition, offset)
     local reply, err = self:request('COMMIT', group, topic, partition, offset)
@@ -232,8 +232,8 @@ end
 ---The cursor of `group`: the first offset it has not acknowledged.
 ---@param group string
 ---@param topic string
----@param partition integer
----@return integer? cursor
+---@param partition number
+---@return number? cursor
 ---@return broker.Error? err
 function Client:cursor(group, topic, partition)
     local reply, err = self:request('CURSOR', group, topic, partition)
@@ -243,9 +243,9 @@ end
 ---Set the cursor of `group` to `offset`.
 ---@param group string
 ---@param topic string
----@param partition integer
----@param offset integer
----@return integer? cursor
+---@param partition number
+---@param offset number
+---@return number? cursor
 ---@return broker.Error? err
 function Client:seek(group, topic, partition, offset)
     local reply, err = self:request('SEEK', group, topic, partition, offset)
