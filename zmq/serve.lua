@@ -78,6 +78,13 @@ local KINDS = {
 ---@field multipart? boolean the handler gets and returns arrays of frames
 ---@field on_error? fun(err: any, msg: any, envelope?: string[]): any called on a failure; on rep and router, its result is the reply
 
+---Internal: the counts of a server that zmq/role.lua reads for its
+---metrics. serve() adds to them; nothing else of it depends on them.
+---@class zmq.ServeCounters
+---@field received integer the messages received
+---@field sent integer the replies sent
+---@field errors integer the calls of on_error
+
 ---What is used of fiber.cond(): Tarantool ships no EmmyLua types of it.
 ---@class zmq.Cond
 ---@field wait fun(self: zmq.Cond, timeout?: number): boolean
@@ -243,21 +250,12 @@ end
 ---@param kind {reply?: boolean, envelope?: boolean}
 ---@param handler fun(msg: any, envelope?: string[]): any
 ---@param opts zmq.ServeOpts
+---@param on_error fun(err: any, msg: any, envelope?: string[]): any
+---@param counters? zmq.ServeCounters
 ---@return fun(parts: string[]): boolean
-local function message_handler(sock, kind, handler, opts)
+local function message_handler(sock, kind, handler, opts, on_error, counters)
     local multipart = opts.multipart == true
     local c = opts.decode and codec.of(sock) or nil
-    local on_error = opts.on_error
-    if on_error == nil then
-        on_error = function(err)
-            log.error('zmq: serve: %s', tostring(err))
-            if c ~= nil then
-                local reply = { error = tostring(err) }
-                return multipart and { reply } or reply
-            end
-            return nil
-        end
-    end
     local is_router = kind.envelope == true
 
     ---The frames of a reply; raises if it is not one.
@@ -365,6 +363,8 @@ local function message_handler(sock, kind, handler, opts)
             -- There is nothing to send another reply to: the result of
             -- on_error is not one here.
             report(on_error, err, msg, envelope)
+        elseif counters ~= nil then
+            counters.sent = counters.sent + 1
         end
         return true
     end
@@ -372,6 +372,9 @@ local function message_handler(sock, kind, handler, opts)
     ---@param parts string[]
     ---@return boolean
     return function(parts)
+        if counters ~= nil then
+            counters.received = counters.received + 1
+        end
         local body = parts
         local envelope ---@type string[]?
         if is_router then
@@ -483,8 +486,9 @@ end
 ---@param opts? zmq.ServeOpts
 ---@param usage string
 ---@param on_done? fun() internal: called once when the server is stopped and idle
+---@param counters? zmq.ServeCounters internal: counts of what the server does
 ---@return zmq.Server
-function M.serve(sock, handler, opts, usage, on_done)
+function M.serve(sock, handler, opts, usage, on_done, counters)
     if type(handler) ~= 'function' and
        not (type(handler) == 'table' and getmetatable(handler) ~= nil and
             getmetatable(handler).__call ~= nil) then
@@ -524,10 +528,26 @@ function M.serve(sock, handler, opts, usage, on_done)
         done = false,
         on_done = on_done,
     }, server_mt) --[[@as zmq.Server]]
-    local handle = message_handler(sock, kind, handler, opts)
+    local multipart = opts.multipart == true
+    local c = opts.decode and codec.of(sock) or nil
+    -- The default: log, and with a codec reply {error = <text>} (rep,
+    -- router), so that a request that failed gets a reply it can decode.
     local on_error = opts.on_error or function(err)
         log.error('zmq: serve: %s', tostring(err))
+        if c ~= nil then
+            local reply = { error = tostring(err) }
+            return multipart and { reply } or reply
+        end
+        return nil
     end
+    if counters ~= nil then
+        local user_on_error = on_error
+        on_error = function(err, msg, envelope)
+            counters.errors = counters.errors + 1
+            return user_on_error(err, msg, envelope)
+        end
+    end
+    local handle = message_handler(sock, kind, handler, opts, on_error, counters)
     for _ = 1, workers do
         local f = fiber.new(worker, server, handle, on_error, stype == 'rep')
         f:name('zmq.serve', { truncate = true })
