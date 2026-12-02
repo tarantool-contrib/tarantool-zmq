@@ -789,11 +789,21 @@ local function message_of(err)
     return (tostring(err):gsub('^[^:]+:%d+: ', ''))
 end
 
----Make each socket of `d` with its options in a scratch context, to find
----what only libzmq refuses (an option the type does not take).
+---Make a scratch context with the options of `d` (anonymous: the context
+---of the role is not touched), then each socket of `d` with its options in
+---it, all open at once, to find what only libzmq refuses (a context option
+---out of range, an option the type does not take).
 ---@param d zmq.role.Desired
 local function dry_run(d)
-    local ctx = zmq.context()
+    local opts = { linger = d.context.linger }
+    for k, v in pairs(d.context.options) do
+        opts[k] = v
+    end
+    local cok, ctx = pcall(zmq.context, opts)
+    if not cok then
+        cfg_error('context', '%s', message_of(ctx))
+    end
+    local socks = {}
     local ok, err = pcall(function()
         for name, spec in pairs(d.sockets) do
             local sok, s, serr = pcall(ctx.socket, ctx, spec.type, socket_opts(spec))
@@ -803,9 +813,12 @@ local function dry_run(d)
             if s == nil then
                 cfg_error('sockets.' .. name, '%s', message_of(serr))
             end
-            s:close(0)
+            socks[#socks + 1] = s
         end
     end)
+    for _, s in ipairs(socks) do
+        s:close(0)
+    end
     ctx:term(0)
     if not ok then
         error(err, 0)
@@ -1797,7 +1810,7 @@ end
 
 ---Check the config of the role; raises an error that names the path of
 ---what is wrong. Resolves the targets of `connect` and makes each socket
----once in a scratch context.
+---once in a scratch context with the context options of the config.
 ---@param cfg any
 function M.validate(cfg)
     dry_run(desired_of(cfg))

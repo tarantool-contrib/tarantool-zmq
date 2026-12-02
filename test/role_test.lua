@@ -771,6 +771,30 @@ g.test_ipc_failed_reopen_keeps_the_old_listener = function(cg)
     busy:close(0)
 end
 
+g.test_validate_uses_the_context_options = function(cg)
+    local function jobs(context)
+        return { p = { context = context, sockets = {
+            jobs = { type = 'pull', bind = tcp(cg.ports.a) } } } }
+    end
+    reload_ok(cg, make_config(cg, jobs()))
+    local before = cg.cluster.p:exec(function()
+        return tostring(require('zmq.role').socket('jobs'))
+    end)
+    -- Refused by validate: apply does not run, the socket stays.
+    local errs = reload(cg, make_config(cg, jobs({ max_sockets = 0 })))
+    t.assert_str_contains(errs.p or '', 'context: ')
+    t.assert_str_contains(errs.p, 'max_sockets')
+    t.assert_equals(cg.cluster.p:exec(function()
+        local role = require('zmq.role')
+        return { tostring(role.socket('jobs')), role.context() ~= nil }
+    end), { before, true })
+    local push = assert(cg.ctx:socket('push', { connect = tcp(cg.ports.a) }))
+    assert(push:send('job'))
+    t.assert_equals(cg.cluster.p:exec(function()
+        return assert(require('zmq.role').socket('jobs')):recv(5)
+    end), 'job')
+end
+
 -- What zmq.role builds on for ipc endpoints, in the libzmq of the module
 -- (4.3.5): a path a listener has can be bound again, by another socket or
 -- by the same one, and the close of the old listener leaves the file of the

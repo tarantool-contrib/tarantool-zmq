@@ -527,8 +527,10 @@ roles_cfg:
 `validate` checks all of it, names the path of what is wrong
 (`sockets.feed.options.sndhwm: expected an integer, got string`), loads the
 modules the config names, resolves the targets of `connect`, and makes each
-socket once with its options in a scratch context, so that what only libzmq
-refuses (`router_mandatory` on a PUB) fails the config, not the apply.
+socket once with its options in a scratch context that has the context
+options of the config (a context of its own: the role's is not touched), so
+that what only libzmq refuses (`router_mandatory` on a PUB, `max_sockets: 0`)
+fails the config, not the apply.
 Config variables work inside `roles_cfg`: keep keys out of the file with
 `curve_secretkey: '{{ context.zmq_secret }}'` and a `config.context`
 variable.
