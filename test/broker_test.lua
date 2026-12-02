@@ -72,7 +72,8 @@ local function new_client(cg, opts)
         connect = opts.endpoint or cg.endpoint, context = cg.ctx,
         timeout = opts.timeout, retries = opts.retries,
         server_key = not opts.plain and cg.server_public or nil,
-        public_key = keys[1], secret_key = keys[2],
+        public_key = not opts.plain and keys[1] or nil,
+        secret_key = not opts.plain and keys[2] or nil,
     }))
     table.insert(cg.clients, c)
     return c
@@ -964,6 +965,20 @@ g.test_reopen_during_commit = function(cg)
     cg.server:exec(function(c) require('zmq.role').apply(c) end, { cg.role_cfg })
     if not ok then
         error(res, 0)
+    end
+end
+
+-- client.new takes the three CURVE keys together, or none: with some of
+-- them it would connect without CURVE.
+g.test_client_keys = function(cg)
+    local public, secret = keypair()
+    for _, opts in ipairs({
+        { public_key = public, secret_key = secret },
+        { server_key = cg.server_public, public_key = public },
+        { secret_key = secret },
+    }) do
+        opts.connect, opts.context = cg.endpoint, cg.ctx
+        t.assert_error_msg_contains('all three, or none', function() client.new(opts) end)
     end
 end
 

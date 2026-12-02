@@ -35,7 +35,7 @@ local mp = msgpack.new()
 ---@field timeout? number seconds to wait for a reply to each attempt, 1 by default
 ---@field retries? integer attempts after the first one, 3 by default
 ---@field context? zmq.Context the context of the socket, the default one if nil
----@field server_key? string CURVE: the broker's public key, Z85; with public_key and secret_key
+---@field server_key? string CURVE: the broker's public key, Z85; the three keys go together, or none is given
 ---@field public_key? string CURVE: the client's public key, Z85: that of its principal
 ---@field secret_key? string CURVE: the client's secret key, Z85
 
@@ -96,7 +96,8 @@ local function read_loop(self)
     end
 end
 
----A client, or nil and the error of the connect.
+---A client, or nil and the error of the connect. Raises on some of the
+---CURVE keys but not all: such a client would connect without CURVE.
 ---@param opts broker.ClientOpts
 ---@return broker.Client?
 ---@return zmq.Error?
@@ -104,13 +105,12 @@ function M.new(opts)
     local ctx = opts.context or zmq.default_context()
     local sopts = { connect = opts.connect, linger = 0 }
     local server_key, public_key, secret_key = opts.server_key, opts.public_key, opts.secret_key
-    if server_key ~= nil then
-        if public_key == nil or secret_key == nil then
-            error('client: server_key needs public_key and secret_key', 2)
-        end
+    if server_key ~= nil and public_key ~= nil and secret_key ~= nil then
         sopts.curve_serverkey = server_key
         sopts.curve_publickey = public_key
         sopts.curve_secretkey = secret_key
+    elseif server_key ~= nil or public_key ~= nil or secret_key ~= nil then
+        error('client: server_key, public_key and secret_key: all three, or none', 2)
     end
     local sock, err = ctx:socket('dealer', sopts)
     if sock == nil then
