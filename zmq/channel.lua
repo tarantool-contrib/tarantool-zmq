@@ -293,19 +293,35 @@ local function release(att)
     lib.chan_release(att.ud)
 end
 
----Let a channel go if it is drained and has nothing more to get here.
+---Take a drained channel out of the names of this state: zmq.channel() of
+---the name opens a new one. It is let go at once with no handle left;
+---else a live handle may still get from it (the newest value of latest,
+---with no socket), and it goes with the last handle or once a get of it
+---sees the end.
 ---@param att zmq.ChannelLocal
-local function release_if_done(att)
-    if is_drained(att) and not has_rest(att) then
+local function evict(att)
+    if locals[att.name] == att then
+        locals[att.name] = nil
+    end
+    orphans[att] = nil
+    if att.handles == 0 then
         release(att)
     end
 end
 
----Let go the channels of this state that are drained and have nothing more
+---Evict a channel if it is drained and has nothing more to get here.
+---@param att zmq.ChannelLocal
+local function evict_if_done(att)
+    if is_drained(att) and not has_rest(att) then
+        evict(att)
+    end
+end
+
+---Evict the channels of this state that are drained and have nothing more
 ---to get here.
 local function sweep()
     for _, att in pairs(locals) do
-        release_if_done(att)
+        evict_if_done(att)
     end
 end
 
@@ -325,7 +341,7 @@ local function watch()
     ffi.gc(ffi.new('char[1]'), function()
         watching = false
         for att in pairs(orphans) do
-            release_if_done(att)
+            evict_if_done(att)
         end
         if next(orphans) ~= nil then
             watch()
@@ -337,9 +353,15 @@ end
 ---@param att zmq.ChannelLocal
 local function handle_gone(att)
     att.handles = att.handles - 1
-    if att.handles == 0 and locals[att.name] == att then
+    if att.handles > 0 then
+        return
+    end
+    if locals[att.name] == att then
         orphans[att] = true
         watch()
+    else
+        -- Evicted: nothing gets from it any more.
+        release(att)
     end
 end
 
@@ -842,7 +864,7 @@ local function channel(name, opts)
     check_options(opts)
     local att = locals[name]
     if att ~= nil and is_drained(att) and not has_rest(att) then
-        release(att)
+        evict(att)
         att = nil
     end
     if att == nil then

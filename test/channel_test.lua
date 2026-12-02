@@ -376,6 +376,49 @@ g.test_first_get_races_the_end = function(cg)
     end
 end
 
+-- Opening another name lets go the drained channels a state has nothing
+-- more of to get, but not what a live handle can still get: the newest
+-- value of a latest channel it never subscribed to. Once the handles are
+-- dropped, the channel is let go all the same.
+g.test_live_handle_keeps_its_value = function(cg)
+    local function drained_latest(i)
+        local name = new_name(cg, 'live' .. i)
+        local ch = assert(zmq.channel(name, { mode = 'latest' }))
+        assert(ch:put(42))
+        ch:close()
+        assert_freed(name)
+        return ch
+    end
+    local ch = drained_latest(0)
+    assert(zmq.channel(new_name(cg, 'unrelated')))
+    local v, err = ch:get(1)
+    t.assert_equals(v, 42, tostring(err))
+    t.assert_equals(code_of(ch:get(0)), errno.EPIPE)
+
+    -- Handles dropped: the channels are let go, unrelated opens or not.
+    collectgarbage()
+    collectgarbage()
+    fiber.sleep(0.05)
+    local base = helper.os_resources()
+    if base == nil then
+        t.skip('no /proc')
+    end
+    ---@cast base {threads: integer, fds: integer}
+    for i = 1, 30 do
+        drained_latest(i)
+        if i % 3 == 0 then
+            assert(zmq.channel(new_name(cg, 'unrelated' .. i))):close()
+        end
+    end
+    t.helpers.retrying({ timeout = 5 }, function()
+        collectgarbage()
+        collectgarbage()
+        local now = helper.os_resources() --[[@as {threads: integer, fds: integer}]]
+        t.assert_le(now.fds, base.fds + 2, 'fds')
+        t.assert_le(now.threads, base.threads, 'threads')
+    end)
+end
+
 -- The fibers waiting in get when the channel ends all get EPIPE; those
 -- waiting in put raise; both at once, not at their timeout.
 g.test_close_wakes_waiters = function(cg)
