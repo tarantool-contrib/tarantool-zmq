@@ -1,0 +1,1973 @@
+-- zmq.role: the Tarantool 3 application role that opens the sockets of
+-- `roles_cfg['zmq.role']` (see README.md, "Role").
+--
+--   roles: [zmq.role]
+--   roles_cfg:
+--     zmq.role:
+--       context: {name: bus, linger: 1, io_threads: 1}
+--       on_change: 'app.hooks.on_change'
+--       metrics: true
+--       stop_timeout: 1
+--       sockets:
+--         events:
+--           type: pub
+--           bind: 'tcp://*:5601'
+--           when: rw
+--         feed:
+--           type: sub
+--           connect: {instance: storage-a, socket: events}
+--           subscribe: ''
+--           handler: 'app.feed.on_event'
+--           decode: true
+--
+-- The role keeps its own state of what is open; a reload is applied as the
+-- difference between that state and the new config:
+--
+--   type, options (but linger), codec     the socket is reopened
+--   bind, connect, subscribe              changed on the open socket
+--   linger (options or context)           set on the open socket
+--   when                                  the socket is opened or closed
+--   handler, workers, decode, multipart,
+--   on_error                              the server is restarted
+--   context (but linger)                  every socket is reopened
+--
+-- A reopen opens the new socket before it closes the old one, unless their
+-- binds overlap (the same tcp port, ipc path or inproc name): then the old
+-- one is closed first, and reopened if the new one fails.
+--
+-- `when: rw | ro` follows box.info.ro, re-read on every on_event of the
+-- role. On a change of the mode the role closes the sockets whose `when`
+-- no longer holds, calls the on_change hooks (old, new), then opens the
+-- sockets whose `when` now holds. Listening on rw only is not fencing: the
+-- node is already read-only when the role learns it.
+--
+-- apply, on_event, stop and the functions of the module that change the
+-- state run under one latch: Tarantool calls on_event in the middle of an
+-- apply that yields.
+local fiber = require('fiber')
+local clock = require('clock')
+local log = require('log')
+local uri = require('uri')
+local zmq = require('zmq')
+local serve = require('zmq.serve')
+
+-- The longest linger, seconds: its ms fit an int (LINGER_MAX of zmq.lib).
+local LINGER_MAX = math.floor(0x7fffffff / 1000)
+-- The linger of the role's sockets when the config says none.
+local DEFAULT_LINGER = 1
+-- How long a close waits for the busy handlers of its server, seconds.
+local DEFAULT_STOP_TIMEOUT = 1
+-- The retries of a socket that failed to open outside apply, seconds.
+local RETRY_MIN, RETRY_MAX = 1, 30
+
+local WHEN = { any = true, rw = true, ro = true }
+local CODECS = { msgpack = true, json = true }
+-- The socket types serve() takes.
+local SERVABLE = { rep = true, router = true, pull = true, sub = true, dealer = true }
+-- Hosts of a bind that are no address to connect to.
+local WILDCARD_HOSTS = { ['*'] = true, ['0.0.0.0'] = true, ['::'] = true, ['[::]'] = true }
+-- Options the role config sets otherwise.
+local OPTION_FIELDS = { subscribe = 'subscribe', unsubscribe = 'subscribe' }
+
+local TOP_KEYS = { context = true, on_change = true, metrics = true,
+                   stop_timeout = true, sockets = true }
+local SOCKET_KEYS = { type = true, bind = true, connect = true, subscribe = true,
+                      options = true, codec = true, when = true, handler = true,
+                      workers = true, decode = true, multipart = true,
+                      on_error = true }
+local TARGET_KEYS = { instance = true, replicaset = true, socket = true, index = true }
+
+-- {{{ Types
+
+---A function named in the config: 'module.function'.
+---@class zmq.role.FuncRef
+---@field name string
+---@field fn function
+
+---The context of the config, normalized.
+---@class zmq.role.ContextSpec
+---@field name? string
+---@field linger number
+---@field options table<string, any> context options but name and linger
+
+---A socket of the config, normalized: lists have no duplicates, the
+---targets of `connect` are resolved to endpoints.
+---@class zmq.role.SocketSpec
+---@field type string
+---@field bind string[]
+---@field connect string[]
+---@field subscribe string[]
+---@field options table<string, any> socket options but linger
+---@field linger number
+---@field codec? string
+---@field when 'any'|'rw'|'ro'
+---@field handler? zmq.role.FuncRef
+---@field workers? integer
+---@field decode? boolean
+---@field multipart? boolean
+---@field on_error? zmq.role.FuncRef
+
+---The config, normalized.
+---@class zmq.role.Desired
+---@field context zmq.role.ContextSpec
+---@field on_change? zmq.role.FuncRef
+---@field metrics boolean
+---@field stop_timeout number
+---@field sockets table<string, zmq.role.SocketSpec>
+
+---What the role has of a socket of the config.
+---@class zmq.role.Entry
+---@field name string
+---@field spec zmq.role.SocketSpec what is in effect (binds, connects and subscriptions as done)
+---@field sock? zmq.Socket nil when closed
+---@field bound table<string, string> a bind of the config -> its last_endpoint
+---@field monitor? zmq.Monitor
+---@field peers table<string, table<integer, true>> endpoint -> fds of the connections
+---@field server? zmq.Server
+---@field server_done? {done: boolean, cond: zmq.Cond}
+---@field server_key? table what the server runs
+---@field status 'open'|'closed'|'failed'
+---@field error? string why it failed
+---@field counters zmq.ServeCounters
+---@field reported zmq.ServeCounters what the metrics have of the counters
+
+---A handler that app code gave to serve().
+---@class zmq.role.AppHandler
+---@field fn function
+---@field opts zmq.ServeOpts
+
+-- }}}
+
+---What the role has.
+---@class zmq.role.State
+---@field ctx? zmq.Context
+---@field ctx_spec? zmq.role.ContextSpec
+---@field sockets table<string, zmq.role.Entry>
+---@field mode? 'rw'|'ro'
+---@field on_change? zmq.role.FuncRef the hook of the config
+---@field hooks function[] the hooks of on_change(), in the order they came
+---@field app_handlers table<string, zmq.role.AppHandler>
+---@field metrics boolean
+---@field stop_timeout number
+---@field retry_fiber? any the fiber that retries the sockets that failed
+---@field alerts? any the alerts namespace of the config, when there is one
+
+---A handler of a socket, from the config or from app code.
+---@class zmq.role.ServerOf
+---@field fn function
+---@field opts zmq.ServeOpts
+---@field key table what restarts the server when it changes
+
+local M = {}
+
+local state = {
+    sockets = {},
+    hooks = {},
+    app_handlers = {},
+    metrics = false,
+    stop_timeout = DEFAULT_STOP_TIMEOUT,
+} --[[@as zmq.role.State]]
+
+-- {{{ The latch
+
+-- Reentrant: a hook may call the functions of the module.
+---@class zmq.role.Latch
+---@field owner? integer the id of the fiber that holds it
+---@field depth integer
+---@field cond zmq.Cond
+local latch = { depth = 0, cond = serve.cond() } --[[@as zmq.role.Latch]]
+
+local function lock()
+    local me = fiber.id()
+    if latch.owner == me then
+        latch.depth = latch.depth + 1
+        return
+    end
+    while latch.owner ~= nil do
+        latch.cond:wait()
+        fiber.testcancel()
+    end
+    latch.owner = me
+    latch.depth = 1
+end
+
+local function unlock()
+    latch.depth = latch.depth - 1
+    if latch.depth == 0 then
+        latch.owner = nil
+        latch.cond:broadcast()
+    end
+end
+
+---Call `f(...)` holding the latch; raise what it raises.
+---@param f function
+---@param ... any
+---@return any
+local function locked(f, ...)
+    lock()
+    local res = { pcall(f, ...) }
+    unlock()
+    if not res[1] then
+        error(res[2], 0)
+    end
+    return unpack(res, 2, table.maxn(res))
+end
+
+-- }}}
+
+-- {{{ Validation and normalization
+
+---@param path string
+---@param fmt string
+---@param ... any
+---@return never
+local function cfg_error(path, fmt, ...)
+    error(path .. ': ' .. fmt:format(...), 0)
+end
+
+---@param value any
+---@return boolean
+local function is_array(value)
+    if type(value) ~= 'table' then
+        return false
+    end
+    local n = 0
+    for k in pairs(value) do
+        if type(k) ~= 'number' then
+            return false
+        end
+        n = n + 1
+    end
+    return n == #value
+end
+
+---@param value any
+---@param path string
+---@param keys table<string, true>
+local function check_map(value, path, keys)
+    if type(value) ~= 'table' or (next(value) ~= nil and is_array(value)) then
+        cfg_error(path == '' and 'the config' or path, 'expected a map, got %s',
+            type(value))
+    end
+    for k in pairs(value) do
+        if type(k) ~= 'string' then
+            cfg_error(path == '' and 'the config' or path,
+                'a key must be a string, got %s', type(k))
+        end
+        if keys ~= nil and not keys[k] then
+            cfg_error(path == '' and k or path .. '.' .. k, 'unknown field')
+        end
+    end
+end
+
+---A string or an array of strings: the array, without duplicates.
+---@param value any
+---@param path string
+---@return string[]
+local function string_list(value, path)
+    if type(value) == 'string' then
+        return { value }
+    end
+    if not is_array(value) then
+        cfg_error(path, 'expected a string or an array of strings, got %s',
+            type(value))
+    end
+    local list, seen = {}, {}
+    for i, v in ipairs(value) do
+        if type(v) ~= 'string' then
+            cfg_error(('%s[%d]'):format(path, i), 'expected a string, got %s', type(v))
+        end
+        if not seen[v] then
+            seen[v] = true
+            list[#list + 1] = v
+        end
+    end
+    return list
+end
+
+---@param value any
+---@param path string
+---@return number
+local function check_linger(value, path)
+    if type(value) ~= 'number' or not (value >= 0 and value <= LINGER_MAX) then
+        cfg_error(path, 'expected seconds, a number from 0 to %d', LINGER_MAX)
+    end
+    return value
+end
+
+---Check the value of an option of zmq.socket_options or zmq.context_options.
+---@param def zmq.OptionDef
+---@param value any
+---@param path string
+local function check_option_value(def, value, path)
+    local t = def.type
+    if t == 'bool' then
+        if type(value) ~= 'boolean' then
+            cfg_error(path, 'expected a boolean, got %s', type(value))
+        end
+    elseif t == 'ms' then
+        if type(value) ~= 'number' or value ~= value or value == math.huge then
+            cfg_error(path, 'expected seconds, got %s', tostring(value))
+        end
+    elseif t == 'int' or t == 'int64' or t == 'uint64' then
+        if type(value) ~= 'number' or value ~= math.floor(value) or
+                value == math.huge or value == -math.huge or
+                (t == 'uint64' and value < 0) then
+            cfg_error(path, 'expected an integer, got %s', tostring(value))
+        end
+    elseif type(value) ~= 'string' then
+        cfg_error(path, 'expected a string, got %s', type(value))
+    end
+end
+
+---A function named 'module.function', loaded.
+---@param value any
+---@param path string
+---@return zmq.role.FuncRef
+local function func_ref(value, path)
+    if type(value) ~= 'string' then
+        cfg_error(path, "expected 'module.function', got %s", type(value))
+    end
+    local mod, name = value:match('^(.+)%.([^.]+)$')
+    if mod == nil then
+        cfg_error(path, "expected 'module.function', got '%s'", value)
+    end
+    local ok, m = pcall(require, mod)
+    if not ok then
+        cfg_error(path, "cannot load module '%s': %s", mod, tostring(m))
+    end
+    local fn = type(m) == 'table' and m[name] or nil
+    local mt = type(fn) == 'table' and getmetatable(fn) or nil
+    if type(fn) ~= 'function' and not (type(mt) == 'table' and mt.__call ~= nil) then
+        cfg_error(path, "module '%s' has no function '%s'", mod, name)
+    end
+    return { name = value, fn = fn }
+end
+
+---@param ep string
+---@return string? transport
+---@return string? address
+local function split_endpoint(ep)
+    return ep:match('^(%w+)://(.*)$')
+end
+
+---The host and the port of a tcp address.
+---@param address string
+---@return string? host
+---@return string? port
+local function split_host_port(address)
+    return address:match('^(.*):([^:%]]+)$')
+end
+
+---Whether binding `a` may fail while `b` is bound, or the close of `b` may
+---undo `a`: the same tcp port, ipc path or inproc name.
+---@param a string
+---@param b string
+---@return boolean
+local function overlaps(a, b)
+    local ta, aa = split_endpoint(a)
+    local tb, ab = split_endpoint(b)
+    if ta == nil or tb == nil or ta ~= tb then
+        return a == b
+    end
+    if ta == 'tcp' then
+        local _, pa = split_host_port(aa --[[@as string]])
+        local _, pb = split_host_port(ab --[[@as string]])
+        return pa ~= nil and pa ~= '*' and pa == pb
+    end
+    return aa == ab
+end
+
+---The config module, loaded lazily: zmq.role runs where it is.
+---@return table
+local function config()
+    return require('config')
+end
+
+---The name of this instance.
+---@return string?
+local function self_name()
+    return box.info.name
+end
+
+---The host to connect to instance `name`: the host of its iproto peer URI.
+---@param name string
+---@param path string
+---@return string
+local function peer_host(name, path)
+    local ok, u = pcall(config().instance_uri, config(), 'peer', { instance = name })
+    if not ok or type(u) ~= 'table' or type(u.uri) ~= 'string' then
+        cfg_error(path, "instance '%s' has no iproto peer URI to take a host from",
+            name)
+    end
+    local parsed = uri.parse(u.uri)
+    local host = parsed and parsed.host --[[@as string?]]
+    if host == nil or parsed.unix ~= nil then
+        cfg_error(path, "the iproto peer URI of instance '%s' has no host: " ..
+            'bind to an explicit host', name)
+    end
+    if WILDCARD_HOSTS[host] then
+        cfg_error(path, "the iproto peer URI of instance '%s' has a wildcard " ..
+            'host: set iproto.advertise.peer or bind to an explicit host', name)
+    end
+    if host:find(':', 1, true) then
+        host = '[' .. host .. ']'
+    end
+    return host
+end
+
+---The endpoint to connect to socket `socket` of instance `name`.
+---@param name string
+---@param socket string
+---@param index? integer
+---@param path string
+---@return string
+local function target_endpoint(name, socket, index, path)
+    local cfg = config()
+    if cfg:instances()[name] == nil then
+        cfg_error(path, "no instance '%s' in the config", name)
+    end
+    local has_role = false
+    for _, role in ipairs(cfg:get('roles', { instance = name }) or {}) do
+        if role == 'zmq.role' then
+            has_role = true
+        end
+    end
+    if not has_role then
+        cfg_error(path, "instance '%s' does not run zmq.role", name)
+    end
+    local rc = cfg:get('roles_cfg', { instance = name })
+    rc = type(rc) == 'table' and rc['zmq.role'] or nil
+    local sockets = type(rc) == 'table' and rc.sockets or nil
+    local s = type(sockets) == 'table' and sockets[socket] or nil
+    if type(s) ~= 'table' then
+        cfg_error(path, "instance '%s' has no zmq.role socket '%s'", name, socket)
+    end
+    local ok, binds = pcall(string_list, s.bind or {}, 'bind')
+    if not ok or #binds == 0 then
+        cfg_error(path, "socket '%s' of instance '%s' has no bind", socket, name)
+    end
+    local is_self = name == self_name()
+    local ep ---@type string
+    if index ~= nil then
+        local picked = binds[index]
+        if picked == nil then
+            cfg_error(path, "socket '%s' of instance '%s' has no bind #%d",
+                socket, name, index)
+        end
+        ep = picked
+        if not is_self and split_endpoint(ep) ~= 'tcp' then
+            cfg_error(path, "bind #%d of socket '%s' of instance '%s' is not tcp",
+                index, socket, name)
+        end
+    else
+        local candidates = {}
+        for _, b in ipairs(binds) do
+            if is_self or split_endpoint(b) == 'tcp' then
+                candidates[#candidates + 1] = b
+            end
+        end
+        if #candidates == 0 then
+            cfg_error(path, "socket '%s' of instance '%s' has no tcp bind",
+                socket, name)
+        end
+        if #candidates > 1 then
+            cfg_error(path, "socket '%s' of instance '%s' has %d binds: pick " ..
+                'one with index', socket, name, #candidates)
+        end
+        ep = candidates[1]
+    end
+    local transport, address = split_endpoint(ep)
+    if transport == 'tcp' then
+        local host, port = split_host_port(address --[[@as string]])
+        if host == nil or port == '*' or port == '0' then
+            cfg_error(path, "socket '%s' of instance '%s' binds no fixed port: %s",
+                socket, name, ep)
+        end
+        if WILDCARD_HOSTS[host] then
+            ep = ('tcp://%s:%s'):format(peer_host(name, path), port)
+        end
+    end
+    return ep
+end
+
+---The endpoints of a target of `connect`: {instance = , socket = [, index = ]}
+---or {replicaset = , socket = [, index = ]} (every instance of it but this
+---one).
+---@param t table
+---@param path string
+---@return string[]
+local function resolve_target(t, path)
+    check_map(t, path, TARGET_KEYS)
+    if (t.instance == nil) == (t.replicaset == nil) then
+        cfg_error(path, 'expected one of instance and replicaset')
+    end
+    if type(t.socket) ~= 'string' or t.socket == '' then
+        cfg_error(path .. '.socket', 'expected a socket name')
+    end
+    if t.index ~= nil and not serve.is_integer(t.index, 1) then
+        cfg_error(path .. '.index', 'expected an integer >= 1')
+    end
+    if t.instance ~= nil then
+        if type(t.instance) ~= 'string' then
+            cfg_error(path .. '.instance', 'expected a string, got %s', type(t.instance))
+        end
+        return { target_endpoint(t.instance, t.socket, t.index, path) }
+    end
+    if type(t.replicaset) ~= 'string' then
+        cfg_error(path .. '.replicaset', 'expected a string, got %s', type(t.replicaset))
+    end
+    local names, known = {}, false
+    local me = self_name()
+    for name, info in pairs(config():instances()) do
+        if info.replicaset_name == t.replicaset then
+            known = true
+            if name ~= me then
+                names[#names + 1] = name
+            end
+        end
+    end
+    if not known then
+        cfg_error(path, "no replicaset '%s' in the config", t.replicaset)
+    end
+    if #names == 0 then
+        cfg_error(path, "replicaset '%s' has no instance but this one", t.replicaset)
+    end
+    table.sort(names)
+    local eps = {}
+    for i, name in ipairs(names) do
+        eps[i] = target_endpoint(name, t.socket, t.index, path)
+    end
+    return eps
+end
+
+---The endpoints of `connect`: strings and targets, or an array of them.
+---@param value any
+---@param path string
+---@return string[]
+local function connect_list(value, path)
+    local items = value
+    if type(value) ~= 'table' or not is_array(value) or next(value) == nil then
+        items = { value }
+    end
+    local list, seen = {}, {}
+    local function add(ep)
+        if not seen[ep] then
+            seen[ep] = true
+            list[#list + 1] = ep
+        end
+    end
+    for i, item in ipairs(items) do
+        local p = items == value and ('%s[%d]'):format(path, i) or path
+        if type(item) == 'string' then
+            add(item)
+        elseif type(item) == 'table' then
+            for _, ep in ipairs(resolve_target(item, p)) do
+                add(ep)
+            end
+        else
+            cfg_error(p, 'expected an endpoint or {instance = , socket = }, got %s',
+                type(item))
+        end
+    end
+    return list
+end
+
+---@param value any
+---@param path string
+---@return zmq.role.ContextSpec
+local function context_spec(value, path)
+    ---@type zmq.role.ContextSpec
+    local spec = { linger = DEFAULT_LINGER, options = {} }
+    if value == nil then
+        return spec
+    end
+    check_map(value, path)
+    for key, v in pairs(value) do
+        local p = path .. '.' .. key
+        if key == 'name' then
+            if type(v) ~= 'string' or v == '' or v:find('\0', 1, true) then
+                cfg_error(p, 'expected a non-empty string without NUL')
+            end
+            spec.name = v
+        elseif key == 'linger' then
+            spec.linger = check_linger(v, p)
+        else
+            local def = zmq.context_options[key:lower()]
+            if def == nil or not def.writable then
+                cfg_error(p, def == nil and 'unknown context option' or
+                    'the context option is read-only')
+            end
+            check_option_value(def, v, p)
+            spec.options[key:lower()] = v
+        end
+    end
+    return spec
+end
+
+---@param name string
+---@param value any
+---@param context zmq.role.ContextSpec
+---@return zmq.role.SocketSpec
+local function socket_spec(name, value, context)
+    local path = 'sockets.' .. name
+    check_map(value, path, SOCKET_KEYS)
+    local stype = value.type
+    if type(stype) ~= 'string' or zmq.socket_types[stype:lower()] == nil then
+        cfg_error(path .. '.type', 'expected a socket type, got %s', tostring(stype))
+    end
+    stype = stype:lower()
+    ---@type zmq.role.SocketSpec
+    local spec = {
+        type = stype,
+        bind = value.bind ~= nil and string_list(value.bind, path .. '.bind') or {},
+        connect = value.connect ~= nil and connect_list(value.connect, path .. '.connect')
+            or {},
+        subscribe = {},
+        options = {},
+        linger = context.linger,
+        when = 'any',
+    }
+    if #spec.bind == 0 and #spec.connect == 0 then
+        cfg_error(path, 'expected bind or connect')
+    end
+    if value.subscribe ~= nil then
+        if stype ~= 'sub' then
+            cfg_error(path .. '.subscribe', 'only a sub socket subscribes')
+        end
+        spec.subscribe = string_list(value.subscribe, path .. '.subscribe')
+    end
+    if value.options ~= nil then
+        check_map(value.options, path .. '.options')
+        for key, v in pairs(value.options) do
+            local p = path .. '.options.' .. key
+            local k = key:lower()
+            local def = zmq.socket_options[k]
+            if def == nil then
+                cfg_error(p, 'unknown socket option')
+            end
+            if not def.writable then
+                cfg_error(p, 'the socket option is read-only')
+            end
+            if OPTION_FIELDS[k] then
+                cfg_error(p, 'set it with the field %s of the socket', OPTION_FIELDS[k])
+            end
+            if k == 'linger' then
+                spec.linger = check_linger(v, p)
+            else
+                check_option_value(def, v, p)
+                spec.options[k] = v
+            end
+        end
+    end
+    if value.codec ~= nil then
+        if not CODECS[value.codec] then
+            cfg_error(path .. '.codec', "expected 'msgpack' or 'json'")
+        end
+        spec.codec = value.codec
+    end
+    if value.when ~= nil then
+        if not WHEN[value.when] then
+            cfg_error(path .. '.when', "expected 'any', 'rw' or 'ro'")
+        end
+        spec.when = value.when
+    end
+    local serving = { 'workers', 'decode', 'multipart', 'on_error' }
+    if value.handler == nil then
+        for _, key in ipairs(serving) do
+            if value[key] ~= nil then
+                cfg_error(path .. '.' .. key, 'only with a handler')
+            end
+        end
+        return spec
+    end
+    if not SERVABLE[stype] then
+        cfg_error(path .. '.handler', 'a handler serves a rep, router, pull, sub ' ..
+            'or dealer socket, not %s', stype)
+    end
+    spec.handler = func_ref(value.handler, path .. '.handler')
+    if value.workers ~= nil then
+        if not serve.is_integer(value.workers, 1) then
+            cfg_error(path .. '.workers', 'expected an integer >= 1')
+        end
+        if stype == 'rep' and value.workers ~= 1 then
+            cfg_error(path .. '.workers', 'must be 1 for a rep socket')
+        end
+        spec.workers = value.workers
+    end
+    for _, key in ipairs({ 'decode', 'multipart' }) do
+        if value[key] ~= nil and type(value[key]) ~= 'boolean' then
+            cfg_error(path .. '.' .. key, 'expected a boolean, got %s', type(value[key]))
+        end
+        spec[key] = value[key]
+    end
+    if value.on_error ~= nil then
+        spec.on_error = func_ref(value.on_error, path .. '.on_error')
+    end
+    return spec
+end
+
+---The config, checked and normalized; raises on an error, naming its path.
+---@param value any
+---@return zmq.role.Desired
+local function desired_of(value)
+    if value == nil then
+        value = {}
+    end
+    check_map(value, '', TOP_KEYS)
+    local cfg = value --[[@as table]]
+    ---@type zmq.role.Desired
+    local d = {
+        context = context_spec(cfg.context, 'context'),
+        metrics = true,
+        stop_timeout = DEFAULT_STOP_TIMEOUT,
+        sockets = {},
+    }
+    if cfg.metrics ~= nil then
+        if type(cfg.metrics) ~= 'boolean' then
+            cfg_error('metrics', 'expected a boolean, got %s', type(cfg.metrics))
+        end
+        d.metrics = cfg.metrics
+    end
+    if cfg.stop_timeout ~= nil then
+        local v = cfg.stop_timeout
+        if type(v) ~= 'number' or not (v >= 0 and v < math.huge) then
+            cfg_error('stop_timeout', 'expected seconds, a finite number >= 0')
+        end
+        d.stop_timeout = v
+    end
+    if cfg.on_change ~= nil then
+        d.on_change = func_ref(cfg.on_change, 'on_change')
+    end
+    if cfg.sockets ~= nil then
+        check_map(cfg.sockets, 'sockets')
+        for name, value in pairs(cfg.sockets) do
+            if name == '' then
+                cfg_error('sockets', 'a socket name must not be empty')
+            end
+            d.sockets[name] = socket_spec(name, value, d.context)
+        end
+    end
+    return d
+end
+
+---The options of context:socket() for a spec, without bind and connect.
+---@param spec zmq.role.SocketSpec
+---@return table
+local function socket_opts(spec)
+    local opts = { linger = spec.linger, codec = spec.codec }
+    for k, v in pairs(spec.options) do
+        opts[k] = v
+    end
+    if #spec.subscribe > 0 then
+        opts.subscribe = spec.subscribe
+    end
+    return opts
+end
+
+---An error message without the position Lua adds to it.
+---@param err any
+---@return string
+local function message_of(err)
+    if type(err) == 'cdata' or type(err) == 'table' then
+        return tostring(err.message or err)
+    end
+    return (tostring(err):gsub('^[^:]+:%d+: ', ''))
+end
+
+---Make each socket of `d` with its options in a scratch context, to find
+---what only libzmq refuses (an option the type does not take).
+---@param d zmq.role.Desired
+local function dry_run(d)
+    local ctx = zmq.context()
+    local ok, err = pcall(function()
+        for name, spec in pairs(d.sockets) do
+            local sok, s, serr = pcall(ctx.socket, ctx, spec.type, socket_opts(spec))
+            if not sok then
+                cfg_error('sockets.' .. name, '%s', message_of(s))
+            end
+            if s == nil then
+                cfg_error('sockets.' .. name, '%s', message_of(serr))
+            end
+            s:close(0)
+        end
+    end)
+    ctx:term(0)
+    if not ok then
+        error(err, 0)
+    end
+end
+
+-- }}}
+
+-- {{{ Metrics
+
+local metrics_mod ---@type table?
+local collectors ---@type {messages: table, errors: table, peers: table}?
+
+---@return {messages: table, errors: table, peers: table}?
+local function get_collectors()
+    if collectors == nil then
+        local ok, m = pcall(require, 'metrics')
+        if not ok then
+            return nil
+        end
+        metrics_mod = m
+        collectors = {
+            messages = m.counter('tnt_zmq_messages_total',
+                'Messages received and replies sent by the servers of zmq.role'),
+            errors = m.counter('tnt_zmq_errors_total',
+                'Failures of the servers of zmq.role'),
+            peers = m.gauge('tnt_zmq_peers',
+                'Connections of the tcp and ipc endpoints of zmq.role sockets'),
+        }
+    end
+    return collectors
+end
+
+---@param e zmq.role.Entry
+---@return integer
+local function peer_count(e)
+    local n = 0
+    for _, fds in pairs(e.peers) do
+        for _ in pairs(fds) do
+            n = n + 1
+        end
+    end
+    return n
+end
+
+---The metrics callback: what the counters gained since the last call.
+local function collect()
+    local c = collectors
+    if c == nil then
+        return
+    end
+    for name, e in pairs(state.sockets) do
+        local now, was = e.counters, e.reported
+        if now.received > was.received then
+            c.messages:inc(now.received - was.received, { socket = name, direction = 'in' })
+            was.received = now.received
+        end
+        if now.sent > was.sent then
+            c.messages:inc(now.sent - was.sent, { socket = name, direction = 'out' })
+            was.sent = now.sent
+        end
+        if now.errors > was.errors then
+            c.errors:inc(now.errors - was.errors, { socket = name })
+            was.errors = now.errors
+        end
+        c.peers:set(peer_count(e), { socket = name })
+    end
+end
+
+---Show the metrics of a socket, at 0 for a new one.
+---@param name string
+local function metrics_add(name)
+    local c = get_collectors()
+    if c == nil then
+        return
+    end
+    c.messages:inc(0, { socket = name, direction = 'in' })
+    c.messages:inc(0, { socket = name, direction = 'out' })
+    c.errors:inc(0, { socket = name })
+    c.peers:set(0, { socket = name })
+end
+
+---@param name string
+local function metrics_remove(name)
+    local c = collectors
+    if c == nil then
+        return
+    end
+    c.messages:remove({ socket = name, direction = 'in' })
+    c.messages:remove({ socket = name, direction = 'out' })
+    c.errors:remove({ socket = name })
+    c.peers:remove({ socket = name })
+end
+
+---Turn the metrics on or off.
+---@param on boolean
+local function metrics_enable(on)
+    if on == state.metrics then
+        return
+    end
+    if on and get_collectors() == nil then
+        return
+    end
+    state.metrics = on
+    local m = metrics_mod --[[@as table]]
+    if on then
+        m.register_callback(collect)
+        for name in pairs(state.sockets) do
+            metrics_add(name)
+        end
+    else
+        m.unregister_callback(collect)
+
+        for name in pairs(state.sockets) do
+            metrics_remove(name)
+        end
+    end
+end
+
+-- }}}
+
+-- {{{ Alerts
+
+---@param e zmq.role.Entry
+---@return string
+local function alert_key(e)
+    return 'socket.' .. e.name:gsub(':', '.')
+end
+
+---The alerts namespace of the config: nil where there is none.
+---@return any
+local function alerts()
+    if state.alerts == nil then
+        local cfg = package.loaded.config
+        if type(cfg) == 'table' and type(cfg.new_alerts_namespace) == 'function' then
+            state.alerts = cfg:new_alerts_namespace('zmq.role')
+        end
+    end
+    return state.alerts
+end
+
+---@param e zmq.role.Entry
+---@param message? string the alert, nil to drop it
+local function set_alert(e, message)
+    local ns = alerts()
+    if ns == nil then
+        return
+    end
+    if message == nil then
+        ns:unset(alert_key(e))
+    else
+        ns:set(alert_key(e), { message = message })
+    end
+end
+
+-- }}}
+
+-- {{{ Sockets
+
+---@return 'rw'|'ro'
+local function current_mode()
+    return box.info.ro and 'ro' or 'rw'
+end
+
+---Whether the socket of `spec` is to be open in the current mode.
+---@param spec zmq.role.SocketSpec
+---@return boolean
+local function wanted(spec)
+    return spec.when == 'any' or spec.when == state.mode
+end
+
+---@param spec zmq.role.SocketSpec
+---@return boolean
+local function has_transport(spec)
+    for _, list in ipairs({ spec.bind, spec.connect }) do
+        for _, ep in ipairs(list) do
+            local t = split_endpoint(ep)
+            if t ~= 'inproc' then
+                return true
+            end
+        end
+    end
+    return false
+end
+
+---Count the connections of a socket from the events of its monitor.
+---@param mon zmq.Monitor
+---@param peers table<string, table<integer, true>>
+local function watch_peers(mon, peers)
+    while true do
+        -- Raises once the monitor is closed.
+        local ok, ev, err = pcall(mon.recv, mon)
+        if not ok then
+            break
+        end
+        if ev == nil then
+            ---@cast err zmq.Error
+            if err.code ~= require('errno').EINVAL then
+                break -- the monitor is closed, or its context
+            end
+        else
+            local ep = ev.endpoint or ''
+            if ev.event == 'accepted' or ev.event == 'connected' then
+                peers[ep] = peers[ep] or {}
+                peers[ep][ev.value] = true
+            elseif ev.event == 'disconnected' then
+                if peers[ep] ~= nil then
+                    peers[ep][ev.value] = nil
+                end
+            elseif ev.event == 'closed' then
+                -- The listener is gone, and with it its connections
+                -- (no disconnected event comes for them).
+                peers[ep] = nil
+            end
+        end
+    end
+end
+
+---The handler of a socket and its options, from the config or from app
+---code; nil when there is none.
+---@param e zmq.role.Entry
+---@return zmq.role.ServerOf?
+local function server_of(e)
+    local spec = e.spec
+    local fn, opts ---@type function, zmq.ServeOpts
+    if spec.handler ~= nil then
+        fn = spec.handler.fn
+        local on_error = spec.on_error and spec.on_error.fn or nil
+        opts = {
+            workers = spec.workers,
+            decode = spec.decode,
+            multipart = spec.multipart,
+            on_error = on_error --[[@as fun(err: any, msg: any, envelope?: string[]): any]],
+        }
+    else
+        local h = state.app_handlers[e.name]
+        if h == nil or not SERVABLE[spec.type] then
+            return nil
+        end
+        fn, opts = h.fn, h.opts
+    end
+    return {
+        fn = fn,
+        opts = opts,
+        key = { fn, opts.workers, opts.decode, opts.multipart, opts.on_error },
+    }
+end
+
+---What the server of the socket is to run; nil for none.
+---@param e zmq.role.Entry
+---@return table?
+local function server_key(e)
+    local s = server_of(e)
+    return s and s.key
+end
+
+---@param a table?
+---@param b table?
+---@return boolean
+local function same_key(a, b)
+    if a == nil or b == nil then
+        return a == b
+    end
+    for i = 1, 5 do
+        if a[i] ~= b[i] then
+            return false
+        end
+    end
+    return true
+end
+
+---@param e zmq.role.Entry
+local function start_server(e)
+    if e.sock == nil or e.server ~= nil then
+        return
+    end
+    local s = server_of(e)
+    if s == nil then
+        return
+    end
+    local done = { done = false, cond = serve.cond() }
+    e.server = serve.serve(e.sock, s.fn, s.opts, 'zmq.role: serve',
+        function()
+            done.done = true
+            done.cond:broadcast()
+        end, e.counters)
+    e.server_done = done
+    e.server_key = s.key
+end
+
+---Stop the server of the socket and wait, up to stop_timeout, for its busy
+---handlers: whether it is idle.
+---@param e zmq.role.Entry
+---@return boolean
+local function stop_server(e)
+    local server, done = e.server, e.server_done
+    if server == nil or done == nil then
+        return true
+    end
+    e.server, e.server_done, e.server_key = nil, nil, nil
+    server:stop()
+    local deadline = clock.monotonic() + state.stop_timeout
+    while not done.done do
+        local left = deadline - clock.monotonic()
+        if left <= 0 then
+            log.warn("zmq.role: sockets.%s: a handler is still busy after %s s",
+                e.name, state.stop_timeout)
+            break
+        end
+        done.cond:wait(left)
+    end
+    return done.done
+end
+
+---Open a socket of `spec`: bound, connected, watched; no server yet.
+---@param name string
+---@param spec zmq.role.SocketSpec
+---@return {sock: zmq.Socket, bound: table<string, string>, monitor: zmq.Monitor?, peers: table}|nil
+---@return string? err
+local function open_socket(name, spec)
+    local ctx = state.ctx --[[@as zmq.Context]]
+    local ok, sock, err = pcall(ctx.socket, ctx, spec.type, socket_opts(spec))
+    if not ok then
+        return nil, message_of(sock)
+    end
+    if sock == nil then
+        return nil, message_of(err)
+    end
+    ---@cast sock zmq.Socket
+    local res = { sock = sock, bound = {}, peers = {} }
+    if state.metrics and has_transport(spec) then
+        local mon, merr = sock:monitor({ 'accepted', 'connected', 'disconnected', 'closed' })
+        if mon == nil then
+            log.warn('zmq.role: sockets.%s: no monitor, no peers metric: %s', name,
+                message_of(merr))
+        else
+            res.monitor = mon
+            local f = fiber.new(watch_peers, mon, res.peers)
+            f:name('zmq.role.peers', { truncate = true })
+        end
+    end
+    local function fail(what, ep, e)
+        if res.monitor ~= nil then
+            res.monitor:close()
+        end
+        sock:close(0)
+        return nil, ('%s %s: %s'):format(what, ep, message_of(e))
+    end
+    for _, ep in ipairs(spec.bind) do
+        local bound, berr = sock:bind(ep)
+        if not bound then
+            return fail('bind', ep, berr)
+        end
+        res.bound[ep] = sock.opts.last_endpoint
+    end
+    for _, ep in ipairs(spec.connect) do
+        local connected, cerr = sock:connect(ep)
+        if not connected then
+            return fail('connect', ep, cerr)
+        end
+    end
+    return res
+end
+
+---Take what open_socket() made.
+---@param e zmq.role.Entry
+---@param opened {sock: zmq.Socket, bound: table<string, string>, monitor: zmq.Monitor?, peers: table}
+local function adopt(e, opened)
+    e.sock, e.bound, e.monitor, e.peers = opened.sock, opened.bound,
+        opened.monitor, opened.peers
+    e.status, e.error = 'open', nil
+end
+
+---Close the socket: its server first (waiting for busy handlers), then the
+---monitor, then the socket with its linger.
+---@param e zmq.role.Entry
+local function close_socket(e)
+    stop_server(e)
+    if e.monitor ~= nil then
+        e.monitor:close()
+        e.monitor = nil
+    end
+    if e.sock ~= nil then
+        e.sock:close()
+        e.sock = nil
+    end
+    e.bound, e.peers = {}, {}
+end
+
+---Open the socket of the entry and start its server.
+---@param e zmq.role.Entry
+---@return boolean|nil ok
+---@return string? err
+local function open_entry(e)
+    local opened, err = open_socket(e.name, e.spec)
+    if opened == nil then
+        return nil, err
+    end
+    adopt(e, opened)
+    start_server(e)
+    return true
+end
+
+local schedule_retry
+
+---Record that the socket failed to open. Outside apply (`runtime`), also
+---raise an alert and retry it later.
+---@param e zmq.role.Entry
+---@param err string
+---@param runtime boolean
+local function set_failed(e, err, runtime)
+    e.status, e.error = 'failed', err
+    log.error('zmq.role: sockets.%s: %s', e.name, err)
+    if runtime then
+        set_alert(e, ('zmq.role: sockets.%s: %s; retrying'):format(e.name, err))
+        schedule_retry()
+    end
+end
+
+---Open or close the socket as its `when` says.
+---@param e zmq.role.Entry
+---@param runtime boolean outside apply
+---@return boolean|nil ok
+---@return string? err
+local function ensure(e, runtime)
+    if wanted(e.spec) then
+        if e.sock ~= nil then
+            return true
+        end
+        local ok, err = open_entry(e)
+        if not ok then
+            local msg = (err or 'failed') --[[@as string]]
+            set_failed(e, msg, runtime)
+            return nil, msg
+        end
+        set_alert(e, nil)
+        return true
+    end
+    if e.sock ~= nil then
+        close_socket(e)
+    end
+    e.status, e.error = 'closed', nil
+    set_alert(e, nil)
+    return true
+end
+
+---The entries in the order they open: binders first, then by name.
+---@param names table<string, any>
+---@return string[]
+local function open_order(names, specs)
+    local list = {}
+    for name in pairs(names) do
+        list[#list + 1] = name
+    end
+    table.sort(list, function(a, b)
+        local ba, bb = #specs[a].bind > 0, #specs[b].bind > 0
+        if ba ~= bb then
+            return ba
+        end
+        return a < b
+    end)
+    return list
+end
+
+---Retry the sockets that are to be open and are not: whether any still
+---fails.
+---@return boolean
+local function retry_failed()
+    if state.ctx == nil then
+        return false
+    end
+    local specs = {}
+    for name, e in pairs(state.sockets) do
+        specs[name] = e.spec
+    end
+    local failing = false
+    for _, name in ipairs(open_order(state.sockets, specs)) do
+        local e = state.sockets[name]
+        if e.status == 'failed' and wanted(e.spec) then
+            local ok, err = open_entry(e)
+            if ok then
+                log.info('zmq.role: sockets.%s: open', name)
+                set_alert(e, nil)
+            else
+                e.error = err
+                set_alert(e, ('zmq.role: sockets.%s: %s; retrying'):format(name, err))
+                failing = true
+            end
+        end
+    end
+    return failing
+end
+
+schedule_retry = function()
+    if state.retry_fiber ~= nil then
+        return
+    end
+    local f = fiber.new(function()
+        local delay = RETRY_MIN
+        while true do
+            local ok, failing = pcall(function()
+                fiber.sleep(delay)
+                return locked(retry_failed)
+            end)
+            if not ok then
+                log.error('zmq.role: retry: %s', tostring(failing))
+            end
+            if not ok or not failing then
+                break
+            end
+            delay = math.min(delay * 2, RETRY_MAX)
+        end
+        state.retry_fiber = nil
+    end)
+    f:name('zmq.role.retry', { truncate = true })
+    state.retry_fiber = f
+end
+
+---@param a any
+---@param b any
+---@return boolean
+local function same(a, b)
+    if type(a) ~= 'table' or type(b) ~= 'table' then
+        return a == b
+    end
+    for k, v in pairs(a) do
+        if not same(v, b[k]) then
+            return false
+        end
+    end
+    for k in pairs(b) do
+        if a[k] == nil then
+            return false
+        end
+    end
+    return true
+end
+
+---What is in `new` and not in `old`, and what is in `old` and not in `new`.
+---@param old string[]
+---@param new string[]
+---@return string[] added
+---@return string[] removed
+local function list_diff(old, new)
+    local in_old, in_new = {}, {}
+    for _, v in ipairs(old) do in_old[v] = true end
+    for _, v in ipairs(new) do in_new[v] = true end
+    local added, removed = {}, {}
+    for _, v in ipairs(new) do
+        if not in_old[v] then added[#added + 1] = v end
+    end
+    for _, v in ipairs(old) do
+        if not in_new[v] then removed[#removed + 1] = v end
+    end
+    return added, removed
+end
+
+---@param list string[]
+---@param value string
+local function list_remove(list, value)
+    for i, v in ipairs(list) do
+        if v == value then
+            table.remove(list, i)
+            return
+        end
+    end
+end
+
+---Change the binds of the open socket: bind the new endpoints, then unbind
+---the old ones; an old one that overlaps a new one is unbound first, and
+---bound again if the new one fails.
+---@param e zmq.role.Entry
+---@param binds string[]
+---@return boolean|nil ok
+---@return string? err
+local function change_binds(e, binds)
+    local sock = e.sock --[[@as zmq.Socket]]
+    local cur = e.spec.bind
+    local added, removed = list_diff(cur, binds)
+    local function unbind(ep)
+        local ok, err = sock:unbind(e.bound[ep] or ep)
+        if not ok then
+            log.warn('zmq.role: sockets.%s: unbind %s: %s', e.name, ep, message_of(err))
+        end
+        e.bound[ep] = nil
+        list_remove(cur, ep)
+    end
+    for _, ep in ipairs(added) do
+        local freed = {}
+        for _, old in ipairs(removed) do
+            if e.bound[old] ~= nil and overlaps(ep, old) then
+                unbind(old)
+                freed[#freed + 1] = old
+            end
+        end
+        local ok, err = sock:bind(ep)
+        if not ok then
+            for _, old in ipairs(freed) do
+                if sock:bind(old) then
+                    e.bound[old] = sock.opts.last_endpoint
+                    cur[#cur + 1] = old
+                end
+            end
+            return nil, ('bind %s: %s'):format(ep, message_of(err))
+        end
+        e.bound[ep] = sock.opts.last_endpoint
+        cur[#cur + 1] = ep
+    end
+    for _, ep in ipairs(removed) do
+        if e.bound[ep] ~= nil then
+            unbind(ep)
+        end
+    end
+    return true
+end
+
+---@param e zmq.role.Entry
+---@param connects string[]
+---@return boolean|nil ok
+---@return string? err
+local function change_connects(e, connects)
+    local sock = e.sock --[[@as zmq.Socket]]
+    local cur = e.spec.connect
+    local added, removed = list_diff(cur, connects)
+    for _, ep in ipairs(added) do
+        local ok, err = sock:connect(ep)
+        if not ok then
+            return nil, ('connect %s: %s'):format(ep, message_of(err))
+        end
+        cur[#cur + 1] = ep
+    end
+    for _, ep in ipairs(removed) do
+        local ok, err = sock:disconnect(ep)
+        if not ok then
+            log.warn('zmq.role: sockets.%s: disconnect %s: %s', e.name, ep,
+                message_of(err))
+        end
+        list_remove(cur, ep)
+    end
+    return true
+end
+
+---@param e zmq.role.Entry
+---@param prefixes string[]
+---@return boolean|nil ok
+---@return string? err
+local function change_subscribe(e, prefixes)
+    local opts = (e.sock --[[@as zmq.Socket]]).opts
+    local cur = e.spec.subscribe
+    local added, removed = list_diff(cur, prefixes)
+    local ok, err = pcall(function()
+        for _, p in ipairs(added) do
+            opts.subscribe = p
+            cur[#cur + 1] = p
+        end
+        for _, p in ipairs(removed) do
+            opts.unsubscribe = p
+            list_remove(cur, p)
+        end
+    end)
+    if not ok then
+        return nil, message_of(err)
+    end
+    return true
+end
+
+---Whether the socket must be reopened to get from `old` to `new`.
+---@param old zmq.role.SocketSpec
+---@param new zmq.role.SocketSpec
+---@return boolean
+local function needs_reopen(old, new)
+    return old.type ~= new.type or old.codec ~= new.codec or
+        not same(old.options, new.options)
+end
+
+---Reopen the socket with `spec`: the new one first, unless their binds
+---overlap; then the old one is closed first and reopened if the new one
+---fails.
+---@param e zmq.role.Entry
+---@param spec zmq.role.SocketSpec
+---@return boolean|nil ok
+---@return string? err
+local function reopen(e, spec)
+    local overlap = false
+    for _, a in ipairs(spec.bind) do
+        for _, b in ipairs(e.spec.bind) do
+            if overlaps(a, b) then
+                overlap = true
+            end
+        end
+    end
+    if not overlap then
+        local opened, err = open_socket(e.name, spec)
+        if opened == nil then
+            return nil, err
+        end
+        close_socket(e)
+        e.spec = spec
+        adopt(e, opened)
+        start_server(e)
+        return true
+    end
+    local old = e.spec
+    close_socket(e)
+    e.spec = spec
+    local ok, err = open_entry(e)
+    if ok then
+        return true
+    end
+    e.spec = old
+    if open_entry(e) then
+        return nil, err
+    end
+    e.spec = spec
+    e.status, e.error = 'failed', err
+    return nil, err
+end
+
+---Bring an entry from what it has to `spec`.
+---@param e zmq.role.Entry
+---@param spec zmq.role.SocketSpec
+---@return boolean|nil ok
+---@return string? err
+local function update_entry(e, spec)
+    if e.sock == nil or not wanted(spec) then
+        e.spec = spec
+        return ensure(e, false)
+    end
+    if needs_reopen(e.spec, spec) then
+        return reopen(e, spec)
+    end
+    local cur = e.spec
+    if cur.linger ~= spec.linger then
+        local ok, err = pcall(function()
+            (e.sock --[[@as zmq.Socket]]).opts.linger = spec.linger
+        end)
+        if not ok then
+            return nil, message_of(err)
+        end
+        cur.linger = spec.linger
+    end
+    cur.when = spec.when
+    local ok, err = change_binds(e, spec.bind)
+    if ok then
+        ok, err = change_connects(e, spec.connect)
+    end
+    if ok then
+        ok, err = change_subscribe(e, spec.subscribe)
+    end
+    -- What serves the socket: the new config even if the endpoints failed.
+    cur.handler, cur.workers, cur.decode, cur.multipart, cur.on_error =
+        spec.handler, spec.workers, spec.decode, spec.multipart, spec.on_error
+    local key = server_key(e)
+    if not same_key(key, e.server_key) then
+        if not stop_server(e) and cur.type == 'rep' then
+            -- The REP socket still owes a reply of the old handler: a new
+            -- server could not receive.
+            local rok, rerr = reopen(e, cur)
+            if not rok then
+                return nil, rerr
+            end
+        end
+        start_server(e)
+    end
+    return ok, err
+end
+
+---@param name string
+---@param spec zmq.role.SocketSpec
+---@return zmq.role.Entry
+local function new_entry(name, spec)
+    local e = {
+        name = name,
+        spec = spec,
+        bound = {},
+        peers = {},
+        status = 'closed',
+        counters = { received = 0, sent = 0, errors = 0 },
+        reported = { received = 0, sent = 0, errors = 0 },
+    }
+    if state.metrics then
+        metrics_add(name)
+    end
+    return e
+end
+
+---Close the socket and forget it.
+---@param name string
+local function remove_entry(name)
+    local e = assert(state.sockets[name])
+    close_socket(e)
+    set_alert(e, nil)
+    if state.metrics then
+        collect()
+        metrics_remove(name)
+    end
+    state.sockets[name] = nil
+    state.app_handlers[name] = nil
+end
+
+---Call the hooks of a change of the mode.
+---@param old 'rw'|'ro'
+---@param new 'rw'|'ro'
+local function call_hooks(old, new)
+    local hooks = {}
+    if state.on_change ~= nil then
+        hooks[1] = { name = state.on_change.name, fn = state.on_change.fn }
+    end
+    for _, fn in ipairs(state.hooks) do
+        hooks[#hooks + 1] = { name = tostring(fn), fn = fn }
+    end
+    for _, h in ipairs(hooks) do
+        local ok, err = pcall(h.fn, old, new)
+        if not ok then
+            log.error('zmq.role: on_change %s: %s', h.name, tostring(err))
+        end
+    end
+end
+
+---Follow a change of the mode: close what no longer applies, call the
+---hooks, open what now applies.
+---@param new 'rw'|'ro'
+local function transition(new)
+    local old = state.mode
+    if old == new then
+        return
+    end
+    state.mode = new
+    log.info('zmq.role: %s -> %s', tostring(old), new)
+    for _, e in pairs(state.sockets) do
+        if not wanted(e.spec) then
+            ensure(e, true)
+        end
+    end
+    call_hooks(old --[[@as 'rw'|'ro']], new)
+    local specs = {}
+    for name, e in pairs(state.sockets) do
+        specs[name] = e.spec
+    end
+    for _, name in ipairs(open_order(state.sockets, specs)) do
+        local e = state.sockets[name]
+        if e ~= nil and wanted(e.spec) and e.sock == nil then
+            ensure(e, true)
+        end
+    end
+end
+
+---@param spec zmq.role.ContextSpec
+---@return zmq.Context
+local function new_context(spec)
+    local opts = { name = spec.name, linger = spec.linger }
+    for k, v in pairs(spec.options) do
+        opts[k] = v
+    end
+    return zmq.context(opts)
+end
+
+---@param d zmq.role.Desired
+local function apply_desired(d)
+    if state.mode == nil then
+        state.mode = current_mode()
+    end
+    state.stop_timeout = d.stop_timeout
+    state.on_change = d.on_change
+    metrics_enable(d.metrics)
+
+    local old_ctx = state.ctx_spec
+    if state.ctx ~= nil and old_ctx ~= nil and (old_ctx.name ~= d.context.name or
+            not same(old_ctx.options, d.context.options)) then
+        log.warn('zmq.role: the context changed: every socket is reopened')
+        for _, e in pairs(state.sockets) do
+            close_socket(e)
+            e.status = 'closed'
+        end
+        local ctx = state.ctx --[[@as zmq.Context]]
+        state.ctx = nil
+        ctx:term()
+    end
+    if state.ctx == nil then
+        state.ctx = new_context(d.context)
+    end
+    state.ctx_spec = d.context
+
+    for name in pairs(state.sockets) do
+        if d.sockets[name] == nil then
+            remove_entry(name)
+        end
+    end
+
+    local errors = {}
+    for _, name in ipairs(open_order(d.sockets, d.sockets)) do
+        local spec = d.sockets[name]
+        if spec.options.curve_server == true then
+            log.warn('zmq.role: sockets.%s: curve_server = true without a ZAP ' ..
+                'handler: libzmq admits every client key (see README, Role)', name)
+        end
+        local e = state.sockets[name]
+        local ok, err
+        if e == nil then
+            e = new_entry(name, spec)
+            state.sockets[name] = e
+            ok, err = ensure(e, false)
+        elseif same(e.spec, spec) then
+            -- Unchanged: a socket that failed to open does so outside
+            -- the change of the config (a mode change, a port taken
+            -- meanwhile); it is retried, not reported by apply.
+            ok = true
+            if e.sock == nil and wanted(spec) and state.retry_fiber == nil then
+                ensure(e, true)
+            end
+        else
+
+            ok, err = update_entry(e, spec)
+            if not ok and e.status ~= 'failed' and e.sock == nil then
+                e.status, e.error = 'failed', err
+            end
+        end
+        if not ok then
+            errors[#errors + 1] = ('sockets.%s: %s'):format(name, err)
+        end
+    end
+    if #errors > 0 then
+        local msg = errors[1]
+        if #errors > 1 then
+            msg = ('%s (and %d more: %s)'):format(msg, #errors - 1,
+                table.concat(errors, '; ', 2))
+        end
+        error(msg, 0)
+    end
+end
+
+-- }}}
+
+-- {{{ The role
+
+---Check the config of the role; raises an error that names the path of
+---what is wrong. Resolves the targets of `connect` and makes each socket
+---once in a scratch context.
+---@param cfg any
+function M.validate(cfg)
+    dry_run(desired_of(cfg))
+end
+
+---Apply the config: see the head of this file.
+---@param cfg any
+function M.apply(cfg)
+    locked(function()
+        apply_desired(desired_of(cfg))
+    end)
+end
+
+---Close every socket (servers first, waiting for their busy handlers up to
+---stop_timeout) and terminate the context, waiting for the queued
+---messages up to the linger of each socket.
+function M.stop()
+    locked(function()
+        local retry = state.retry_fiber
+        if retry ~= nil then
+            pcall(retry.cancel, retry)
+            state.retry_fiber = nil
+        end
+
+        for name in pairs(state.sockets) do
+            remove_entry(name)
+        end
+        metrics_enable(false)
+        local ctx = state.ctx
+        state.ctx, state.ctx_spec, state.mode, state.on_change = nil, nil, nil, nil
+        state.app_handlers = {}
+        if ctx ~= nil then
+            ctx:term()
+        end
+    end)
+end
+
+---Follow box.status: open and close the sockets of `when: rw | ro`.
+---@param _cfg any
+---@param _key string
+---@param _value any
+function M.on_event(_cfg, _key, _value)
+    locked(function()
+        if state.ctx ~= nil then
+            transition(current_mode())
+        end
+    end)
+end
+
+---For the health checks of Tarantool (3.9 and later): fails while a socket
+---that is to be open is not. Does not yield.
+---@return boolean ok
+---@return string? reason
+function M.health_check()
+    local failed = {}
+    for name, e in pairs(state.sockets) do
+        if wanted(e.spec) and e.sock == nil then
+            failed[#failed + 1] = ('sockets.%s: %s'):format(name, e.error or 'not open')
+        end
+    end
+    if #failed == 0 then
+        return true
+    end
+    table.sort(failed)
+    return false, 'zmq.role: ' .. table.concat(failed, '; ')
+end
+
+-- }}}
+
+-- {{{ The API of applications
+
+---The socket `name` of the role: nil when it is not open (its `when` says
+---no, it failed, or there is none). A reopen closes the object it gave
+---before: take it anew for each use.
+---@param name string
+---@return zmq.Socket?
+function M.socket(name)
+    if type(name) ~= 'string' then
+        error('Usage: zmq.role.socket(name): name must be a string', 2)
+    end
+    local e = state.sockets[name]
+    return e and e.sock or nil
+end
+
+---The context of the role's sockets; nil before the role applies a config
+---or after it stops. In application threads, open it by its name
+---(`context.name` of the config).
+---@return zmq.Context?
+function M.context()
+    return state.ctx
+end
+
+---The mode `when` follows: 'rw' or 'ro'; nil while the role is stopped.
+---@return 'rw'|'ro'|nil
+function M.mode()
+    return state.mode
+end
+
+---What the role has of its sockets: for each name, `state` ('open',
+---'closed' by `when`, 'failed'), `error`, `bind` (the endpoints bound, as
+---libzmq reports them), `connect`.
+---@return table<string, {state: string, error?: string, bind: string[], connect: string[]}>
+function M.status()
+    local res = {}
+    for name, e in pairs(state.sockets) do
+        local binds = {}
+        for _, ep in ipairs(e.spec.bind) do
+            binds[#binds + 1] = e.bound[ep]
+        end
+        res[name] = {
+            state = e.status,
+            error = e.error,
+            bind = binds,
+            connect = e.sock ~= nil and { unpack(e.spec.connect) } or {},
+        }
+    end
+    return res
+end
+
+local ON_CHANGE_USAGE = 'zmq.role.on_change([fn[, old_fn]])'
+
+---Set a hook of the changes of the mode: `fn(old, new)` with 'rw' or 'ro',
+---called after the sockets that no longer apply are closed and before
+---those that now apply are opened. `old_fn` replaces a hook set before;
+---`on_change(nil, old_fn)` removes it. Returns `fn`. Hooks are no fencing:
+---check box.info.ro before you deliver or acknowledge.
+---@param fn? function
+---@param old_fn? function
+---@return function?
+function M.on_change(fn, old_fn)
+    if fn ~= nil and type(fn) ~= 'function' then
+        error(('Usage: %s: fn must be a function'):format(ON_CHANGE_USAGE), 2)
+    end
+    if old_fn ~= nil and type(old_fn) ~= 'function' then
+        error(('Usage: %s: old_fn must be a function'):format(ON_CHANGE_USAGE), 2)
+    end
+    local hooks = state.hooks
+    if old_fn ~= nil then
+        local found = false
+        for i, h in ipairs(hooks) do
+            if h == old_fn then
+                found = true
+                if fn ~= nil then
+                    hooks[i] = fn
+                else
+                    table.remove(hooks, i)
+                end
+                break
+            end
+        end
+        if not found then
+            error(('Usage: %s: old_fn is not a hook'):format(ON_CHANGE_USAGE), 2)
+        end
+    elseif fn ~= nil then
+        hooks[#hooks + 1] = fn
+    end
+    return fn
+end
+
+local SERVE_USAGE = 'zmq.role.serve(name, handler[, {workers = , decode = , ' ..
+    'multipart = , on_error = }])'
+
+---Serve socket `name` of the config with `handler`, as socket:serve() does
+---(see README): for a socket whose config names no handler. The server
+---runs while the socket is open, across reopens; `serve(name, nil)` stops
+---it. The handler goes away with the socket when a reload removes it.
+---@param name string
+---@param handler? fun(msg: any, envelope?: string[]): any
+---@param opts? zmq.ServeOpts
+---@return true
+function M.serve(name, handler, opts)
+    if type(name) ~= 'string' then
+        error(('Usage: %s: name must be a string'):format(SERVE_USAGE), 2)
+    end
+    local mt = type(handler) == 'table' and getmetatable(handler) or nil
+    if handler ~= nil and type(handler) ~= 'function' and
+            not (type(mt) == 'table' and mt.__call ~= nil) then
+        error(('Usage: %s: handler must be a function'):format(SERVE_USAGE), 2)
+    end
+    if opts ~= nil and type(opts) ~= 'table' then
+        error(('Usage: %s: options must be a table'):format(SERVE_USAGE), 2)
+    end
+    opts = opts or {}
+    local e = state.sockets[name]
+    if e == nil then
+        error(("zmq.role: no socket '%s' in the config"):format(name), 2)
+    end
+    if e.spec.handler ~= nil then
+        error(("zmq.role: socket '%s' has a handler in the config"):format(name), 2)
+    end
+    if handler ~= nil then
+        if not SERVABLE[e.spec.type] then
+            error(('Usage: %s: a rep, router, pull, sub or dealer socket, not %s')
+                :format(SERVE_USAGE, e.spec.type), 2)
+        end
+        if opts.workers ~= nil and not serve.is_integer(opts.workers, 1) then
+            error(('Usage: %s: workers must be an integer >= 1'):format(SERVE_USAGE), 2)
+        end
+        if e.spec.type == 'rep' and (opts.workers or 1) ~= 1 then
+            error(('Usage: %s: workers must be 1 for a rep socket'):format(SERVE_USAGE), 2)
+        end
+        for _, key in ipairs({ 'decode', 'multipart' }) do
+            if opts[key] ~= nil and type(opts[key]) ~= 'boolean' then
+                error(('Usage: %s: %s must be a boolean'):format(SERVE_USAGE, key), 2)
+            end
+        end
+        if opts.on_error ~= nil and type(opts.on_error) ~= 'function' then
+            error(('Usage: %s: on_error must be a function'):format(SERVE_USAGE), 2)
+        end
+    end
+    locked(function()
+        if handler == nil then
+            state.app_handlers[name] = nil
+        else
+            state.app_handlers[name] = {
+                fn = handler,
+                opts = {
+                    workers = opts.workers,
+                    decode = opts.decode,
+                    multipart = opts.multipart,
+                    on_error = opts.on_error,
+                },
+            }
+        end
+        local key = server_key(e)
+        if not same_key(key, e.server_key) then
+            if not stop_server(e) and e.spec.type == 'rep' and e.sock ~= nil then
+                local ok, err = reopen(e, e.spec)
+                if not ok then
+                    error(('zmq.role: sockets.%s: %s'):format(name, err), 0)
+                end
+            end
+            start_server(e)
+        end
+    end)
+    return true
+end
+
+-- }}}
+
+return M
