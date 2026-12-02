@@ -1,8 +1,10 @@
--- The broker of examples/broker (stage 1) on one instance of luatest's:
--- the roles broker and zmq.role of the example's config, the clients of
--- examples/broker/client.lua in the test process. Each test has topics and
--- groups of its own, so the tests run in any order and any number of times
--- on one instance.
+-- The broker of examples/broker (stages 1 and 4) on one instance of
+-- luatest's: the roles broker and zmq.role of the example's config, the
+-- clients of examples/broker/client.lua in the test process. Every client
+-- speaks CURVE with keys of a principal: those of stage 1 have every right,
+-- those of the tests of stage 4 the rights each test gives. Each test has
+-- topics, groups and principals of its own, so the tests run in any order
+-- and any number of times on one instance.
 local t = require('luatest')
 local cbuilder = require('luatest.cbuilder')
 local cluster = require('luatest.cluster')
@@ -46,28 +48,90 @@ local function free_port()
     return port
 end
 
+---A CURVE keypair, Z85.
+---@return string public
+---@return string secret
+local function keypair()
+    local public, secret = zmq.curve_keypair()
+    assert(public, secret)
+    return public --[[@as string]], secret --[[@as string]]
+end
+
+---A client of the principal of `opts.keys` ({public, secret}), the
+---stage 1 principal of every right by default, over CURVE to the broker's
+---endpoint; `opts.endpoint` another one, without CURVE if `opts.plain`.
 ---@param cg table
----@param opts? {timeout?: number, retries?: integer}
+---@param opts? {timeout?: number, retries?: integer, keys?: string[], endpoint?: string, plain?: boolean}
 ---@return broker.Client
 local function new_client(cg, opts)
     opts = opts or {}
-    local c = assert(client.new({ connect = cg.endpoint, context = cg.ctx,
-        timeout = opts.timeout, retries = opts.retries }))
+    local keys = opts.keys or cg.admin_keys
+    local c = assert(client.new({
+        connect = opts.endpoint or cg.endpoint, context = cg.ctx,
+        timeout = opts.timeout, retries = opts.retries,
+        server_key = not opts.plain and cg.server_public or nil,
+        public_key = keys[1], secret_key = keys[2],
+    }))
     table.insert(cg.clients, c)
     return c
 end
 
+---Add a principal of new keys with `rights` on the broker: its name and
+---keys.
+---@param cg table
+---@param rights table
+---@return string name
+---@return string[] keys {public, secret}
+local function new_principal(cg, rights)
+    local name = unique('principal')
+    local public, secret = keypair()
+    cg.server:exec(function(n, k, r)
+        require('authz').put(n, k, r)
+    end, { name, public, rights })
+    return name, { public, secret }
+end
+
+-- The config of the role broker, which after_each applies again.
+local BROKER_CFG = {
+    retention = { interval = 0.05 },
+    context = 'broker',
+    sockets = { 'broker', 'plain' },
+    workers = 32,
+}
+
+---Apply BROKER_CFG with the retention `r`.
+---@param cg table
+---@param r table
+local function set_retention(cg, r)
+    local cfg = {}
+    for k, v in pairs(BROKER_CFG) do
+        cfg[k] = v
+    end
+    cfg.retention = r
+    cg.server:exec(function(c) require('broker').apply(c) end, { cfg })
+end
+
 g.before_all(function(cg)
     cg.endpoint = 'tcp://127.0.0.1:' .. free_port()
+    -- An endpoint without CURVE that the broker serves too: a misconfigured
+    -- one, whose requests have no principal.
+    cg.plain_endpoint = 'tcp://127.0.0.1:' .. free_port()
+    cg.server_public, cg.server_secret = keypair()
+    cg.admin_keys = { keypair() }
     local config = cbuilder:new()
         :set_global_option('database.use_mvcc_engine', true)
         :set_global_option('roles', { 'broker', 'zmq.role' })
         :set_global_option('roles_cfg', {
-            broker = { retention = { interval = 0.05 } },
-            ['zmq.role'] = { sockets = { broker = {
-                type = 'router', bind = cg.endpoint, handler = 'broker.handle',
-                on_error = 'broker.on_error', decode = true, workers = 32,
-            } } },
+            broker = BROKER_CFG,
+            ['zmq.role'] = {
+                context = { name = 'broker' },
+                sockets = {
+                    broker = { type = 'router', bind = cg.endpoint, options = {
+                        curve_server = true, curve_secretkey = cg.server_secret,
+                    } },
+                    plain = { type = 'router', bind = cg.plain_endpoint },
+                },
+            },
         })
         :use_group('g')
         :use_replicaset('r')
@@ -78,6 +142,10 @@ g.before_all(function(cg)
         { auto_cleanup = false })
     cg.cluster:start()
     cg.server = cg.cluster.broker
+    -- The principal of the tests of stage 1: every right.
+    cg.server:exec(function(k)
+        require('authz').put('stage1', k, { produce = true, consume = true, groups = true })
+    end, { cg.admin_keys[1] })
 end)
 
 g.after_all(function(cg)
@@ -94,21 +162,21 @@ g.after_each(function(cg)
         c:close()
     end
     cg.ctx:term(0)
-    cg.server:exec(function()
+    cg.server:exec(function(cfg)
         local broker = require('broker')
         broker.test_hooks.drop_reply = nil
         broker.test_hooks.before_commit = nil
-        broker.apply({ retention = { interval = 0.05 } })
-    end)
+        broker.apply(cfg)
+    end, { BROKER_CFG })
 end)
 
 g.test_publish_fetch = function(cg)
     local c = new_client(cg)
-    local topic = unique('t')
-    t.assert_equals({ c:publish(topic, 0, 'p', 1, 'a') }, { 0, false })
-    t.assert_equals({ c:publish(topic, 0, 'p', 2, 'b') }, { 1, false })
-    t.assert_equals({ c:publish(topic, 1, 'p', 3, 'c') }, { 0, false })
-    t.assert_equals({ c:publish_batch(topic, 0, 'p', 4, { 'd', 'e' }) },
+    local topic, producer = unique('t'), unique('p')
+    t.assert_equals({ c:publish(topic, 0, producer, 1, 'a') }, { 0, false })
+    t.assert_equals({ c:publish(topic, 0, producer, 2, 'b') }, { 1, false })
+    t.assert_equals({ c:publish(topic, 1, producer, 3, 'c') }, { 0, false })
+    t.assert_equals({ c:publish_batch(topic, 0, producer, 4, { 'd', 'e' }) },
         { { 2, 3 }, false })
     t.assert_equals(c:fetch(topic, 0, 0, 10), { { 0, 'a' }, { 1, 'b' }, { 2, 'd' }, { 3, 'e' } })
     t.assert_equals(c:fetch(topic, 0, 1, 2), { { 1, 'b' }, { 2, 'd' } })
@@ -116,7 +184,7 @@ g.test_publish_fetch = function(cg)
     local _, err = c:fetch(topic, 0, 5, 10)
     t.assert_covers(err, { code = 'OFFSET_OUT_OF_RANGE', next = 4 })
     -- A retry of a whole batch gives its offsets back.
-    t.assert_equals({ c:publish_batch(topic, 0, 'p', 4, { 'd', 'e' }) },
+    t.assert_equals({ c:publish_batch(topic, 0, producer, 4, { 'd', 'e' }) },
         { { 2, 3 }, true })
 end
 
@@ -138,9 +206,7 @@ g.test_large_integers = function(cg)
         { 0, 1, 2 })
     -- Retention reads such a partition back from its tuple as cdata, and
     -- trims it all the same.
-    cg.server:exec(function()
-        require('broker').apply({ retention = { max_messages = 1, interval = 0.05 } })
-    end)
+    set_retention(cg, { max_messages = 1, interval = 0.05 })
     t.helpers.retrying({ timeout = 5 }, function()
         local _, e = c:fetch(topic, 2 ^ 50, 0, 10)
         t.assert_covers(e, { code = 'OFFSET_EXPIRED', earliest = 1 })
@@ -179,7 +245,7 @@ g.test_reply_lost = function(cg)
         end
     end, { producer })
     local c = new_client(cg, { timeout = 0.2, retries = 3 })
-    t.assert_equals({ c:publish(topic, 0, 'other', 1, 'x') }, { 0, false })
+    t.assert_equals({ c:publish(topic, 0, unique('p'), 1, 'x') }, { 0, false })
     -- The first attempt is committed at offset 1 and its reply lost, so is
     -- that of the second; the third gets offset 1.
     t.assert_equals({ c:publish(topic, 0, producer, 7, 'payload') }, { 1, true })
@@ -324,7 +390,10 @@ g.test_partition_negative_zero = function(cg)
     local raw = '\x97' .. msgpack.encode(1) .. msgpack.encode('PUBLISH') ..
         msgpack.encode(topic) .. '\xcb\x80\0\0\0\0\0\0\0' ..
         msgpack.encode(unique('p')) .. msgpack.encode(1) .. msgpack.encode('b')
-    local dealer = assert(cg.ctx:socket('dealer', { connect = cg.endpoint }))
+    local dealer = assert(cg.ctx:socket('dealer', {
+        connect = cg.endpoint, curve_serverkey = cg.server_public,
+        curve_publickey = cg.admin_keys[1], curve_secretkey = cg.admin_keys[2],
+    }))
     assert(dealer:send(raw))
     fiber.sleep(0.2)
     t.assert_equals(cg.server:exec(function()
@@ -396,7 +465,7 @@ g.test_order_concurrent = function(cg)
         local c = new_client(cg)
         for fi = 1, FIBERS do
             fiber.create(function()
-                local producer = ('p%d.%d'):format(ci, fi)
+                local producer = ('%s.%d.%d'):format(topic, ci, fi)
                 for s = 1, MESSAGES do
                     local offset, err = c:publish(topic, 0, producer, s, producer .. ':' .. s)
                     if offset == nil then
@@ -484,9 +553,7 @@ g.test_retention_lagging_group = function(cg)
     -- A new group whose first COMMIT is above its cursor stays at 0.
     local ahead = unique('g')
     t.assert_equals(c:commit(ahead, topic, 0, 5), 0)
-    cg.server:exec(function()
-        require('broker').apply({ retention = { max_messages = 3, interval = 0.05 } })
-    end)
+    set_retention(cg, { max_messages = 3, interval = 0.05 })
     t.helpers.retrying({ timeout = 5 }, function()
         local _, err = c:fetch(topic, 0, 0, 10)
         t.assert_covers(err, { code = 'OFFSET_EXPIRED', earliest = 7 })
@@ -510,9 +577,7 @@ g.test_retention_lagging_group = function(cg)
     t.assert_equals({ c:publish(topic, 0, producer, 1, 'm1') }, { 10, false })
 
     -- By TTL: everything published before the TTL is gone.
-    cg.server:exec(function()
-        require('broker').apply({ retention = { ttl = 0.5, interval = 0.05 } })
-    end)
+    set_retention(cg, { ttl = 0.5, interval = 0.05 })
     t.helpers.retrying({ timeout = 5 }, function()
         local _, e = c:fetch(topic, 0, 10, 10)
         t.assert_covers(e, { code = 'OFFSET_EXPIRED', earliest = 11 })
@@ -528,9 +593,7 @@ end
 g.test_retention_rejects_bad_config = function(cg)
     local c = new_client(cg)
     local topic, producer = unique('t'), unique('p')
-    cg.server:exec(function()
-        require('broker').apply({ retention = { max_messages = 3, interval = 0.05 } })
-    end)
+    set_retention(cg, { max_messages = 3, interval = 0.05 })
     t.assert_equals(c:publish_batch(topic, 0, producer, 1, { 'a', 'b', 'c', 'd' }),
         { 0, 1, 2, 3 })
     t.helpers.retrying({ timeout = 5 }, function()
@@ -561,4 +624,181 @@ g.test_retention_rejects_bad_config = function(cg)
     t.helpers.retrying({ timeout = 5 }, function()
         t.assert_equals(c:fetch(topic, 0, 2, 10), { { 2, 'c' }, { 3, 'd' }, { 4, 'e' } })
     end)
+end
+
+-- Stage 4: CURVE, ZAP and authorisation by principal.
+
+-- A key that is not in the space is refused by ZAP (400): the handshake
+-- fails, no request reaches the broker, the calls time out.
+g.test_unknown_key_refused = function(cg)
+    local topic = unique('t')
+    local public, secret = keypair()
+    -- A DEALER whose monitor is up before it connects.
+    local dealer = assert(cg.ctx:socket('dealer', {
+        curve_serverkey = cg.server_public, curve_publickey = public,
+        curve_secretkey = secret,
+    }))
+    local mon = assert(dealer:monitor({ 'handshake_failed_auth', 'handshake_succeeded' }))
+    assert(dealer:connect(cg.endpoint))
+    local ev = assert(mon:recv(5))
+    t.assert_covers(ev, { event = 'handshake_failed_auth', value = 400 })
+    -- libzmq 4.3.5 does not reconnect a socket that got an ERROR: what it
+    -- sends goes nowhere.
+    assert(dealer:send(require('msgpack').encode({ 1, 'PUBLISH', topic, 0, 'p', 1, 'a' })))
+    t.assert_equals(mon:recv(0.3), nil)
+    t.assert_equals(dealer:recv(0.3), nil)
+    mon:close()
+    dealer:close(0)
+    t.assert_equals(new_client(cg):fetch(topic, 0, 0, 10), {})
+    -- The key, once it is a principal's, gets in on a new connection.
+    cg.server:exec(function(n, k)
+        require('authz').put(n, k, { produce = true })
+    end, { unique('principal'), public })
+    local c = new_client(cg, { keys = { public, secret } })
+    t.assert_equals({ c:publish(topic, 0, 'p', 1, 'a') }, { 0, false })
+end
+
+-- A principal without the right to a topic: FORBIDDEN, and nothing is
+-- published or read.
+g.test_forbidden_topic = function(cg)
+    local mine, other = unique('t'), unique('t')
+    local _, keys = new_principal(cg, { produce = { mine } })
+    local c = new_client(cg, { keys = keys })
+    t.assert_equals({ c:publish(mine, 0, unique('p'), 1, 'a') }, { 0, false })
+    local _, err = c:publish(other, 0, unique('p'), 1, 'b')
+    t.assert_covers(err, { code = 'FORBIDDEN' })
+    err = select(2, c:publish_batch(other, 0, unique('p'), 1, { 'b', 'c' }))
+    t.assert_covers(err, { code = 'FORBIDDEN' })
+    -- produce is not consume.
+    err = select(2, c:fetch(mine, 0, 0, 10))
+    t.assert_covers(err, { code = 'FORBIDDEN' })
+    local admin = new_client(cg)
+    t.assert_equals(admin:fetch(other, 0, 0, 10), {})
+    t.assert_equals(admin:fetch(mine, 0, 0, 10), { { 0, 'a' } })
+    -- A right taken away refuses the next request of a connection
+    -- admitted before; so does a principal deleted.
+    local name, keys2 = new_principal(cg, { consume = { mine } })
+    local c2 = new_client(cg, { keys = keys2 })
+    t.assert_equals(c2:fetch(mine, 0, 0, 10), { { 0, 'a' } })
+    cg.server:exec(function(n, k)
+        require('authz').put(n, k, { consume = {} })
+    end, { name, keys2[1] })
+    err = select(2, c2:fetch(mine, 0, 0, 10))
+    t.assert_covers(err, { code = 'FORBIDDEN' })
+    cg.server:exec(function(n) require('authz').delete(n) end, { name })
+    err = select(2, c2:fetch(mine, 0, 0, 10))
+    t.assert_covers(err, { code = 'UNAUTHENTICATED' })
+end
+
+-- The dedup key is (principal, producer_id, seq): two principals with the
+-- same producer id and seq publish two messages, and each retry gets its
+-- own offset back.
+g.test_producer_ids_per_principal = function(cg)
+    local topic = unique('t')
+    local _, alice = new_principal(cg, { produce = { topic } })
+    local _, bob = new_principal(cg, { produce = { topic } })
+    local a = new_client(cg, { keys = alice })
+    local b = new_client(cg, { keys = bob })
+    t.assert_equals({ a:publish(topic, 0, 'p', 1, 'from alice') }, { 0, false })
+    t.assert_equals({ b:publish(topic, 0, 'p', 1, 'from bob') }, { 1, false })
+    t.assert_equals({ a:publish(topic, 0, 'p', 1, 'from alice') }, { 0, true })
+    t.assert_equals({ b:publish(topic, 0, 'p', 1, 'from bob') }, { 1, true })
+    -- At once too, to two partitions, each held before its commit: the
+    -- latches of the two producers are apart, so neither waits for the
+    -- other, and neither is a conflict.
+    cg.server:exec(function()
+        rawset(_G --[[@as table]], 'broker_release', false)
+        rawset(_G --[[@as table]], 'broker_parked', 0)
+        require('broker').test_hooks.before_commit = function()
+            rawset(_G --[[@as table]], 'broker_parked', rawget(_G --[[@as table]], 'broker_parked') + 1)
+            while not rawget(_G --[[@as table]], 'broker_release') do
+                package.loaded.fiber.sleep(0.01)
+            end
+        end
+    end)
+    local res = {}
+    fiber.create(function() res.a = { a:publish(topic, 1, 'p', 2, 'x') } end)
+    fiber.create(function() res.b = { b:publish(topic, 2, 'p', 2, 'y') } end)
+    t.helpers.retrying({ timeout = 5 }, function()
+        t.assert_equals(cg.server:exec(function()
+            return rawget(_G --[[@as table]], 'broker_parked')
+        end), 2, 'both publishes reach their commit at once')
+    end)
+    cg.server:exec(function() rawset(_G --[[@as table]], 'broker_release', true) end)
+    t.helpers.retrying({ timeout = 5 }, function()
+        t.assert(res.a ~= nil and res.b ~= nil)
+    end)
+    t.assert_equals(res, { a = { 0, false }, b = { 0, false } })
+    t.assert_equals(new_client(cg):fetch(topic, 0, 0, 10),
+        { { 0, 'from alice' }, { 1, 'from bob' } })
+end
+
+-- COMMIT, CURSOR and SEEK need the right to the group as well as consume
+-- on the topic.
+g.test_group_right = function(cg)
+    local topic, mine, other = unique('t'), unique('g'), unique('g')
+    t.assert_equals(new_client(cg):publish_batch(topic, 0, unique('p'), 1, { 'a', 'b' }),
+        { 0, 1 })
+    local _, keys = new_principal(cg, { consume = { topic }, groups = { mine } })
+    local c = new_client(cg, { keys = keys })
+    t.assert_equals(c:commit(mine, topic, 0, 0), 1)
+    t.assert_equals(c:cursor(mine, topic, 0), 1)
+    t.assert_equals(c:seek(mine, topic, 0, 0), 0)
+    local _, err = c:commit(other, topic, 0, 0)
+    t.assert_covers(err, { code = 'FORBIDDEN' })
+    err = select(2, c:cursor(other, topic, 0))
+    t.assert_covers(err, { code = 'FORBIDDEN' })
+    err = select(2, c:seek(other, topic, 0, 1))
+    t.assert_covers(err, { code = 'FORBIDDEN' })
+    t.assert_equals(new_client(cg):cursor(other, topic, 0), 0, 'nothing committed')
+    -- The group's right without consume on the topic is not enough.
+    local _, keys2 = new_principal(cg, { groups = true })
+    err = select(2, new_client(cg, { keys = keys2 }):commit(mine, topic, 0, 1))
+    t.assert_covers(err, { code = 'FORBIDDEN' })
+    t.assert_equals(new_client(cg):cursor(mine, topic, 0), 0)
+end
+
+-- A request with no principal: on an endpoint without CURVE (here one
+-- that the broker serves by mistake) the connection has no User-Id, and
+-- every request is UNAUTHENTICATED.
+g.test_no_principal = function(cg)
+    local c = new_client(cg, { endpoint = cg.plain_endpoint, plain = true })
+    local topic = unique('t')
+    local _, err = c:publish(topic, 0, unique('p'), 1, 'a')
+    t.assert_covers(err, { code = 'UNAUTHENTICATED' })
+    err = select(2, c:fetch(topic, 0, 0, 10))
+    t.assert_covers(err, { code = 'UNAUTHENTICATED' })
+    err = select(2, c:cursor(unique('g'), topic, 0))
+    t.assert_covers(err, { code = 'UNAUTHENTICATED' })
+    t.assert_equals(new_client(cg):fetch(topic, 0, 0, 10), {})
+end
+
+-- authz.put refuses what is not a principal, and a key that another
+-- principal has.
+g.test_put_checks = function(cg)
+    local errs = cg.server:exec(function(public)
+        local authz = require('authz')
+        local res = {}
+        for _, args in ipairs({
+            { '', public, {} },
+            { 'bad\1name', public, {} },
+            { 'n', 'short', {} },
+            { 'n', public, { produce = 'orders' } },
+            { 'n', public, { produce = { 'a', [3] = 'b' } } },
+            { 'n', public, { produce = { '' } } },
+            { 'n', public, { admin = true } },
+        }) do
+            local ok, err = pcall(authz.put, args[1], args[2], args[3])
+            table.insert(res, ok and 'accepted' or tostring(err))
+        end
+        authz.put('one-key-a', public, {})
+        local ok, err = pcall(authz.put, 'one-key-b', public, {})
+        authz.delete('one-key-a')
+        table.insert(res, ok and 'accepted' or tostring(err))
+        return res
+    end, { (keypair()) })
+    t.assert_equals(#errs, 8)
+    for _, err in ipairs(errs) do
+        t.assert_not_equals(err, 'accepted')
+    end
 end

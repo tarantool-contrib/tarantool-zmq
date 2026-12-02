@@ -1,8 +1,10 @@
--- The queues of examples/broker (stage 2) on one instance of luatest's:
--- the roles broker, queue and zmq.role of the example's config, the
--- clients of examples/broker/queue_client.lua in the test process. Each
--- test has queues and producers of its own, so the tests run in any order
--- and any number of times on one instance.
+-- The queues of examples/broker (stage 2, authorised as in stage 4) on one
+-- instance of luatest's: the roles broker, queue and zmq.role of the
+-- example's config, the clients of examples/broker/queue_client.lua in the
+-- test process, over CURVE as a principal of every right (ADMIN) or of
+-- the rights a test gives. Each test has queues, producers and principals
+-- of its own, so the tests run in any order and any number of times on
+-- one instance.
 local t = require('luatest')
 local cbuilder = require('luatest.cbuilder')
 local cluster = require('luatest.cluster')
@@ -46,15 +48,43 @@ local function free_port()
     return port
 end
 
+---A CURVE keypair, Z85.
+---@return string public
+---@return string secret
+local function keypair()
+    local public, secret = zmq.curve_keypair()
+    assert(public, secret)
+    return public --[[@as string]], secret --[[@as string]]
+end
+
+-- The principal of the tests of stage 2: every right.
+local ADMIN = 'stage2'
+
+---A client over CURVE of the principal of `opts.keys` ({public, secret}),
+---ADMIN's by default.
 ---@param cg table
----@param opts? {timeout?: number, retries?: integer}
+---@param opts? {timeout?: number, retries?: integer, keys?: string[]}
 ---@return queue.Client
 local function new_client(cg, opts)
     opts = opts or {}
+    local keys = opts.keys or cg.admin_keys
     local c = assert(queue_client.new({ connect = cg.endpoint, context = cg.ctx,
-        timeout = opts.timeout, retries = opts.retries }))
+        timeout = opts.timeout, retries = opts.retries,
+        server_key = cg.server_public, public_key = keys[1], secret_key = keys[2] }))
     table.insert(cg.clients, c)
     return c
+end
+
+---Add a principal of new keys with `rights`: its keys {public, secret}.
+---@param cg table
+---@param rights table
+---@return string[]
+local function new_principal(cg, rights)
+    local public, secret = keypair()
+    cg.server:exec(function(n, k, r)
+        require('authz').put(n, k, r)
+    end, { unique('principal'), public, rights })
+    return { public, secret }
 end
 
 local BASE_CFG = { expiry_interval = 0.05 }
@@ -86,16 +116,20 @@ end
 
 g.before_all(function(cg)
     cg.endpoint = 'tcp://127.0.0.1:' .. free_port()
+    cg.server_public, cg.server_secret = keypair()
+    cg.admin_keys = { keypair() }
     local config = cbuilder:new()
         :set_global_option('database.use_mvcc_engine', true)
         :set_global_option('roles', { 'broker', 'queue', 'zmq.role' })
         :set_global_option('roles_cfg', {
-            broker = { retention = { interval = 0.05 } },
+            broker = { retention = { interval = 0.05 }, workers = 32 },
             queue = BASE_CFG,
-            ['zmq.role'] = { sockets = { broker = {
-                type = 'router', bind = cg.endpoint, handler = 'queue.handle',
-                on_error = 'queue.on_error', decode = true, workers = 32,
-            } } },
+            ['zmq.role'] = {
+                context = { name = 'broker' },
+                sockets = { broker = { type = 'router', bind = cg.endpoint, options = {
+                    curve_server = true, curve_secretkey = cg.server_secret,
+                } } },
+            },
         })
         :use_group('g')
         :use_replicaset('r')
@@ -106,6 +140,10 @@ g.before_all(function(cg)
         { auto_cleanup = false })
     cg.cluster:start()
     cg.server = cg.cluster.broker
+    cg.server:exec(function(name, k)
+        require('authz').put(name, k, { produce = true, consume = true, groups = true,
+            queues = { produce = true, consume = true } })
+    end, { ADMIN, cg.admin_keys[1] })
 end)
 
 g.after_all(function(cg)
@@ -618,7 +656,7 @@ end
 g.test_config_and_integers = function(cg)
     local q = unique('q')
     set_policies(cg, { [q] = { visibility_timeout = 7 } })
-    cg.server:exec(function(base, name)
+    cg.server:exec(function(base, name, admin, producer)
         local queue = require('queue')
         local bad = {
             { expiry_interval = 0 },
@@ -641,22 +679,93 @@ g.test_config_and_integers = function(cg)
         end
         queue.validate({ default = { max_attempts = 3ULL }, expiry_interval = 0.5 })
         -- The policy set before is still in force.
-        local reply = assert(queue.handle({ 1, 'PUT', name, 'p', 1ULL, 'x' }))
+        local reply = assert(queue.handle({ 1, 'PUT', name, producer, 1ULL, 'x' }, admin))
         t.assert_covers(reply, { id = 1, ok = true, duplicate = false })
-        reply = assert(queue.handle({ 2, 'TAKE', name }))
+        reply = assert(queue.handle({ 2, 'TAKE', name }, admin))
         t.assert_covers(reply, { ok = true, msg_id = reply.msg_id })
         local tuple = box.space.broker_queue:get(reply.msg_id)
         t.assert_almost_equals(tuple.at - require('fiber').time(), 7, 1)
-        reply = assert(queue.handle({ 3, 'NACK', reply.token, 0ULL }))
+        reply = assert(queue.handle({ 3, 'NACK', reply.token, 0ULL }, admin))
         t.assert_covers(reply, { ok = true, dlq = false })
-        t.assert_covers(queue.handle({ 4, 'PUT', name, 'p', 1ULL, 'x' }),
+        t.assert_covers(queue.handle({ 4, 'PUT', name, producer, 1ULL, 'x' }, admin),
             { ok = true, duplicate = true })
-        t.assert_covers(queue.handle({ 5, 'PUT', name, 'p', 2ULL ^ 53, 'x' }),
+        t.assert_covers(queue.handle({ 5, 'PUT', name, producer, 2ULL ^ 53, 'x' }, admin),
             { ok = false, code = 'BAD_REQUEST' })
-        t.assert_covers(queue.handle({ 6, 'PUT', name, 'p', -1LL, 'x' }),
+        t.assert_covers(queue.handle({ 6, 'PUT', name, producer, -1LL, 'x' }, admin),
             { ok = false, code = 'BAD_REQUEST' })
         queue.apply(base)
-    end, { BASE_CFG, q })
+    end, { BASE_CFG, q, ADMIN, unique('p') })
+end
+
+-- Stage 4: the right to a queue. PUT needs produce on the queue, TAKE
+-- consume; a right to a topic of the same name is none to the queue.
+g.test_queue_forbidden = function(cg)
+    local q, other = unique('q'), unique('q')
+    local c = new_client(cg, { keys = new_principal(cg, {
+        produce = { q }, consume = { q }, queues = { produce = { q } },
+    }) })
+    t.assert_not_equals(c:put(q, unique('p'), 1, 'a'), nil)
+    local _, err = c:put(other, unique('p'), 1, 'b')
+    t.assert_covers(err, { code = 'FORBIDDEN' })
+    -- produce is not consume.
+    err = select(2, c:take(q))
+    t.assert_covers(err, { code = 'FORBIDDEN' })
+    -- The topic rights of the same name give nothing on the queue.
+    local topics = new_client(cg, { keys = new_principal(cg, {
+        produce = { other }, consume = { other },
+    }) })
+    err = select(2, topics:put(other, unique('p'), 1, 'b'))
+    t.assert_covers(err, { code = 'FORBIDDEN' })
+    err = select(2, topics:take(q))
+    t.assert_covers(err, { code = 'FORBIDDEN' })
+    -- Nothing was put to `other`; `q` holds the message of c.
+    local admin = new_client(cg)
+    t.assert_equals({ admin:take(other) }, {})
+    t.assert_covers(admin:take(q) or {}, { payload = 'a' })
+end
+
+-- The dedup key of a PUT is (principal, producer_id, seq): two principals
+-- with the same producer id and seq put two messages, and each retry gets
+-- its own msg_id back.
+g.test_queue_producer_ids_per_principal = function(cg)
+    local q = unique('q')
+    local rights = { queues = { produce = { q } } }
+    local a = new_client(cg, { keys = new_principal(cg, rights) })
+    local b = new_client(cg, { keys = new_principal(cg, rights) })
+    local ida = assert(a:put(q, 'p', 1, 'from a'))
+    local idb = assert(b:put(q, 'p', 1, 'from b'))
+    t.assert_not_equals(ida, idb)
+    t.assert_equals({ a:put(q, 'p', 1, 'from a') }, { ida, true })
+    t.assert_equals({ b:put(q, 'p', 1, 'from b') }, { idb, true })
+    local admin = new_client(cg)
+    local m1, m2 = assert(admin:take(q)), assert(admin:take(q))
+    t.assert_items_equals({ m1.payload, m2.payload }, { 'from a', 'from b' })
+end
+
+-- ACK and NACK by a principal other than the one that took the message:
+-- refused without consume on the queue (and the delivery goes on), done
+-- with it. A token is a bearer capability within the right.
+g.test_token_of_another_principal = function(cg)
+    local q = unique('q')
+    assert(new_client(cg):put(q, unique('p'), 1, 'a'))
+    local taker = new_client(cg, { keys = new_principal(cg, { queues = { consume = { q } } }) })
+    local m = assert(taker:take(q))
+    local stranger = new_client(cg, { keys = new_principal(cg, {
+        consume = true, queues = { produce = { q }, consume = { unique('q') } },
+    }) })
+    local _, err = stranger:ack(m.token)
+    t.assert_covers(err, { code = 'FORBIDDEN' })
+    _, err = stranger:nack(m.token)
+    t.assert_covers(err, { code = 'FORBIDDEN' })
+    t.assert_equals(row(cg, m.msg_id).state, 'taken')
+    -- A token of no message is STALE_TOKEN, whatever the rights.
+    _, err = stranger:ack(('0'):rep(32))
+    t.assert_covers(err, { code = 'STALE_TOKEN' })
+    local peer = new_client(cg, { keys = new_principal(cg, { queues = { consume = { q } } }) })
+    t.assert_equals({ peer:ack(m.token) }, { true, false })
+    t.assert_equals(row(cg, m.msg_id).state, 'acked')
+    -- The taker's retry of the ACK finds it done.
+    t.assert_equals({ taker:ack(m.token) }, { true, true })
 end
 
 -- The bench of the queues, run as a user would: a process of its own,

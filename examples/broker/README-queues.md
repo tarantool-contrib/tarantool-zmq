@@ -7,23 +7,31 @@ acknowledges it, or gives it up; a message that is never acknowledged comes
 back after a visibility timeout, and after `max_attempts` deliveries it
 moves to a dead-letter queue. Everything in [stage 1's
 Guarantees](README.md#guarantees) about one instance holds here too: there is
-no replica, no failover and no authentication.
+no replica and no failover. Clients connect over CURVE as principals, and
+every request is authorised as the streams' are (stage 4: below, and
+[Authentication and authorisation](README.md#authentication-and-authorisation)).
 
 | File | |
 |---|---|
-| `queue.lua` | the queues: a Tarantool 3 role (schema, policies, expiry fiber) and the handler of the broker's ROUTER socket |
+| `queue.lua` | the queues: a Tarantool 3 role (schema, policies, expiry fiber) and the handler of the queue requests |
 | `queue_client.lua` | a client: the queue requests over a client of `client.lua` |
 | `queue_bench.lua` | the bench |
 | `../../test/broker_queue_test.lua` | the tests |
 
-`config.yaml` runs the role `queue` with `broker`, and its socket's handler
-is `queue.handle`: it answers the requests below and hands any other one to
-`broker.handle`, so streams and queues share the endpoint.
+`config.yaml` runs the role `queue` with `broker`. The broker serves the
+socket; while the role `queue` runs, the broker routes the requests below
+to `queue.handle(request, user_id)` (`broker.route()`) and answers any
+other one itself, so streams and queues share the endpoint, its fibers and
+its principals.
 
 ```lua
--- tt run, in examples/broker, with the broker of config.yaml running
+-- tt run, in examples/broker, with the broker of config.yaml running and
+-- a principal of these keys with the rights {queues = {produce = {'jobs'},
+-- consume = {'jobs'}}} (README.md, Running it)
 local queue_client = require('queue_client')
-local q = assert(queue_client.new({ connect = 'tcp://127.0.0.1:5590' }))
+local q = assert(queue_client.new({ connect = 'tcp://127.0.0.1:5590',
+    server_key = '<broker public key>',
+    public_key = '<public key>', secret_key = '<secret key>' }))
 print(q:put('jobs', 'producer-1', 1, 'hello'))  -- 1 false: the msg_id
 print(q:put('jobs', 'producer-1', 1, 'hello'))  -- 1 true: a retry
 local m = q:take('jobs')     -- {msg_id = 1, token = '9f…', payload = 'hello', attempt = 1}
@@ -36,19 +44,20 @@ print(q:take('jobs'))        -- nil: nothing ready
 As stage 1's: a request is a msgpack array `[id, op, args...]`, the reply a
 map with the same `id` and `ok`.
 
-| Request | Reply when `ok = true` |
-|---|---|
-| `[id, 'PUT', queue, producer_id, seq, payload]` | `msg_id`, `duplicate` |
-| `[id, 'TAKE', queue]` | `msg_id`, `token`, `payload`, `attempt`; none of them when no message is ready |
-| `[id, 'ACK', token]` | `msg_id`, `duplicate` |
-| `[id, 'NACK', token, delay?]` | `msg_id`, `dlq`: the message is ready again `delay` seconds (0 by default) from now, or, after its last attempt, moved to the DLQ |
+| Request | Reply when `ok = true` | Rights |
+|---|---|---|
+| `[id, 'PUT', queue, producer_id, seq, payload]` | `msg_id`, `duplicate` | `queues.produce` on `queue` |
+| `[id, 'TAKE', queue]` | `msg_id`, `token`, `payload`, `attempt`; none of them when no message is ready | `queues.consume` on `queue` |
+| `[id, 'ACK', token]` | `msg_id`, `duplicate` | `queues.consume` on the queue of the token's message |
+| `[id, 'NACK', token, delay?]` | `msg_id`, `dlq`: the message is ready again `delay` seconds (0 by default) from now, or, after its last attempt, moved to the DLQ | `queues.consume` on the queue of the token's message |
 
 `queue` is a string with no NUL of 1 to 251 bytes, or up to 255 if it ends
 with `.dlq` (so that the DLQ of any queue can be named, in requests and in
 the config alike); `producer_id` one of 1 to 255 bytes; `seq` an integer from 0 to
 2^53 - 1 (a msgpack uint64 in that range too); `token` the 32 hex digits
 TAKE gave; `delay` a finite number of seconds, 0 or more. Queues need no
-declaration. The codes added to stage 1's:
+declaration. `UNAUTHENTICATED` and `FORBIDDEN` are those of stage 1's
+table, from the same checks. The codes added to stage 1's:
 
 | `code` | |
 |---|---|
@@ -166,15 +175,37 @@ like the others, taken from and acknowledged the same way, but nothing
 moves out of a queue whose name ends with `.dlq`: its messages are
 delivered again without a limit.
 
-**PUT is idempotent by `(producer_id, seq)`**, as PUBLISH: a PUT whose key is
+**PUT is idempotent by `(principal, producer_id, seq)`**, as PUBLISH, the
+principal being that of the connection: a PUT whose key is
 kept, with the same queue (the queue it was put to, if it has moved to the
 DLQ since) and payload, writes nothing and returns the original `msg_id`
 with `duplicate = true`; the key with another queue or payload is
-`SEQ_CONFLICT`. PUTs of one producer are serialised by a latch held until
-their commit returns, so a retry that arrives while the first attempt is
-committing waits and then finds it. Deduplication holds as long as the
-message is kept: `acked_retention` after its ACK it is deleted, and a PUT of
-the same key puts it again. Queue and stream producer ids are apart.
+`SEQ_CONFLICT`. PUTs of one producer of a principal are serialised by a
+latch held until their commit returns, so a retry that arrives while the
+first attempt is committing waits and then finds it. Deduplication holds as
+long as the message is kept: `acked_retention` after its ACK it is
+deleted, and a PUT of the same key puts it again. Queue and stream producer
+ids are apart, and so are those of two principals: the same producer id
+and seq of two principals are two messages. Stage 2 had a placeholder
+principal, the same for every client; messages put then carry
+`anonymous`.
+
+**Authorisation.** Queues are a namespace of their own: a right to a topic
+is none to a queue of the same name. A principal's `queues` rights
+(`authz.put(name, key, {queues = {produce = ..., consume = ...}})`, each
+`true` or an array of queue names) say which queues it may PUT to and
+which it may TAKE from; a DLQ is a queue of its own name (`jobs.dlq`), with
+rights of its own. The checks are made on every request, as for streams:
+a right taken away refuses the next request.
+
+**A token is a bearer capability within the right.** ACK and NACK are
+allowed to any principal that holds the token and may consume from the
+queue of its message, not only to the one that took it: a consumer may
+hand a delivery over to another. A principal without that right gets
+`FORBIDDEN`, and the delivery goes on unchanged. A token of no message is
+`STALE_TOKEN` whatever the rights, so the check tells nothing of tokens
+one does not hold. Keep tokens as secret as the messages: whoever has one
+and the right to the queue can end the delivery.
 
 **Order is not guaranteed.** TAKE hands out the ready message that has been
 ready longest (by the time it was put or came back, then `msg_id`): roughly
@@ -183,8 +214,8 @@ before, and concurrent consumers finish in any order.
 
 What stage 2 does not give: a TAKE that waits for a message (consumers
 poll); several messages per TAKE; priorities, or a TTL of unacknowledged
-messages; and all that stage 1 lacks (HA is stage 3, authentication stage
-4, flow control stage 5).
+messages; and all that stage 1 lacks (HA is stage 3, flow control
+stage 5).
 
 ## Bench
 
@@ -210,6 +241,13 @@ process over TCP with 100-byte payloads:
   to the reply of the TAKE that got the message; the rate counts these
   whole PUT + TAKE + ACK cycles (with the empty TAKEs of the polling), one
   at a time.
+
+Since stage 4 the broker process serves its socket with `broker.serve()`
+over NULL (no encryption; [README.md, Bench](README.md#bench) measures
+what CURVE costs), and checks every request against a principal with the
+rights to every queue, which a ZAP handler gives each connection. The
+table below was measured in stage 2, before those checks and that serving
+loop, and is not measured again here.
 
 A failed request fails the bench, and every wait has a bound. The last
 column, on Linux, is messages per write syscall of the broker's WAL thread

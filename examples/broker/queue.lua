@@ -1,22 +1,21 @@
 -- The queues of examples/broker, stage 2: delivery tokens, a visibility
--- timeout, redelivery and a dead-letter queue, on the one node of stage 1.
+-- timeout, redelivery and a dead-letter queue, on the one node of stage 1;
+-- authorised by principal as the streams are (stage 4).
 --
 -- It is a Tarantool 3 role (validate, apply, stop: the schema, the policies
--- of the queues and the expiry fiber) and the handler of the broker's
--- ROUTER socket (config.yaml): `handle(request)` answers the queue
--- operations and hands any other request to broker.handle(), so streams
--- and queues share one endpoint. As in broker.lua, every transaction is
--- done, and committed, before the handler returns its reply: none is open
--- across a send or a recv. README-queues.md states the protocol and every
--- guarantee; this file is the implementation of them.
+-- of the queues and the expiry fiber). While it runs, the broker routes the
+-- queue operations to `handle(request, user_id)` (broker.route()), so
+-- streams and queues share the broker's endpoints, its fibers and its
+-- principals: every request is checked against the rights of the
+-- principal of its connection (authz.lua). As in broker.lua, every
+-- transaction is done, and committed, before the handler returns its
+-- reply: none is open across a send or a recv. README-queues.md states the
+-- protocol and every guarantee; this file is the implementation of them.
 local digest = require('digest')
 local ffi = require('ffi')
 local fiber = require('fiber')
 local log = require('log')
-
--- The principal of every request, as in broker.lua: a placeholder until
--- #7 (ZAP).
-local PRINCIPAL = 'anonymous'
+local authz = require('authz')
 
 local DLQ_SUFFIX = '.dlq'
 local MAX_NAME = 255                 -- bytes of a producer id
@@ -214,15 +213,18 @@ local function new_token()
     return ('%02x'):rep(16):format(digest.urandom(16):byte(1, 16))
 end
 
----PUT under the latch of the producer: a retry of (producer_id, seq) that
----comes while the first attempt is still committing waits for it, and so
----finds it committed. The latch spans one producer, so PUTs of different
----producers commit at the same time.
+---PUT under the latch of the producer: a retry of (principal, producer_id,
+---seq) that comes while the first attempt is still committing waits for
+---it, and so finds it committed. The latch spans one producer of one
+---principal, so PUTs of different producers commit at the same time.
+---@param p broker.Principal
 ---@return queue.Reply
-local function put(queue, producer_id, seq, payload)
-    return with_latch(producer_id, transaction, 'PUT', function()
+local function put(p, queue, producer_id, seq, payload)
+    -- Names hold no NUL: the key is that of one producer of one principal.
+    local key = p.name .. '\0' .. producer_id
+    return with_latch(key, transaction, 'PUT', function()
         local s = box.space.broker_queue
-        local old = s.index.dedup:get({ PRINCIPAL, producer_id, seq }) --[[@as queue.Row?]]
+        local old = s.index.dedup:get({ p.name, producer_id, seq }) --[[@as queue.Row?]]
         if old ~= nil then
             if old.origin ~= queue or old.payload ~= payload then
                 return failure('SEQ_CONFLICT', 'the seq is taken by another message',
@@ -232,7 +234,7 @@ local function put(queue, producer_id, seq, payload)
         end
         local now = fiber.time()
         local t = s:insert({ box.NULL, queue, 'ready', now, box.NULL, 0, now, queue,
-            PRINCIPAL, producer_id, seq, payload, box.NULL, box.NULL })
+            p.name, producer_id, seq, payload, box.NULL, box.NULL })
         return { ok = true, msg_id = t.id, duplicate = false }
     end)
 end
@@ -240,7 +242,7 @@ end
 ---Claim the first message of `queue` that is ready (its `at` passed), under
 ---the policy of the queue now, which the row keeps for this delivery.
 ---@return queue.Reply
-local function take(queue)
+local function take(_, queue)
     local pol = policy(queue)
     return transaction('TAKE', function()
         local s = box.space.broker_queue
@@ -300,37 +302,63 @@ local function stale()
         'the token is not the current delivery of a taken message, or its deadline has passed')
 end
 
----@return queue.Reply
-local function ack(token)
-    return transaction('ACK', function()
-        local s = box.space.broker_queue
-        local t = s.index.token:get({ token }) --[[@as queue.Row?]]
-        if t ~= nil and t.state == 'acked' then
-            -- Acknowledged by this very token: a retry of the ACK.
-            return { ok = true, msg_id = t.id, duplicate = true }
-        end
-        local now = fiber.time()
-        t = delivery(token, now)
-        if t == nil then
-            return stale()
-        end
-        s:update(t.id, { { '=', 'state', 'acked' },
-            { '=', 'at', now + (t.acked_retention or policy(t.queue).acked_retention) } })
-        return { ok = true, msg_id = t.id, duplicate = false }
-    end)
+---Whether `p` may end a delivery of `t`: consume on the queue of the
+---message. Whoever holds the token may, within that right: the token is a
+---bearer capability. False, or a FORBIDDEN reply.
+---@param p broker.Principal
+---@param t queue.Row
+---@return queue.Reply|false
+local function forbidden(p, t)
+    return authz.check(p, 'queue_consume', t.queue) --[[@as queue.Reply?]] or false
 end
 
+---@param p broker.Principal
 ---@return queue.Reply
-local function nack(token, delay)
-    return transaction('NACK', function()
+local function ack(p, token)
+    ---@return queue.Reply
+    local function run()
+        local s = box.space.broker_queue
+        local t = s.index.token:get({ token }) --[[@as queue.Row?]]
+        if t ~= nil then
+            local refused = forbidden(p, t)
+            if refused then
+                return refused
+            end
+            if t.state == 'acked' then
+                -- Acknowledged by this very token: a retry of the ACK.
+                return { ok = true, msg_id = t.id, duplicate = true }
+            end
+        end
+        local now = fiber.time()
+        local d = delivery(token, now)
+        if d == nil then
+            return stale()
+        end
+        s:update(d.id, { { '=', 'state', 'acked' },
+            { '=', 'at', now + (d.acked_retention or policy(d.queue).acked_retention) } })
+        return { ok = true, msg_id = d.id, duplicate = false }
+    end
+    return transaction('ACK', run)
+end
+
+---@param p broker.Principal
+---@return queue.Reply
+local function nack(p, token, delay)
+    ---@return queue.Reply
+    local function run()
         local now = fiber.time()
         local t = delivery(token, now)
         if t == nil then
             return stale()
         end
+        local refused = forbidden(p, t)
+        if refused then
+            return refused
+        end
         local dlq = release(t, now, delay or 0)
         return { ok = true, msg_id = t.id, dlq = dlq }
-    end)
+    end
+    return transaction('NACK', run)
 end
 
 ---Up to BATCH ids of the messages in `state` whose `at` is passed, read at
@@ -482,14 +510,20 @@ ARGS.delay = function(v)
 end
 
 ---The operations: the names of their arguments, in order (those after
----`optional` may be left out), and the function.
----@type table<string, {args: string[], optional?: integer, fn: fun(...): queue.Reply}>
+---`optional` may be left out), the right they need to the queue of their
+---first argument (ACK and NACK check theirs on the queue of the message of
+---the token), and the function, which gets the principal first.
+---@type table<string, {args: string[], optional?: integer, right?: broker.RightKind, fn: fun(p: broker.Principal, ...): queue.Reply}>
 local OPS = {
-    PUT = { args = { 'queue', 'producer_id', 'seq', 'payload' }, fn = put },
-    TAKE = { args = { 'queue' }, fn = take },
+    PUT = { args = { 'queue', 'producer_id', 'seq', 'payload' }, right = 'queue_produce',
+        fn = put },
+    TAKE = { args = { 'queue' }, right = 'queue_consume', fn = take },
     ACK = { args = { 'token' }, fn = ack },
     NACK = { args = { 'token', 'delay' }, optional = 2, fn = nack },
 }
+
+-- The names of the operations, which the broker routes here.
+local OP_NAMES = { 'PUT', 'TAKE', 'ACK', 'NACK' }
 
 ---@param id any
 ---@param message string
@@ -500,19 +534,18 @@ local function bad_request(id, message)
     return reply
 end
 
----The handler of the broker's ROUTER socket: a request `[id, op, args...]`
----of a queue operation to its reply, a map with the same `id`; any other
----request to broker.handle(). It never raises.
----@param request any
----@return queue.Reply?
-function M.handle(request)
-    if type(request) ~= 'table' then
-        return bad_request(nil, 'a request is an array [id, op, args...]')
-    end
-    local id, name = request[1], request[2]
+---The reply to a request of a queue op, of the principal `user_id`: first
+---who asks, then what is asked, then whether the principal may.
+---@param id any
+---@param name string
+---@param request table
+---@param user_id? string
+---@return queue.Reply
+local function run_op(id, name, request, user_id)
     local op = OPS[name]
-    if op == nil then
-        return require('broker').handle(request) --[[@as queue.Reply?]]
+    local p, err = authz.principal(user_id)
+    if p == nil then
+        return err --[[@as queue.Reply]]
     end
     local nargs = #op.args
     if request[nargs + 3] ~= nil then
@@ -530,7 +563,32 @@ function M.handle(request)
         end
         args[i] = value
     end
-    local ok, reply = pcall(op.fn, unpack(args, 1, nargs))
+    if op.right ~= nil then
+        local refused = authz.check(p, op.right, args[1])
+        if refused ~= nil then
+            return refused
+        end
+    end
+    return op.fn(p, unpack(args, 1, nargs))
+end
+
+---A request `[id, op, args...]` of a queue op (decoded), of the principal
+---`user_id`, the User-Id of its connection, to its reply: a map with the
+---same `id`. The broker routes the queue ops here; any other op is a
+---BAD_REQUEST. Without a known principal, UNAUTHENTICATED; without the
+---right to the queue, FORBIDDEN. It never raises.
+---@param request any
+---@param user_id? string
+---@return queue.Reply?
+function M.handle(request, user_id)
+    if type(request) ~= 'table' then
+        return bad_request(nil, 'a request is an array [id, op, args...]')
+    end
+    local id, name = request[1], request[2]
+    if OPS[name] == nil then
+        return bad_request(id, 'unknown op ' .. tostring(name))
+    end
+    local ok, reply = pcall(run_op, id, name, request, user_id)
     if not ok then
         log.error('queue: %s: %s', name, tostring(reply))
         reply = failure('INTERNAL', tostring(reply))
@@ -541,13 +599,6 @@ function M.handle(request)
         return nil
     end
     return reply
-end
-
----The on_error of the server, as broker.on_error.
----@param err any
----@return queue.Reply
-function M.on_error(err)
-    return bad_request(nil, tostring(err))
 end
 
 ---@param v any
@@ -678,6 +729,7 @@ function M.apply(cfg)
             if_not_exists = true })
     end
     policies = parsed
+    require('broker').route(OP_NAMES, M.handle)
     if expiry_fiber == nil then
         expiry_fiber = fiber.new(expiry_loop)
     else
@@ -685,8 +737,10 @@ function M.apply(cfg)
     end
 end
 
----Role: stop the expiry fiber. The data stays.
+---Role: take the queue ops back from the broker, stop the expiry fiber.
+---The data stays.
 function M.stop()
+    require('broker').route(OP_NAMES, nil)
     if expiry_fiber ~= nil and expiry_fiber:status() ~= 'dead' then
         expiry_fiber:cancel()
     end

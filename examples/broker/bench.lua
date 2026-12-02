@@ -1,6 +1,8 @@
--- The bench of the broker, stage 1: publish and fetch rates, end-to-end
--- latency, with wal.mode write and fsync. From the root of the checkout,
--- after `tt package build`:
+-- The bench of the broker, stages 1 and 4: publish and fetch rates,
+-- end-to-end latency, with wal.mode write over NULL (no encryption) and
+-- over CURVE, and with fsync over CURVE; every request is checked against
+-- its principal's rights. From the root of the checkout, after
+-- `tt package build`:
 --
 --   tt run examples/broker/bench.lua [DIR [SECONDS]]
 --
@@ -22,11 +24,13 @@ package.path = here .. '/?.lua;' .. package.path
 
 local zmq = require('zmq')
 
--- The broker process: `bench.lua serve MODE DIR`. It prints its endpoint
+-- The broker process: `bench.lua serve MODE DIR MECHANISM SERVER_SECRET
+-- CLIENT_PUBLIC`, keys made for this run alone. It prints its endpoint
 -- once it serves, and exits when its stdin is closed. It refuses a DIR
 -- that holds a database already.
 if arg[1] == 'serve' then
     local mode, dir = arg[2], fio.abspath(arg[3])
+    local mechanism, server_secret, client_public = arg[4], arg[5], arg[6]
     for _, pattern in ipairs({ '*.snap', '*.xlog', '*.vylog' }) do
         if #(fio.glob(fio.pathjoin(dir, pattern)) or {}) > 0 then
             error(('bench: %s holds a database: not using it'):format(dir), 0)
@@ -40,9 +44,26 @@ if arg[1] == 'serve' then
         log = fio.pathjoin(dir, 'broker.log'),
     })
     local broker = require('broker')
-    broker.apply({})
-    local sock = assert(zmq.socket('router', { bind = 'tcp://127.0.0.1:*' }))
-    sock:serve(broker.handle, { workers = 256, decode = true, on_error = broker.on_error })
+    -- The schema, retention, and the ZAP handler of the broker on its
+    -- context; no socket of zmq.role to serve.
+    broker.apply({ sockets = {} })
+    -- The principal of the clients: every right, checked on every request
+    -- as for any other.
+    require('authz').put('bench', client_public, { produce = true, consume = true, groups = true })
+    local sock
+    if mechanism == 'CURVE' then
+        sock = assert(zmq.context({ name = 'broker' }):socket('router', {
+            curve_server = true, curve_secretkey = server_secret, bind = 'tcp://127.0.0.1:*',
+        }))
+    else
+        -- NULL: no encryption; ZAP, asked because of the zap_domain, gives
+        -- every connection the principal, so the broker does the same work
+        -- per request but CURVE's.
+        local ctx = zmq.context({ name = 'bench-null' })
+        zmq.auth.zap(function() return true, 'bench' end, { context = ctx })
+        sock = assert(ctx:socket('router', { zap_domain = 'bench', bind = 'tcp://127.0.0.1:*' }))
+    end
+    broker.serve(function() return sock end, 256)
     print(sock.opts.last_endpoint)
     io.flush()
     fiber.new(function()
@@ -243,17 +264,25 @@ local function end_to_end(c)
     return received, (last or clock.monotonic()) - started, e2e
 end
 
----@param mode string
-local function bench(mode)
-    local dir = fio.pathjoin(base, mode)
+---@param mode string the wal.mode
+---@param mechanism 'NULL'|'CURVE'
+local function bench(mode, mechanism)
+    local dir = fio.pathjoin(base, mode .. '-' .. mechanism)
     assert(fio.mkdir(dir))
-    local server = assert(popen.new({ arg[-1], arg[0], 'serve', mode, dir },
-        { stdin = popen.opts.PIPE, stdout = popen.opts.PIPE }))
+    local server_public, server_secret = zmq.curve_keypair()
+    local client_public, client_secret = zmq.curve_keypair()
+    local server = assert(popen.new({ arg[-1], arg[0], 'serve', mode, dir, mechanism,
+        server_secret, client_public }, { stdin = popen.opts.PIPE, stdout = popen.opts.PIPE }))
     local ok, err = pcall(function()
         local endpoint = assert(server:read({ timeout = 30 })):match('^(%S+)')
         assert(endpoint, 'bench: the broker did not start')
-        local c = assert(client.new({ connect = endpoint, timeout = 10, retries = 0 }))
-        print(('wal.mode = %s (%s)'):format(mode, endpoint))
+        local copts = { connect = endpoint, timeout = 10, retries = 0 }
+        if mechanism == 'CURVE' then
+            copts.server_key, copts.public_key, copts.secret_key =
+                server_public, client_public, client_secret
+        end
+        local c = assert(client.new(copts))
+        print(('wal.mode = %s, %s (%s)'):format(mode, mechanism, endpoint))
 
         ---Report a scenario with the write syscalls of the WAL thread in it.
         ---@param name string
@@ -322,8 +351,10 @@ end
 print(('broker bench: %s s per scenario, %d B payloads, %s'):format(duration, #PAYLOAD,
     _TARANTOOL))
 local ok, err = pcall(function()
-    bench('write')
-    bench('fsync')
+    -- What CURVE costs, then what fsync costs with it.
+    bench('write', 'NULL')
+    bench('write', 'CURVE')
+    bench('fsync', 'CURVE')
 end)
 fio.rmtree(base)
 zmq.default_context():term(0)

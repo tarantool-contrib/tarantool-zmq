@@ -1,6 +1,8 @@
 -- The bench of the queues of the broker, stage 2: PUT, TAKE + ACK and
--- end-to-end rates and latencies, with wal.mode write and fsync. From the
--- root of the checkout, after `tt package build`:
+-- end-to-end rates and latencies, with wal.mode write and fsync; over NULL
+-- (no encryption), every request checked against the rights of its
+-- principal as in stage 4. From the root of the checkout, after
+-- `tt package build`:
 --
 --   tt run examples/broker/queue_bench.lua [DIR [SECONDS]]
 --
@@ -36,10 +38,22 @@ if arg[1] == 'serve' then
         log = fio.pathjoin(dir, 'broker.log'),
     })
     local queue = require('queue')
-    require('broker').apply({})
+    local broker = require('broker')
+    -- No socket of zmq.role: the bench serves its own, below.
+    broker.apply({ sockets = {} })
     queue.apply({ default = { visibility_timeout = 60 } })
-    local sock = assert(zmq.socket('router', { bind = 'tcp://127.0.0.1:*' }))
-    sock:serve(queue.handle, { workers = 256, decode = true, on_error = queue.on_error })
+    -- The principal of the clients, with every right to the queues, which
+    -- the broker checks on every request. NULL, as in stage 2 (no
+    -- encryption: bench.lua measures what CURVE costs); a ZAP handler,
+    -- asked because of the zap_domain, gives every connection the
+    -- principal.
+    local public = zmq.curve_keypair()
+    require('authz').put('bench', public --[[@as string]],
+        { queues = { produce = true, consume = true } })
+    local ctx = zmq.context({ name = 'bench-null' })
+    zmq.auth.zap(function() return true, 'bench' end, { context = ctx })
+    local sock = assert(ctx:socket('router', { zap_domain = 'bench', bind = 'tcp://127.0.0.1:*' }))
+    broker.serve(function() return sock end, 256)
     print(sock.opts.last_endpoint)
     io.flush()
     fiber.new(function()

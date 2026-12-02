@@ -10,12 +10,17 @@
 -- (README.md, Guarantees).
 --
 -- Errors: a reply of the broker with `ok = false` is its answer, final
--- (for a publish: nothing was published). TIMEOUT and CLOSED are the
--- client's, with `unknown = true` when the request was sent: the broker
--- may have done it; a publish is then retried with the same seq.
+-- (for a publish: nothing was published), UNAUTHENTICATED and FORBIDDEN
+-- included. TIMEOUT and CLOSED are the client's, with `unknown = true` when
+-- the request was sent: the broker may have done it; a publish is then
+-- retried with the same seq. A key that the broker refuses gets no reply
+-- at all: the CURVE handshake fails, libzmq 4.3.5 does not reconnect after
+-- the refusal, and the calls time out; a new client is needed once the
+-- key is a principal's.
 --
 --   local client = require('client')
---   local c = assert(client.new({ connect = 'tcp://127.0.0.1:5590' }))
+--   local c = assert(client.new({ connect = 'tcp://127.0.0.1:5590',
+--       server_key = broker_public, public_key = my_public, secret_key = my_secret }))
 --   local offset, err = c:publish('orders', 0, 'producer-1', 1, 'payload')
 local fiber = require('fiber')
 local msgpack = require('msgpack')
@@ -30,9 +35,12 @@ local mp = msgpack.new()
 ---@field timeout? number seconds to wait for a reply to each attempt, 1 by default
 ---@field retries? integer attempts after the first one, 3 by default
 ---@field context? zmq.Context the context of the socket, the default one if nil
+---@field server_key? string CURVE: the broker's public key, Z85; with public_key and secret_key
+---@field public_key? string CURVE: the client's public key, Z85: that of its principal
+---@field secret_key? string CURVE: the client's secret key, Z85
 
 ---@class broker.Error
----@field code string the code of the broker, or the client's: `TIMEOUT` (no reply), `CLOSED`
+---@field code string the code of the broker (`FORBIDDEN`, ...), or the client's: `TIMEOUT` (no reply), `CLOSED`
 ---@field unknown? boolean TIMEOUT, CLOSED: the request was sent, so it may have been done
 ---@field message? string
 ---@field [string] any
@@ -94,7 +102,17 @@ end
 ---@return zmq.Error?
 function M.new(opts)
     local ctx = opts.context or zmq.default_context()
-    local sock, err = ctx:socket('dealer', { connect = opts.connect, linger = 0 })
+    local sopts = { connect = opts.connect, linger = 0 }
+    local server_key, public_key, secret_key = opts.server_key, opts.public_key, opts.secret_key
+    if server_key ~= nil then
+        if public_key == nil or secret_key == nil then
+            error('client: server_key needs public_key and secret_key', 2)
+        end
+        sopts.curve_serverkey = server_key
+        sopts.curve_publickey = public_key
+        sopts.curve_secretkey = secret_key
+    end
+    local sock, err = ctx:socket('dealer', sopts)
     if sock == nil then
         return nil, err
     end
