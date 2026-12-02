@@ -595,7 +595,9 @@ end
 **Sessions.** A reconnect is invisible to the application, and the peer may
 come back with the same routing id, so the server keeps its state per
 session: a routing id and an epoch. The inbox starts a session with a new
-epoch after every successful handshake of its connection (its socket
+epoch (8 bytes of the random source of the system, so a dealer that starts
+again with the routing id it had never resumes a session of the one
+before) after every successful handshake of its connection (its socket
 monitor: `tcp://` and `ipc://`; `inproc://` has no handshake, so it has the
 one session started when the inbox is made), with `window` credits. A HELLO
 of a new epoch ends the session that routing id had (its senders get
@@ -633,6 +635,11 @@ delivered. Also:
   that acknowledgement count for the new session: the server may then have
   up to the old window more in flight, once. A connecting DEALER without
   `immediate` keeps one pipe across reconnects and has no such case.
+* The bound is per session, for peers that keep the protocol: each new
+  session (a reset, a reconnect, a session after an expiry) is granted a
+  fresh window without the work of earlier sessions being retired, so the
+  messages a peer holds across sessions are not bounded by one window. An
+  expiry does not prove that the work of the expired session is finished.
 * An inbox works with one connection: a DEALER connected to several
   ROUTERs sends its HELLO and credits to one of them in turn.
 * The flow is the only reader of its ROUTER, so `zmq.rpc` and
@@ -644,7 +651,7 @@ delivered. Also:
 
 **Wire format** (`zmq/credit.lua`). One frame per message (after the
 routing id on the ROUTER); its first byte is the kind. Control frames are a
-msgpack array after it:
+msgpack array after it, `epoch` an MP_STR of 8 bytes:
 
 | Kind | Byte | Direction | Body |
 |---|---|---|---|

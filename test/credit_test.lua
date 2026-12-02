@@ -301,9 +301,9 @@ g.test_lease_expires_idle_session = function(cg)
     local flow, ep = new_flow(cg, { lease = 0.3 }) ---@type zmq.credit.Flow, string
     local d = raw_dealer(cg, ep, 'idle')
     fiber.sleep(0.1)
-    assert(d:send(control('\1', 7, 1)))
+    assert(d:send(control('\1', 'epoch--7', 1)))
     local kind, epoch, lease = recv_control(d)
-    t.assert_equals({ kind, epoch, lease }, { 1, 7, 0.3 })
+    t.assert_equals({ kind, epoch, lease }, { 1, 'epoch--7', 0.3 })
     t.assert(flow:send('idle', 'x', 1))
     local result = fiber.channel(1)
     local start = clock.monotonic()
@@ -319,7 +319,7 @@ g.test_lease_expires_idle_session = function(cg)
     -- The DATA, then a BYE.
     t.assert_equals(d:recv(1), '\0x')
     kind, epoch = recv_control(d)
-    t.assert_equals({ kind, epoch }, { 3, 7 })
+    t.assert_equals({ kind, epoch }, { 3, 'epoch--7' })
 
     -- An inbox keeps its session alive past the lease: it resends its
     -- CREDIT every third of the lease.
@@ -335,9 +335,9 @@ g.test_max_sessions_refuses_hello = function(cg)
     local first = new_inbox(cg, flow, ep, 'first')
     local d = raw_dealer(cg, ep, 'second')
     fiber.sleep(0.1)
-    assert(d:send(control('\1', 1, 10)))
+    assert(d:send(control('\1', 'epoch--1', 10)))
     local kind, epoch, reason = recv_control(d)
-    t.assert_equals({ kind, epoch, reason }, { 3, 1, 'max_sessions' })
+    t.assert_equals({ kind, epoch, reason }, { 3, 'epoch--1', 'max_sessions' })
     t.assert_equals(#flow:sessions(), 1)
     -- An inbox refused retries on its interval and gets in once there is
     -- room.
@@ -498,4 +498,36 @@ g.test_unreachable_ends_session = function(cg)
     t.assert_equals(cg.ended[1].reason, 'unreachable')
     t.assert_equals(cg.ended[1].epoch, epoch)
     t.assert_equals(failure(flow:send('gone', 'x', 1)).code, errno.ENOTCONN)
+end
+
+---The epoch of the first session of an inbox made in a new Tarantool
+---process, in hex.
+---@return string
+local function epoch_of_new_process()
+    local popen = require('popen')
+    local script = [[
+        local zmq = require('zmq')
+        local d = zmq.socket('dealer', { linger = 0 })
+        local inbox = zmq.credit.dealer(d)
+        local e = tostring(inbox:status().epoch)
+        io.write((e:gsub('.', function(c) return ('%02x'):format(c:byte()) end)))
+        os.exit(0)
+    ]]
+    local ph = assert(popen.new({ arg[-1], '-e', script }, {
+        stdin = popen.opts.DEVNULL,
+        stdout = popen.opts.PIPE,
+        stderr = popen.opts.DEVNULL,
+    }))
+    local out = ph:read({ timeout = 10 }) or ''
+    ph:wait()
+    ph:close()
+    return out
+end
+
+-- An epoch does not repeat when a process starts again: a dealer that
+-- comes back with its routing id starts a new session.
+g.test_epochs_differ_across_processes = function()
+    local a, b = epoch_of_new_process(), epoch_of_new_process()
+    t.assert_equals(#a, 16, 'an epoch of 8 bytes: ' .. a)
+    t.assert_not_equals(a, b)
 end

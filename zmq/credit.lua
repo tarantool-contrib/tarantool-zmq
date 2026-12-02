@@ -33,8 +33,10 @@
 --                or the HELLO is refused; dealer -> server: [epoch,
 --                reason], the dealer ends it
 --
--- Control frames are a msgpack array after the kind byte, epoch and
--- window/limit/lease MP_UINTs, reason a string. Frames that are not one of
+-- Control frames are a msgpack array after the kind byte: epoch an MP_STR
+-- of 8 bytes, which the dealer draws from the random source of the system
+-- for each session (they do not repeat across processes),
+-- window/limit/lease numbers, reason a string. Frames that are not one of
 -- these are dropped (logged); so are control frames of an epoch that is
 -- not the current one of their peer.
 --
@@ -61,6 +63,7 @@
 -- gets that. The server sends a BYE on 'expired' and 'closed'.
 
 local fiber = require('fiber')
+local digest = require('digest')
 local errno = require('errno')
 local log = require('log')
 local clock = require('clock') --[[@as {monotonic: fun(): number}]]
@@ -90,6 +93,8 @@ local mp = codec.msgpack
 local BACKOFF_MIN, BACKOFF_MAX = 0.001, 0.05
 
 local MAX_WINDOW = 2 ^ 31
+
+local EPOCH_SIZE = 8
 
 local INFINITY = math.huge --[[@as number]]
 
@@ -152,7 +157,7 @@ end
 
 ---The control frame of a kind, its fields msgpack.
 ---@param kind string
----@param a integer
+---@param a string the epoch
 ---@param b any
 ---@return string
 local function control(kind, a, b)
@@ -168,6 +173,20 @@ local function parse_control(frame)
         return nil
     end
     return v[1], v[2]
+end
+
+---Whether a value is an epoch: 8 bytes.
+---@param v any
+---@return boolean
+local function is_epoch(v)
+    return type(v) == 'string' and #v == EPOCH_SIZE
+end
+
+---A new epoch: 8 bytes of the random source of the system, so that no two
+---processes (a dealer that starts again with its routing id) draw the same.
+---@return string
+local function new_epoch()
+    return digest.urandom(EPOCH_SIZE)
 end
 
 ---@param v any
@@ -210,7 +229,7 @@ end
 
 ---@class zmq.credit.Session
 ---@field peer string the routing id
----@field epoch integer
+---@field epoch string 8 bytes
 ---@field window integer
 ---@field limit integer the DATA the peer allows in all
 ---@field taken integer credits taken: sent, or being sent
@@ -225,7 +244,7 @@ end
 ---What a session is, for flow:sessions() and on_session_end.
 ---@class zmq.credit.SessionInfo
 ---@field peer string the routing id
----@field epoch integer
+---@field epoch string 8 bytes
 ---@field window integer the credits the session started with
 ---@field sent integer the DATA sent to it
 ---@field inflight integer the DATA sent and not done() as the peer last told
@@ -355,7 +374,7 @@ end
 ---@param epoch any
 ---@param window any
 local function on_hello(state, peer, epoch, window)
-    if not is_count(epoch) or not serve.is_integer(window, 1) or window > MAX_WINDOW then
+    if not is_epoch(epoch) or not serve.is_integer(window, 1) or window > MAX_WINDOW then
         log.warn('zmq.credit: a HELLO that is not [epoch, window], dropped')
         return
     end
@@ -395,7 +414,7 @@ end
 ---@param epoch any
 ---@param limit any
 local function on_credit(state, peer, epoch, limit)
-    if not is_count(epoch) or not is_count(limit) then
+    if not is_epoch(epoch) or not is_count(limit) then
         log.warn('zmq.credit: a CREDIT that is not [epoch, limit], dropped')
         return
     end
@@ -792,8 +811,7 @@ end
 ---@field batch integer
 ---@field interval number
 ---@field tick number the interval in effect
----@field next_epoch integer
----@field epoch? integer the current session; nil: none
+---@field epoch? string the current session (8 bytes); nil: none
 ---@field acked boolean the server acknowledged the session
 ---@field done integer the DATA of the session done()
 ---@field limit integer the limit granted last
@@ -809,7 +827,7 @@ end
 ---@class zmq.credit.Message
 ---@field data string
 ---@field package state zmq.credit.DealerState
----@field package credited? integer the epoch of the session it was credited by; nil: none
+---@field package credited? string the epoch of the session it was credited by; nil: none
 ---@field package finished boolean
 local Message = {}
 
@@ -840,8 +858,7 @@ end
 ---Start a new session: a new epoch, `window` credits.
 ---@param state zmq.credit.DealerState
 local function new_session(state)
-    local epoch = state.next_epoch
-    state.next_epoch = epoch + 1
+    local epoch = new_epoch()
     state.epoch = epoch
     state.acked = false
     state.done = 0
@@ -1036,9 +1053,6 @@ function M.dealer(sock, opts)
         batch = batch,
         interval = interval,
         tick = interval,
-        -- Random: a dealer that restarts with the routing id it had does
-        -- not reuse the epochs of the one before.
-        next_epoch = math.random(1, 1073741824),
         acked = false,
         done = 0,
         limit = window,
@@ -1126,7 +1140,7 @@ function Inbox:send(data, timeout)
 end
 
 ---What the inbox knows of its session.
----@return {epoch: integer?, acked: boolean, window: integer, done: integer, limit: integer, connected: boolean?, bye: string?}
+---@return {epoch: string?, acked: boolean, window: integer, done: integer, limit: integer, connected: boolean?, bye: string?}
 function Inbox:status()
     local state = dealer_state(self, 'inbox:status()')
     return {
