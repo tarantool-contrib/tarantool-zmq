@@ -21,8 +21,10 @@
 -- Wire format. Every message is one frame (after the routing id on the
 -- ROUTER), and its first byte is its kind:
 --
---   0x00 DATA    the payload as is, after the kind byte; both ways. The
---                server's DATA consume credit, the dealer's do not
+--   0x00 DATA    the epoch of the sender's session (8 bytes), then the
+--                payload as is; both ways. The server's DATA consume
+--                credit, the dealer's do not (8 zero bytes when it has no
+--                session)
 --   0x01 HELLO   dealer -> server: [epoch, window], starts a session;
 --                server -> dealer: [epoch, lease], its acknowledgement
 --                (lease 0: none)
@@ -46,14 +48,10 @@
 -- session that routing id had (its senders get ECONNRESET,
 -- on_session_end is called) and starts a fresh one: `window` credits,
 -- nothing inherited. A HELLO of the current epoch is acknowledged again
--- (the dealer resends it until it is). DATA of the server that come before
--- the acknowledgement on the dealer were sent for the session before; they
--- are delivered, but their done() grants nothing. That takes one pipe for
--- the old and the new connection, as a connecting DEALER without
--- `immediate` has: with a pipe per connection (`immediate`, or a
--- disconnect() and connect() of the application), DATA of the old one the
--- dealer reads after the acknowledgement count for the new session, so it
--- may get up to the old window more, once (DATA carry no epoch).
+-- (the dealer resends it until it is). The credits of a session are the
+-- server's to use only once its acknowledgement is queued: a DATA never
+-- comes before it. A DATA of another epoch than the dealer's current one
+-- (sent for a session before) is delivered, but its done() grants nothing.
 --
 -- Ends of a session: a new HELLO of its routing id ('reset'), no frame
 -- from the peer for `lease` seconds ('expired'), EHOSTUNREACH of a send
@@ -95,6 +93,10 @@ local BACKOFF_MIN, BACKOFF_MAX = 0.001, 0.05
 local MAX_WINDOW = 2 ^ 31
 
 local EPOCH_SIZE = 8
+-- The kind byte and the epoch: the head of a DATA frame.
+local DATA_HEAD = 1 + EPOCH_SIZE
+-- The epoch of the DATA of a dealer that has no session.
+local NO_EPOCH = string.rep('\0', EPOCH_SIZE)
 
 local INFINITY = math.huge --[[@as number]]
 
@@ -239,6 +241,7 @@ end
 ---@field head integer
 ---@field tail integer
 ---@field waiting integer the waiters in the queue
+---@field ready boolean its acknowledgement is queued: its credits may be used
 ---@field ended? string why it ended
 
 ---What a session is, for flow:sessions() and on_session_end.
@@ -290,27 +293,31 @@ local function session_info(s)
         window = s.window,
         sent = s.sent,
         inflight = s.sent - (s.limit - s.window),
-        credits = math.max(0, s.limit - s.taken),
+        credits = s.ready and math.max(0, s.limit - s.taken) or 0,
         waiters = s.waiting,
         reason = s.ended,
     }
 end
 
----Send a control frame to a peer, without waiting; a failure is dropped
----(the peer resends what it needs).
+---Send a control frame to a peer, without waiting: whether it is queued.
+---A failure is dropped (the peer resends what it needs).
 ---@param state zmq.credit.RouterState
 ---@param peer string
 ---@param frame string
+---@return boolean
 local function send_control(state, peer, frame)
     if state.sock:is_closed() then
-        return
+        return false
     end
-    state.sock:send_multipart({ peer, frame }, 0)
+    return state.sock:send_multipart({ peer, frame }, 0) == true
 end
 
 ---Give the credits there are to the waiters, oldest first.
 ---@param s zmq.credit.Session
 local function grant(s)
+    if not s.ready then
+        return
+    end
     local queue = s.queue
     while s.waiting > 0 and s.limit - s.taken > 0 do
         local w = queue[s.head]
@@ -382,7 +389,11 @@ local function on_hello(state, peer, epoch, window)
     if s ~= nil and s.epoch == epoch then
         -- A resend: the dealer has not seen the acknowledgement.
         s.seen = clock.monotonic()
-        send_control(state, peer, control(HELLO, epoch, state.lease or 0))
+        if send_control(state, peer, control(HELLO, epoch, state.lease or 0)) and
+                not s.ready then
+            s.ready = true
+            grant(s)
+        end
         return
     end
     if s ~= nil then
@@ -392,7 +403,8 @@ local function on_hello(state, peer, epoch, window)
         send_control(state, peer, control(BYE, epoch, 'max_sessions'))
         return
     end
-    state.sessions[peer] = {
+    ---@type zmq.credit.Session
+    local new = {
         peer = peer,
         epoch = epoch,
         window = window,
@@ -404,9 +416,13 @@ local function on_hello(state, peer, epoch, window)
         head = 1,
         tail = 0,
         waiting = 0,
+        ready = false,
     }
+    state.sessions[peer] = new
     state.count = state.count + 1
-    send_control(state, peer, control(HELLO, epoch, state.lease or 0))
+    -- No DATA before the acknowledgement: until one is queued (a resend
+    -- of the HELLO asks again), the credits wait.
+    new.ready = send_control(state, peer, control(HELLO, epoch, state.lease or 0))
 end
 
 ---@param state zmq.credit.RouterState
@@ -446,11 +462,15 @@ local function on_message(state, parts)
     ---@cast frame string
     local kind = frame:byte(1)
     if kind == KIND_DATA then
+        if #frame < DATA_HEAD then
+            log.warn('zmq.credit: a DATA without an epoch, dropped')
+            return
+        end
         local s = state.sessions[peer]
-        if s ~= nil then
+        if s ~= nil and s.epoch == frame:sub(2, DATA_HEAD) then
             s.seen = clock.monotonic()
         end
-        local item = { peer, frame:sub(2) }
+        local item = { peer, frame:sub(DATA_HEAD + 1) }
         if not state.inbox:put(item, 0) then
             state.stalled = true
             state.inbox:put(item)
@@ -614,7 +634,7 @@ end
 ---@return true|nil
 ---@return zmq.credit.Error?
 local function acquire(s, deadline)
-    if s.waiting == 0 and s.limit - s.taken > 0 then
+    if s.ready and s.waiting == 0 and s.limit - s.taken > 0 then
         s.taken = s.taken + 1
         return true
     end
@@ -734,7 +754,7 @@ function Flow:send(peer, data, timeout)
     if not ok then
         return nil, err
     end
-    return send_data(state, s, DATA .. data, deadline)
+    return send_data(state, s, DATA .. s.epoch .. data, deadline)
 end
 
 local RECV_USAGE = 'flow:recv([timeout])'
@@ -887,11 +907,16 @@ end
 local function on_dealer_frame(state, frame)
     local kind = frame:byte(1)
     if kind == KIND_DATA then
-        local credited = state.acked and state.epoch or nil
+        if #frame < DATA_HEAD then
+            log.warn('zmq.credit: a DATA without an epoch, dropped')
+            return
+        end
+        -- Credited by the current session only: one of a session before
+        -- grants nothing when done.
         local msg = setmetatable({
-            data = frame:sub(2),
+            data = frame:sub(DATA_HEAD + 1),
             state = state,
-            credited = credited,
+            credited = frame:sub(2, DATA_HEAD),
             finished = false,
         }, message_mt)
         state.inbox:put(msg)
@@ -1136,7 +1161,7 @@ function Inbox:send(data, timeout)
     if state.closed then
         error('zmq: credit inbox is closed', 2)
     end
-    return state.sock:send(DATA .. data, timeout)
+    return state.sock:send(DATA .. (state.epoch or NO_EPOCH) .. data, timeout)
 end
 
 ---What the inbox knows of its session.

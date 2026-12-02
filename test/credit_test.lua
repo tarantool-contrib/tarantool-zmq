@@ -317,7 +317,7 @@ g.test_lease_expires_idle_session = function(cg)
     t.assert_equals(find_session(flow, 'idle'), nil)
     t.assert_equals(cg.ended[1].reason, 'expired')
     -- The DATA, then a BYE.
-    t.assert_equals(d:recv(1), '\0x')
+    t.assert_equals(d:recv(1), '\0epoch--7x')
     kind, epoch = recv_control(d)
     t.assert_equals({ kind, epoch }, { 3, 'epoch--7' })
 
@@ -498,6 +498,42 @@ g.test_unreachable_ends_session = function(cg)
     t.assert_equals(cg.ended[1].reason, 'unreachable')
     t.assert_equals(cg.ended[1].epoch, epoch)
     t.assert_equals(failure(flow:send('gone', 'x', 1)).code, errno.ENOTCONN)
+end
+
+-- The acknowledgements of a HELLO are lost for a while (a failed control
+-- send of the server): the session does not run out of credit for good.
+g.test_lost_ack_does_not_exhaust_session = function(cg)
+    local flow, ep = new_flow(cg)
+    local router = flow.socket
+    local send_multipart = router.send_multipart
+    local dropping, dropped = true, 0
+    rawset(router, 'send_multipart', function(self, parts, timeout)
+        if dropping and parts[2]:byte(1) == 1 then
+            dropped = dropped + 1
+            return nil, box.error.new({ type = 'ZMQError', code = errno.ETIMEDOUT,
+                op = 'zmq_send', reason = 'zmq_send: dropped by the test' })
+        end
+        return send_multipart(self, parts, timeout)
+    end)
+    local d = assert(cg.ctx:socket('dealer', { connect = ep, routing_id = 'lost', linger = 0 }))
+    local inbox = assert(credit.dealer(d, { window = 1, batch = 1, interval = 0.05 }))
+    table.insert(cg.closers, function() inbox:close() end)
+    wait_for(function() return find_session(flow, 'lost') ~= nil end, 'the session')
+    local first = fiber.channel(1)
+    fiber.create(function() first:put({ flow:send('lost', '1', 5) }) end)
+    fiber.sleep(0.2)
+    dropping = false
+    t.assert_equals(first:get(5), { true })
+    t.assert_ge(dropped, 1)
+    local msg = assert(inbox:recv(2))
+    t.assert_equals(msg.data, '1')
+    msg:done()
+    for i = 2, 4 do
+        t.assert_equals({ flow:send('lost', tostring(i), 2) }, { true }, 'send ' .. i)
+        msg = assert(inbox:recv(2))
+        t.assert_equals(msg.data, tostring(i))
+        msg:done()
+    end
 end
 
 ---The epoch of the first session of an inbox made in a new Tarantool

@@ -602,7 +602,9 @@ monitor: `tcp://` and `ipc://`; `inproc://` has no handshake, so it has the
 one session started when the inbox is made), with `window` credits. A HELLO
 of a new epoch ends the session that routing id had (its senders get
 ECONNRESET, `on_session_end` is called) and starts a fresh one, which
-inherits nothing. A session also ends when no frame comes from its peer for
+inherits nothing. The server uses the credits of a session only once its
+acknowledgement of the HELLO is queued (the inbox resends the HELLO until
+one comes), so no DATA of the session comes before it. A session also ends when no frame comes from its peer for
 `lease` seconds (the inbox resends its credit on its timer, which keeps an
 idle session alive), when a send gets EHOSTUNREACH, on a BYE of the inbox,
 and on `flow:close()`. `on_session_end(info)` gets the fields of
@@ -627,14 +629,9 @@ finished; it does not deliver. The messages in a pipe are lost when their
 connection goes, and a session that expired is neither disconnected nor
 delivered. Also:
 
-* DATA carry no epoch. A DATA of the server that comes before the
-  acknowledgement of the HELLO was sent for the session before: it is
-  delivered, and its `done()` grants nothing. With a pipe per connection
-  on the DEALER (`immediate = true`, or a `disconnect()` and `connect()` of
-  the application), DATA of the old connection that the inbox reads after
-  that acknowledgement count for the new session: the server may then have
-  up to the old window more in flight, once. A connecting DEALER without
-  `immediate` keeps one pipe across reconnects and has no such case.
+* A DATA carries the epoch of its session. One of another epoch than the
+  inbox's current session (sent for a session before, and read after the
+  new one started) is delivered, and its `done()` grants nothing.
 * The bound is per session, for peers that keep the protocol: each new
   session (a reset, a reconnect, a session after an expiry) is granted a
   fresh window without the work of earlier sessions being retired, so the
@@ -655,7 +652,7 @@ msgpack array after it, `epoch` an MP_STR of 8 bytes:
 
 | Kind | Byte | Direction | Body |
 |---|---|---|---|
-| DATA | `0x00` | both | the payload as is |
+| DATA | `0x00` | both | the epoch of the sender's session, 8 bytes (zeros for an inbox without one), then the payload as is |
 | HELLO | `0x01` | dealer -> server | `[epoch, window]`: starts a session |
 | HELLO | `0x01` | server -> dealer | `[epoch, lease]`: the acknowledgement (`lease` 0: none) |
 | CREDIT | `0x02` | dealer -> server | `[epoch, limit]`: DATA of the session up to `limit` in all |
