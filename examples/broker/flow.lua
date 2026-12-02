@@ -419,6 +419,48 @@ local GONE = {
     [errno.ENOTSOCK] = true, [errno.EPIPE] = true,
 }
 
+---Whether `sub` still pushes to its own session: it has not ended, it is
+---the subscription of its routing id, and the session of that routing id
+---is still the one of its epoch. Checked after anything that yields, just
+---before a hand-over: an UNSUBSCRIBE, or a new session of the routing id
+---(which flow:send() would pick by the routing id alone), may come during
+---a yield.
+---@param sub flow.Sub
+---@return boolean
+local function owns(sub)
+    if sub.ended ~= nil or subs[sub.peer] ~= sub or sub.flow:is_closed() then
+        return false
+    end
+    local s = sub.flow:session(sub.peer)
+    return s ~= nil and s.epoch == sub.epoch
+end
+
+---Give back a delivery that a subscription claimed and will not push: the
+---message is ready again at once, as a NACK with no delay makes it, in a
+---transaction of its own, and the attempt it never delivered is taken
+---back. Only while its token is still the delivery and its deadline has
+---not passed; past it, expiry releases the message as any other.
+---@param token string
+local function release_claim(token)
+    local ok, err = pcall(function()
+        box.begin()
+        local s = box.space.broker_queue
+        local t = s.index.token:get({ token })
+        local now = fiber.time()
+        if t ~= nil and t.state == 'taken' and t.token == token and t.at > now then
+            s:update(t.id, { { '=', 'state', 'ready' }, { '=', 'at', now },
+                { '-', 'attempt', 1 } })
+        end
+        box.commit()
+    end)
+    if box.is_in_txn() then
+        box.rollback()
+    end
+    if not ok then
+        log.warn('broker.flow: a claim not given back, expiry will: %s', tostring(err))
+    end
+end
+
 ---Hand `value` over to libzmq for the session of `sub`, without waiting
 ---for anything: flow:send() with a timeout of 0 waits neither for a
 ---credit nor for room in the HWM of the peer, so nothing yields between
@@ -476,6 +518,10 @@ end
 ---@param sub flow.Sub
 local function final_turn(sub)
     local final = sub.final --[[@as table]]
+    if not owns(sub) then
+        end_sub(sub, 'stale')
+        return
+    end
     local res = handoff(sub, final)
     if res == 'sent' then
         end_sub(sub, tostring(final.code))
@@ -522,6 +568,10 @@ local function stream_turn(sub, ahead, credits)
     end
     -- No yield from here to the hand-over to libzmq: the rights checked
     -- are those of the moment of the push.
+    if not owns(sub) then
+        end_sub(sub, 'stale')
+        return
+    end
     local forbidden = authorize(sub)
     if forbidden ~= nil then
         finish(sub, forbidden)
@@ -568,11 +618,19 @@ local function queue_turn(sub)
         wait_source(sub)
         return
     end
-    -- The TAKE yielded for its commit: the rights are checked again, with
-    -- no yield from here to the hand-over to libzmq. A delivery refused
-    -- now, or not sent, comes back after its visibility timeout.
+    -- The TAKE yielded for its commit: the subscription and its session
+    -- may be gone, and the rights are checked again, with no yield from
+    -- here to the hand-over to libzmq. A delivery not pushed for either
+    -- is given back at once; one not sent comes back after its
+    -- visibility timeout.
+    if not owns(sub) then
+        release_claim(reply.token)
+        end_sub(sub, 'stale')
+        return
+    end
     local forbidden = authorize(sub)
     if forbidden ~= nil then
+        release_claim(reply.token)
         finish(sub, forbidden)
         return
     end
@@ -999,7 +1057,7 @@ function M.stop()
 end
 
 ---What tests and benches read.
----@return {unconfirmed: integer, retry_later: integer, subscriptions: table[]}
+---@return {unconfirmed: integer, retry_later: integer, subscriptions: table[], sessions: table[]}
 function M.stats()
     local list = {}
     for _, sub in pairs(subs) do
@@ -1007,7 +1065,15 @@ function M.stats()
             window = sub.window, principal = sub.principal }
     end
     table.sort(list, function(a, b) return a.id < b.id end)
-    return { unconfirmed = total, retry_later = refused, subscriptions = list }
+    local sessions = {}
+    local c = current
+    if c ~= nil and not c.flow:is_closed() then
+        for _, info in ipairs(c.flow:sessions()) do
+            sessions[#sessions + 1] = { epoch = info.epoch, sent = info.sent }
+        end
+    end
+    return { unconfirmed = total, retry_later = refused, subscriptions = list,
+        sessions = sessions }
 end
 
 -- }}}

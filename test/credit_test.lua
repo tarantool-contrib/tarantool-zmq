@@ -203,6 +203,8 @@ g.test_slow_peer_does_not_stall_fast = function(cg)
     t.assert_equals(flow:inflight('slow'), 5)
     t.assert_equals(session_of(flow, 'slow').waiters, 1)
     t.assert_equals(flow:inflight('fast'), 0)
+    t.assert_equals(flow:session('slow'), session_of(flow, 'slow'))
+    t.assert_equals(flow:session('nobody'), nil)
     -- The slow one holds 5 messages, none more came.
     local held = 0
     while slow:recv(0) do held = held + 1 end

@@ -586,6 +586,7 @@ end
 | `flow:send(peer, data[, timeout])` | one DATA frame to the session of the routing id `peer`, waiting for a credit of that session: `true`, or `nil, err`: ENOTCONN (no session), ETIMEDOUT (no credit in time, or the HWM of that peer stayed full), ECONNRESET (the session ended meanwhile, `err.session_end` says why), EHOSTUNREACH (the peer is gone: its session ends). A cancelled fiber raises FiberIsCancelled |
 | `flow:recv([timeout])` | `peer, data` of the next DATA of a dealer, or `nil, err` (ETIMEDOUT; EPIPE once the flow is closed) |
 | `flow:inflight(peer)` | the DATA sent to the session and not done, as the peer last told; nil without a session |
+| `flow:session(peer)` | the session of `peer`, with the fields of `flow:sessions()` (its `epoch` tells it from one before of that routing id); nil without one |
 | `flow:sessions()` | an array of `{peer =, epoch =, window =, sent =, inflight =, credits =, waiters =}` |
 | `flow:close()`, `flow:is_closed()` | ends every session (the peers get a BYE), stops reading; the socket stays open |
 | `zmq.credit.dealer(dealer[, opts])` | a `zmq.credit.Inbox` on a DEALER socket connected to one ROUTER of a flow, which it reads from then on; `nil, err` when its monitor cannot be made. `opts`: `window` (100 by default), `batch` (`window / 10` by default; more than `window` raises), `interval` (seconds between resends, 1 by default, a third of the server's lease at most) |

@@ -896,6 +896,20 @@ function Flow:inflight(peer)
     return s.sent - (s.limit - s.window)
 end
 
+---The session of `peer` as flow:sessions() gives each, nil when it has
+---none: its `epoch` tells a session of that routing id from the one
+---before.
+---@param peer string
+---@return zmq.credit.SessionInfo?
+function Flow:session(peer)
+    local state = router_state(self, 'flow:session(peer)')
+    local s = state.sessions[peer]
+    if s == nil then
+        return nil
+    end
+    return session_info(s)
+end
+
 ---The sessions there are.
 ---@return zmq.credit.SessionInfo[]
 function Flow:sessions()

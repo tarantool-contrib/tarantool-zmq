@@ -121,8 +121,19 @@ of the subscription: the refusal that ended it.
   under its name), ends the subscription at its next push with an END of
   `FORBIDDEN` or `UNAUTHENTICATED`, itself pushed the same way. A queue delivery is checked twice: TAKE checks as the
   request does, and the check is made again after its commit, which
-  yields; a delivery refused at the second check comes back after its
-  visibility timeout.
+  yields; a delivery refused at the second check is given back at once
+  (below).
+* **A push goes only to the session it was asked for.** Right before each
+  hand-over, after anything that yields, the subscription checks that it
+  has not ended (an UNSUBSCRIBE), that it is still the subscription of its
+  routing id, and that the session of that routing id is still the one of
+  its epoch (`flow:session(peer)`): `flow:send()` picks a session by the
+  routing id alone, and a new HELLO of that id replaces the session. If
+  not, it pushes nothing, so the new session is neither sent the message
+  nor debited a credit, and a queue delivery it claimed is given back at
+  once: ready again, in a transaction of its own, with the attempt it
+  never delivered taken back, as long as its token is still the delivery
+  and its deadline has not passed (past it, expiry releases it).
 * **At least once, as before.** A stream subscription starts at the
   group's cursor and pushes in offset order, skipping the offsets the group
   has acknowledged above it; the consumer COMMITs as with FETCH, and what it

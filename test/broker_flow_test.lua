@@ -227,6 +227,7 @@ g.after_each(function(cg)
             rawset(sock, 'send_multipart', nil)
         end
         rawset(_G --[[@as table]], 'flow_fail', nil)
+        rawset(_G --[[@as table]], 'flow_hold', false)
         broker.apply(bcfg)
         queue.apply(qcfg)
     end, { BROKER_CFG, QUEUE_CFG })
@@ -636,6 +637,99 @@ g.test_subscribe_requests = function(cg)
     _, err = c:request('CONSUME', unique('q'), big:status().epoch)
     t.assert_covers(err, { code = 'BAD_REQUEST' })
     big:close()
+end
+
+---Hold every TAKE that claims a message at its before_commit on the
+---server, while `_G.flow_hold` is set; `_G.flow_held` counts them.
+---@param cg table
+local function hold_takes(cg)
+    cg.server:exec(function()
+        rawset(_G --[[@as table]], 'flow_hold', true)
+        rawset(_G --[[@as table]], 'flow_held', 0)
+        require('queue').test_hooks.before_commit = function(op, reply)
+            if op == 'TAKE' and reply.msg_id ~= nil and rawget(_G --[[@as table]], 'flow_hold') then
+                rawset(_G --[[@as table]], 'flow_held', rawget(_G --[[@as table]], 'flow_held') + 1)
+                while rawget(_G --[[@as table]], 'flow_hold') do
+                    package.loaded.fiber.sleep(0.01)
+                end
+            end
+        end
+    end)
+end
+
+---@param cg table
+local function release_takes(cg)
+    cg.server:exec(function() rawset(_G --[[@as table]], 'flow_hold', false) end)
+end
+
+---Wait until a TAKE is held.
+---@param cg table
+local function wait_held(cg)
+    t.helpers.retrying({ timeout = 5 }, function()
+        t.assert_equals(cg.server:exec(function()
+            return rawget(_G --[[@as table]], 'flow_held')
+        end), 1)
+    end)
+end
+
+---The state and attempt of the message `msg_id` of the queue.
+---@param cg table
+---@param msg_id integer
+---@return {state: string, attempt: integer}
+local function queue_row(cg, msg_id)
+    return cg.server:exec(function(id)
+        local row = box.space.broker_queue:get(id)
+        return { state = row.state, attempt = row.attempt }
+    end, { msg_id })
+end
+
+-- UNSUBSCRIBE while the TAKE of a push waits for its commit: nothing is
+-- pushed, and the message is ready again at once, not after its
+-- visibility timeout.
+g.test_unsubscribe_during_take = function(cg)
+    local q = unique('q')
+    local c = new_client(cg)
+    local inbox, epoch = session(cg, 10)
+    assert(c:request('CONSUME', q, epoch))
+    hold_takes(cg)
+    local msg_id = assert(c:request('PUT', q, unique('p'), 1, 'stale')).msg_id
+    wait_held(cg)
+    assert(c:request('UNSUBSCRIBE', epoch))
+    release_takes(cg)
+    t.assert_equals(inbox:recv(0.5), nil, 'pushed after UNSUBSCRIBE')
+    t.assert_equals(queue_row(cg, msg_id), { state = 'ready', attempt = 0 })
+    inbox:close()
+end
+
+-- The session of a subscription replaced (a new HELLO of its routing id)
+-- while its TAKE waits for its commit: the new session gets neither the
+-- message nor a debit of its credits, and the message is ready again.
+g.test_session_replaced_during_take = function(cg)
+    local q = unique('q')
+    local c = new_client(cg)
+    local inbox, epoch = session(cg, 10)
+    local sock = inbox.socket
+    assert(c:request('CONSUME', q, epoch))
+    hold_takes(cg)
+    local msg_id = assert(c:request('PUT', q, unique('p'), 1, 'stale')).msg_id
+    wait_held(cg)
+    inbox:close()
+    local again = assert(zmq.credit.dealer(sock, { window = 10 }))
+    t.helpers.retrying({ timeout = 5 }, function() t.assert(again:status().acked) end)
+    local new_epoch = again:status().epoch
+    t.assert_not_equals(new_epoch, epoch)
+    release_takes(cg)
+    t.assert_equals(again:recv(0.5), nil, 'the new session got the stale push')
+    local sessions = cg.server:exec(function() return require('flow').stats().sessions end)
+    local found
+    for _, s in ipairs(sessions) do
+        if s.epoch == new_epoch then
+            found = s
+        end
+    end
+    t.assert_covers(found, { sent = 0 })
+    t.assert_equals(queue_row(cg, msg_id), { state = 'ready', attempt = 0 })
+    again:close()
 end
 
 -- The fibers survive a reopen of the flow socket: the consumer's session
