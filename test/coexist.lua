@@ -60,29 +60,62 @@ function M.libs(global)
     return libs
 end
 
+-- The names of the errno values, as `EINTR (4)`, for the messages. The
+-- module of Tarantool keeps them in the __index of its metatable.
+local ERRNO_NAMES = {}
+local mt = getmetatable(errno)
+for _, names in ipairs({ errno, type(mt) == 'table' and mt.__index or {} }) do
+    for name, value in pairs(names) do
+        if type(value) == 'number' and name:match('^E%u') and
+                (ERRNO_NAMES[value] == nil or name < ERRNO_NAMES[value]) then
+            ERRNO_NAMES[value] = name
+        end
+    end
+end
+
+local function errno_str(e)
+    return ('errno %s (%d)'):format(ERRNO_NAMES[e] or '?', e)
+end
+
+-- A call of the system libzmq, restarted while a signal interrupts it
+-- (EINTR): zmq_ctx_term(3) and zmq_recv(3) say to restart it, and
+-- zmq_bind, zmq_connect and zmq_send fail the same way when a signal
+-- stops the processing of the commands that each starts with. Returns
+-- the result of the last call and its errno.
+local function restart(f, ...)
+    local rc = f(...)
+    local e = ffi.errno()
+    while rc < 0 and e == errno.EINTR do
+        rc = f(...)
+        e = ffi.errno()
+    end
+    return rc, e
+end
+
 -- The system libzmq: a message over an inproc PAIR of a context of its own.
 local function system_inproc(Z)
     local ctx = Z.zmq_ctx_new()
     assert(ctx ~= nil, 'zmq_ctx_new of the system libzmq')
     local a, b = Z.zmq_socket(ctx, 0), Z.zmq_socket(ctx, 0) -- ZMQ_PAIR
-    assert(Z.zmq_bind(a, 'inproc://coexist') == 0)
-    assert(Z.zmq_connect(b, 'inproc://coexist') == 0)
-    assert(Z.zmq_send(b, 'theirs', 6, 0) == 6)
+    local rc, e = restart(Z.zmq_bind, a, 'inproc://coexist')
+    assert(rc == 0, 'zmq_bind of the system libzmq: ' .. errno_str(e))
+    rc, e = restart(Z.zmq_connect, b, 'inproc://coexist')
+    assert(rc == 0, 'zmq_connect of the system libzmq: ' .. errno_str(e))
+    rc, e = restart(Z.zmq_send, b, 'theirs', 6, 0)
+    assert(rc == 6, 'zmq_send of the system libzmq: ' .. errno_str(e))
     local buf = ffi.new('char[16]')
-    local n = Z.zmq_recv(a, buf, 16, 0)
+    local n
+    n, e = restart(Z.zmq_recv, a, buf, 16, 0)
+    assert(n >= 0, 'zmq_recv of the system libzmq: ' .. errno_str(e))
     assert(n == 6 and ffi.string(buf, n) == 'theirs', 'inproc of the system libzmq')
     local zero = ffi.new('int[1]', 0)
     Z.zmq_setsockopt(a, 17, zero, 4) -- ZMQ_LINGER
     Z.zmq_setsockopt(b, 17, zero, 4)
     Z.zmq_close(a)
     Z.zmq_close(b)
-    -- EINTR: a signal stopped the wait for the I/O thread, which
-    -- zmq_ctx_term(3) says to restart.
-    local rc = Z.zmq_ctx_term(ctx)
-    while rc ~= 0 and ffi.errno() == errno.EINTR do
-        rc = Z.zmq_ctx_term(ctx)
-    end
-    assert(rc == 0, ('zmq_ctx_term of the system libzmq: errno %d'):format(ffi.errno()))
+    -- EINTR: a signal stopped the wait for the I/O thread.
+    rc, e = restart(Z.zmq_ctx_term, ctx)
+    assert(rc == 0, 'zmq_ctx_term of the system libzmq: ' .. errno_str(e))
 end
 
 -- The system libsodium: a key pair.

@@ -135,7 +135,12 @@ g.test_sockets_in_thread = function(cg)
         ]])
         t.assert_equals(r.reply, 're: ping')
         t.assert(r.timeout)
-        t.assert_almost_equals(r.waited, 0.1, 0.09)
+        -- recv(0.1) waits for its timeout rather than returning at once.
+        -- The upper bound is loose on purpose: a timer overshoots on a
+        -- loaded machine, by up to 0.15 s on the shared macOS runners of
+        -- CI, so it only checks that the wait ends well before 1 s.
+        t.assert_ge(r.waited, 0.01)
+        t.assert_lt(r.waited, 0.9)
         t.assert_equals(r.polled, 1)
         t.assert_equals(r.late, 'late')
         t.assert_equals(r.term, true)
