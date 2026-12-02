@@ -1487,6 +1487,37 @@ g.test_in_place_failed_removal_is_in_status = function(cg)
     t.assert_equals(jobs_state(cg), { 'open', { tcp(cg.ports.a) }, {}, '', true })
 end
 
+g.test_bind_to_connect_on_the_same_address = function(cg)
+    reload_ok(cg, jobs_cfg(cg, { bind = 'tcp://127.0.0.1:*' }))
+    local ep = cg.cluster.p:exec(function()
+        return require('zmq.role').status().jobs.bind[1]
+    end)
+    -- libzmq's unbind of the address would end the new connect too.
+    reload_ok(cg, jobs_cfg(cg, { connect = ep }))
+    local push
+    t.helpers.retrying({ timeout = 5 }, function()
+        push = assert(cg.ctx:socket('push', { bind = ep }))
+    end)
+    t.assert(push:send('job', 5))
+    t.assert_equals(cg.cluster.p:exec(function()
+        local role = require('zmq.role')
+        return { assert(role.socket('jobs')):recv(5), role.status().jobs.connect }
+    end), { 'job', { ep } })
+end
+
+g.test_connect_to_bind_on_the_same_address = function(cg)
+    reload_ok(cg, jobs_cfg(cg, { connect = tcp(cg.ports.c) }))
+    -- libzmq's disconnect of the address would end the new bind too.
+    reload_ok(cg, jobs_cfg(cg, { bind = tcp(cg.ports.c) }))
+    t.assert(listens(cg.ports.c))
+    local push = assert(cg.ctx:socket('push', { connect = tcp(cg.ports.c) }))
+    t.assert(push:send('job', 5))
+    t.assert_equals(cg.cluster.p:exec(function()
+        local role = require('zmq.role')
+        return { assert(role.socket('jobs')):recv(5), role.status().jobs.bind }
+    end), { 'job', { tcp(cg.ports.c) } })
+end
+
 -- What libzmq of the module (4.3.5) does with endpoints bound twice: a
 -- path a listener has can be bound again, by another socket or by the same
 -- one, and the close of the old listener leaves the file of the new one.

@@ -1751,15 +1751,45 @@ local function needs_reopen(old, new)
         not same(old.options, new.options)
 end
 
+---Whether going from what the socket has to `spec` removes an address in
+---one direction and adds it in the other (a bind becomes a connect, or a
+---connect a bind): the same tcp port, inproc name or ipc file, the old
+---bind as bound. libzmq 4.3.5 unbinds and disconnects an address by what
+---it resolves to, ending every endpoint of the socket on it: the new one
+---too (see README, Reload).
+---@param e zmq.role.Entry
+---@param spec zmq.role.SocketSpec
+---@return boolean
+local function crosses(e, spec)
+    local _, unbound = list_diff(e.spec.bind, spec.bind)
+    local connected, disconnected = list_diff(e.spec.connect, spec.connect)
+    local bound = list_diff(e.spec.bind, spec.bind)
+    for _, old in ipairs(unbound) do
+        for _, ep in ipairs(connected) do
+            if overlaps(ep, e.bound[old] or old) then
+                return true
+            end
+        end
+    end
+    for _, old in ipairs(disconnected) do
+        for _, ep in ipairs(bound) do
+            if overlaps(ep, old) then
+                return true
+            end
+        end
+    end
+    return false
+end
+
 ---Reopen the socket with `spec`: the new one first, unless their binds
----overlap; then the old one is closed first and reopened if the new one
----fails.
+---overlap or an address changes direction (crosses()); then the old one is
+---closed first and reopened if the new one fails.
 ---@param e zmq.role.Entry
 ---@param spec zmq.role.SocketSpec
 ---@return boolean|nil ok
 ---@return string? err
 local function reopen(e, spec)
-    local overlap = false
+    local overlap = crosses(e, spec)
     for _, a in ipairs(spec.bind) do
         for _, b in ipairs(e.spec.bind) do
             if overlaps(a, e.bound[b] or b) then
@@ -1810,7 +1840,9 @@ local function update_entry(e, spec)
         e.spec = spec
         return ensure(e, false)
     end
-    if needs_reopen(e.spec, spec) then
+    -- An address that changes direction cannot change in place: removing
+    -- the old endpoint would end the new one (crosses()).
+    if needs_reopen(e.spec, spec) or crosses(e, spec) then
         return reopen(e, spec)
     end
     local cur = e.spec

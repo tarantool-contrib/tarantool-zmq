@@ -542,7 +542,7 @@ difference:
 
 | What changes | What the role does |
 |---|---|
-| `type`, `options` (but `linger`), `codec` | reopens the socket |
+| `type`, `options` (but `linger`), `codec`; an address that goes from `bind` to `connect` or back | reopens the socket |
 | `bind`, `connect`, `subscribe` | binds, connects, subscribes the new ones on the open socket; only once all of them are in, unbinds, disconnects, unsubscribes the old ones |
 | `linger` (of the socket or of the context) | sets it on the open socket; that of the context also becomes the linger of the new sockets of `role.context()` (in every thread, for a named one) |
 | `when` | opens or closes the socket |
@@ -561,7 +561,11 @@ After an in-place change, whatever failed, the state follows what is in
 effect: a socket with no endpoint left is closed and failed (the health
 check fails); one whose endpoints or subscriptions differ from the config
 stays open, and `role.status()` gives it an `error` that names each
-difference, until a reload makes them match. So a reopen on the same ipc path has a short gap, as on tcp: libzmq
+difference, until a reload makes them match. An address that a reload
+moves from `bind` to `connect` or back (the same tcp port, inproc name or
+ipc file) reopens the socket, closing the old one first: libzmq 4.3.5
+unbinds and disconnects by the resolved address and would end the new
+endpoint with the old one. So a reopen on the same ipc path has a short gap, as on tcp: libzmq
 4.3.5 would bind the path again (it replaces the file), but the old
 listener could not get it back if the new socket failed. ipc paths are
 compared as files: the real path of the directory as written (against
