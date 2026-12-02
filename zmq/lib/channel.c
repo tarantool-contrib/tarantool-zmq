@@ -983,6 +983,26 @@ lchan_latest(lua_State *L)
 }
 
 /**
+ * chan_version(local) -> version: the version of the newest value of a
+ * latest channel, 0 before the first (and once released). Not the value:
+ * nothing is copied.
+ */
+int
+lchan_version(lua_State *L)
+{
+	struct zchan_local *l = check_local(L, 1);
+	struct zchan *ch = l->ch;
+	uint64_t version = 0;
+	if (ch != NULL) {
+		pthread_mutex_lock(&ch->lv_mutex);
+		version = ch->lv_version;
+		pthread_mutex_unlock(&ch->lv_mutex);
+	}
+	lua_pushnumber(L, (double)version);
+	return 1;
+}
+
+/**
  * chan_test_delay(name, seconds): the broker of the channel sleeps that
  * long before its next turn. Internal, for the tests of a broker behind.
  */

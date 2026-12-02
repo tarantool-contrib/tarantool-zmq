@@ -527,6 +527,9 @@ ZMQ_HIDDEN int
 lchan_latest(lua_State *L);
 
 ZMQ_HIDDEN int
+lchan_version(lua_State *L);
+
+ZMQ_HIDDEN int
 lchan_test_delay(lua_State *L);
 
 ZMQ_HIDDEN int

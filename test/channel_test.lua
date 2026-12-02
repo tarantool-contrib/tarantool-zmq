@@ -629,6 +629,38 @@ g.test_latest_get_sees_the_last_put = function(cg)
     end
 end
 
+-- Whether a drained latest channel has a value left to get here is told
+-- by its version, without copying the value out: opening another name
+-- (which looks at the drained channels of the state) does not allocate
+-- the unread values.
+g.test_latest_rest_not_copied = function(cg)
+    local chans = {}
+    for i = 1, 4 do
+        local name = new_name(cg, 'latest-rest' .. i)
+        local ch = assert(zmq.channel(name, { mode = 'latest', codec = 'raw' }))
+        assert(ch:put('first'))
+        t.assert_equals(ch:get(1), 'first')
+        assert(ch:put(string.rep(tostring(i), 1024 * 1024)))
+        ch:close()
+        assert_freed(name)
+        chans[i] = ch
+    end
+    collectgarbage()
+    collectgarbage('stop')
+    local before = collectgarbage('count')
+    for i = 1, 3 do
+        assert(zmq.channel(new_name(cg, 'unrelated' .. i)))
+    end
+    local grown = collectgarbage('count') - before
+    collectgarbage('restart')
+    t.assert_lt(grown, 512, 'opening grew the Lua heap by ' .. grown .. ' KiB')
+    -- The values are still there to get.
+    for i, ch in ipairs(chans) do
+        t.assert_equals(ch:get(1), string.rep(tostring(i), 1024 * 1024))
+        t.assert_equals(code_of(ch:get(0)), errno.EPIPE)
+    end
+end
+
 g.test_subscribe = function(cg)
     local q = assert(zmq.channel(new_name(cg, 'sub-queue')))
     t.assert_equals(q:subscribe(0), true)

@@ -254,8 +254,9 @@ end
 ---@return boolean
 local function has_rest(att)
     if att.latest then
-        -- A value this state has not got, if it gets at all.
-        return att.rsock ~= nil and lib.chan_latest(att.ud, att.seen) ~= nil
+        -- A value this state has not got, if it gets at all; by its
+        -- version: the value itself may be big to copy out.
+        return att.rsock ~= nil and lib.chan_version(att.ud) > att.seen
     end
     if att.phead <= att.ptail then
         return true
