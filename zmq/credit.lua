@@ -733,6 +733,12 @@ local function send_data(state, s, frame, deadline)
         if s.ended ~= nil then
             return nil, ended_error(s)
         end
+        -- A cancelled fiber hands nothing over: the credit goes back.
+        local alive, e = pcall(fiber.testcancel)
+        if not alive then
+            release(s)
+            error(e, 0)
+        end
         if sock:is_closed() then
             release(s)
             return nil, credit_error(errno.ENOTSOCK, 'zmq.credit: the socket is closed')
@@ -753,10 +759,10 @@ local function send_data(state, s, frame, deadline)
             release(s)
             return nil, err
         end
-        local slept, e = pcall(fiber.sleep, math.min(backoff, left))
+        local slept, serr = pcall(fiber.sleep, math.min(backoff, left))
         if not slept then
             release(s)
-            error(e, 0)
+            error(serr, 0)
         end
         backoff = math.min(backoff * 2, BACKOFF_MAX)
     end
@@ -788,6 +794,8 @@ function Flow:send(peer, data, timeout)
     if state.closed then
         error('zmq: credit flow is closed', 2)
     end
+    -- Before a credit is taken, whatever there are.
+    fiber.testcancel()
     local s = state.sessions[peer]
     if s == nil then
         return nil, credit_error(ENOTCONN, 'zmq.credit: no session of the peer')

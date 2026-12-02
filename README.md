@@ -620,8 +620,12 @@ many DATA of the session it may have sent in all, `done() + window`, after
 every `batch` of `done()` and on its timer, so a CREDIT that is lost or
 repeated is harmless; `batch` at most `window` keeps the two sides from
 waiting for each other. Senders of one session wait in turn (FIFO), each
-woken by a credit for it; a credit taken by a send that then times out, or
-whose fiber is cancelled, before the frame goes to libzmq is returned. A
+woken by a credit for it: FIFO is the order in which credits are granted,
+not the order on the wire (a sender that got its credit and waits for room
+in a full HWM can be overtaken by a later one). A fiber cancelled before
+its frame goes to libzmq sends nothing, also when a credit is there at
+once; a credit taken by a send that then times out, or is cancelled, is
+returned. A
 frame is handed over without waiting (`ZMQ_DONTWAIT`, atomic); while the
 HWM of that peer is full, it is tried again after 1 ms doubling to 50 ms
 until the deadline. A credit is the receiver's permission, not a slot in

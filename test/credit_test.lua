@@ -535,6 +535,24 @@ end
 
 -- The acknowledgements of a HELLO are lost for a while (a failed control
 -- send of the server): the session does not run out of credit for good.
+-- A fiber cancelled before send() sends nothing, though a credit is there.
+g.test_cancelled_fiber_does_not_send = function(cg)
+    local flow, ep = new_flow(cg)
+    local inbox = new_inbox(cg, flow, ep, 'c', { window = 2 })
+    local result ---@type any[]?
+    fiber.create(function()
+        pcall(fiber.self().cancel, fiber.self()) -- raises, the flag stays
+        result = { pcall(flow.send, flow, 'c', 'x', 1) }
+    end)
+    wait_for(function() return result ~= nil end, 'the send')
+    ---@cast result any[]
+    t.assert_equals(result[1], false)
+    t.assert_str_contains(tostring(result[2]), 'cancel')
+    t.assert_equals(inbox:recv(0.1), nil)
+    t.assert_equals(session_of(flow, 'c').credits, 2)
+    t.assert_equals(session_of(flow, 'c').sent, 0)
+end
+
 -- on_session_end that closes the flow, on a reset: the new session is not
 -- installed after it.
 g.test_callback_closes_flow = function(cg)
