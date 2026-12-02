@@ -30,6 +30,7 @@
 --                              and a late result dropped
 
 local fiber = require('fiber')
+local errno = require('errno')
 local log = require('log')
 local clock = require('clock') --[[@as {monotonic: fun(): number}]]
 local serve = require('zmq.serve')
@@ -44,6 +45,13 @@ local ZAP_VERSION = '1.0'
 
 local DEFAULT_WORKERS = 1
 local DEFAULT_TIMEOUT = 5
+
+local ETERM = 156384765 -- ZMQ_HAUSNUMERO + 53, not an errno of the system
+
+-- The failures of a receive that end the handler: its socket is closed,
+-- its context terminated, the fiber cancelled.
+---@type table<integer, true>
+local ENDS = { [errno.ENOTSOCK] = true, [ETERM] = true, [errno.ECANCELED] = true }
 
 -- The longest metadata a reply carries, encoded, bytes.
 local METADATA_MAX = 64 * 1024
@@ -168,11 +176,14 @@ end
 ---A ZAP handler of a context: zmq.auth.zap().
 ---@class zmq.Zap
 ---@field package socket zmq.Socket the ROUTER bound to inproc://zeromq.zap.01
----@field package server zmq.Server
+---@field package timeout number
 ---@field package denied boolean
 ---@field package epoch integer the deny() calls so far
----@field package stopped boolean
----@field package running table<table, true> the requests whose handler runs
+---@field package stopped boolean stop() was called
+---@field package closed boolean the receiver ended: the socket is gone
+---@field package queue zmq.ZapJob[] the requests that wait for a worker
+---@field package ready zmq.Cond the workers wait on it for a request
+---@field package running table<zmq.ZapCall, true> the calls a worker waits for
 local Zap = {}
 
 local zap_mt = {
@@ -269,41 +280,84 @@ local function reply_of(req, id, ok, a, b)
         type(ok)), 0)
 end
 
----Run the handler for `req` in a fiber of its own, up to the timeout: the
----reply frames.
+---A request received, waiting for a worker or handled by one.
+---@class zmq.ZapJob
+---@field envelope string[] the frames up to and including the delimiter
+---@field id string the request id
+---@field req zmq.ZapRequest
+---@field deadline number clock.monotonic() by which the reply is due
+
+---A run of the handler for one request.
+---@class zmq.ZapCall
+---@field done boolean
+---@field res? table the results of pcall(handler, req)
+---@field finished? number clock.monotonic() when the handler returned
+---@field fiber? table
+---@field cond zmq.Cond
+
+---Send a reply after its envelope; a reply that cannot go is logged.
+---@param self zmq.Zap
+---@param envelope string[]
+---@param frames string[]
+local function send(self, envelope, frames)
+    local sock = self.socket
+    if sock:is_closed() then
+        return
+    end
+    local parts = {}
+    for i, frame in ipairs(envelope) do
+        parts[i] = frame
+    end
+    for _, frame in ipairs(frames) do
+        parts[#parts + 1] = frame
+    end
+    -- A ROUTER drops what it cannot route: the send does not wait.
+    local ok, err = sock:send_multipart(parts, 0)
+    if not ok and not ENDS[(err --[[@as zmq.Error]]).code] then
+        log.error('zmq.auth: a reply not sent: %s', tostring(err))
+    end
+end
+
+---Run the handler for a job in a fiber of its own, until the job's
+---deadline: the reply frames. A result that comes after the deadline is a
+---timeout as one that does not come, also when the handler never yielded.
 ---@param self zmq.Zap
 ---@param handler zmq.ZapHandler
----@param timeout number
----@param req zmq.ZapRequest
----@param id string
+---@param job zmq.ZapJob
 ---@return string[]
-local function run(self, handler, timeout, req, id)
+local function run(self, handler, job)
+    local req, id, deadline = job.req, job.id, job.deadline
+    if clock.monotonic() >= deadline then
+        log.error('zmq.auth: a request waited for a worker longer than %s s: %s',
+            self.timeout, describe(req))
+        return reply(id, '500')
+    end
     local epoch = self.epoch
-    local cond = serve.cond()
-    local call = { done = false } ---@type {done: boolean, ok?: boolean, res?: table, fiber?: table}
+    local call = { done = false, cond = serve.cond() } ---@type zmq.ZapCall
     local f = fiber.new(function()
-        call.res = { pcall(handler, req) }
+        local res = { pcall(handler, req) }
+        call.finished = clock.monotonic()
+        call.res = res
         call.done = true
-        cond:signal()
+        call.cond:signal()
     end)
-    f:name('zmq.auth.zap', { truncate = true })
+    f:name('zmq.auth.handler', { truncate = true })
     call.fiber = f
     self.running[call] = true
-    local deadline = clock.monotonic() + timeout
     while not call.done and not self.stopped do
         local left = deadline - clock.monotonic()
         if left <= 0 then
             break
         end
-        cond:wait(left)
+        call.cond:wait(left)
     end
     self.running[call] = nil
-    if not call.done then
+    if not call.done or call.finished > deadline then
         if f:status() ~= 'dead' then
             f:cancel()
         end
         if not self.stopped then
-            log.error('zmq.auth: the handler took longer than %s s: %s', timeout,
+            log.error('zmq.auth: the handler took longer than %s s: %s', self.timeout,
                 describe(req))
         end
         return reply(id, '500')
@@ -327,15 +381,108 @@ local function run(self, handler, timeout, req, id)
     return frames
 end
 
+---Whether the handler is done: stopped, or its socket gone.
+---@param self zmq.Zap
+---@return boolean
+local function ended(self)
+    return self.stopped or self.closed
+end
+
+---The fiber that receives the requests: each gets its deadline when it is
+---received and waits in the queue for a worker; a request answered without
+---the handler is answered here.
+---@param self zmq.Zap
+---@param domain? string
+local function receiver(self, domain)
+    local sock = self.socket
+    while not ended(self) do
+        local parts, err = sock:recv_multipart()
+        if parts == nil then
+            ---@cast err zmq.Error
+            if ENDS[err.code] then
+                break
+            end
+            log.error('zmq.auth: %s', tostring(err))
+            -- Not fiber.yield(): a failure that repeats would keep the
+            -- event loop from running.
+            fiber.sleep(0.01)
+        else
+            ---@cast parts string[]
+            local now = clock.monotonic()
+            -- The envelope: up to the empty delimiter, or the routing id.
+            local n = 1
+            for i = 1, #parts do
+                if parts[i] == '' then
+                    n = i
+                    break
+                end
+            end
+            local envelope, body = {}, {}
+            for i = 1, n do
+                envelope[i] = parts[i]
+            end
+            for i = n + 1, #parts do
+                body[i - n] = parts[i]
+            end
+            local id = body[2]
+            if id == nil then
+                log.error('zmq.auth: a ZAP request of %d frames dropped', #body)
+            else
+                local req, perr = parse(body)
+                if req == nil then
+                    log.error('zmq.auth: a ZAP request refused: %s', perr)
+                    send(self, envelope, reply(id, '400'))
+                elseif self.denied or (domain ~= nil and req.domain ~= domain) then
+                    send(self, envelope, reply(id, '400'))
+                else
+                    local queue = self.queue
+                    queue[#queue + 1] = {
+                        envelope = envelope, id = id, req = req,
+                        deadline = now + self.timeout,
+                    }
+                    self.ready:signal()
+                end
+            end
+        end
+    end
+    self.closed = true
+    self.ready:broadcast()
+end
+
+---A worker: handle the requests of the queue, one at a time.
+---@param self zmq.Zap
+---@param handler zmq.ZapHandler
+local function worker(self, handler)
+    local queue = self.queue
+    while true do
+        while #queue == 0 and not ended(self) do
+            if not pcall(self.ready.wait, self.ready) then
+                return -- cancelled
+            end
+        end
+        if ended(self) then
+            return
+        end
+        local job = table.remove(queue, 1) --[[@as zmq.ZapJob]]
+        local ok, frames = pcall(run, self, handler, job)
+        if not ok then
+            log.error('zmq.auth: %s', tostring(frames))
+            frames = reply(job.id, '500')
+        end
+        send(self, job.envelope, frames --[[@as string[] ]])
+    end
+end
+
 -- }}}
 
 local ZAP_USAGE = 'zmq.auth.zap(handler[, {context = , workers = , timeout = , domain = }])'
 
 ---Serve ZAP for a context: bind a ROUTER to inproc://zeromq.zap.01 of it
 ---and answer each request by `handler`, run in up to `workers` fibers at
----once, `timeout` seconds each. Returns once bound: the sockets bound or
----connected after it are authenticated by it. Raises if the context has a
----ZAP handler already (EADDRINUSE), of this thread or of another one.
+---once, by `timeout` seconds from when the request is received. Returns
+---once bound: the sockets bound or connected after it are authenticated by
+---it. Raises if the context has a ZAP handler already (EADDRINUSE), of
+---this thread or of another one.
 ---@param handler zmq.ZapHandler
 ---@param opts? zmq.ZapOpts
 ---@return zmq.Zap
@@ -367,8 +514,8 @@ function M.zap(handler, opts)
         usage_error(2, 'Usage: %s: workers must be an integer >= 1', ZAP_USAGE)
     end
     local timeout = opts.timeout or DEFAULT_TIMEOUT
-    if type(timeout) ~= 'number' or not (timeout > 0) then
-        usage_error(2, 'Usage: %s: timeout must be a number > 0', ZAP_USAGE)
+    if type(timeout) ~= 'number' or not (timeout > 0) or timeout == math.huge then
+        usage_error(2, 'Usage: %s: timeout must be a finite number > 0', ZAP_USAGE)
     end
     local domain = opts.domain
     if domain ~= nil and type(domain) ~= 'string' then
@@ -387,47 +534,19 @@ function M.zap(handler, opts)
 
     local self = setmetatable({
         socket = sock,
+        timeout = timeout,
         denied = false,
         epoch = 0,
         stopped = false,
+        closed = false,
+        queue = {},
+        ready = serve.cond(),
         running = {},
     }, zap_mt) --[[@as zmq.Zap]]
-
-    ---@param body string[]
-    ---@return string[]?
-    local function handle(body)
-        local id = body[2]
-        if id == nil then
-            log.error('zmq.auth: a ZAP request of %d frames dropped', #body)
-            return nil
-        end
-        local req, perr = parse(body)
-        if req == nil then
-            log.error('zmq.auth: a ZAP request refused: %s', perr)
-            return reply(id, '400')
-        end
-        if self.denied then
-            return reply(id, '400')
-        end
-        if domain ~= nil and req.domain ~= domain then
-            return reply(id, '400')
-        end
-        return run(self, handler, timeout, req, id)
+    fiber.new(receiver, self, domain):name('zmq.auth.zap', { truncate = true })
+    for _ = 1, workers do
+        fiber.new(worker, self, handler):name('zmq.auth.zap', { truncate = true })
     end
-
-    self.server = sock:serve(handle, {
-        workers = workers,
-        multipart = true,
-        -- Only what handle() does not catch comes here, a failed send
-        -- among them: never the request, which holds credentials.
-        on_error = function(e, body)
-            log.error('zmq.auth: %s', tostring(e))
-            if type(body) == 'table' and body[2] ~= nil then
-                return reply(body[2], '500')
-            end
-            return nil
-        end,
-    })
     return self
 end
 
@@ -471,18 +590,23 @@ function Zap:stop()
         return true
     end
     self.stopped = true
-    self.server:stop()
     local sock = self.socket
     if not sock:is_closed() then
         -- The unbind is at once: a new zap() may bind right after.
         sock:unbind(ZAP_ENDPOINT)
         sock:close(0)
     end
+    local queue = self.queue
+    for i = #queue, 1, -1 do
+        queue[i] = nil
+    end
+    self.ready:broadcast()
     for call in pairs(self.running) do
         local f = call.fiber
         if f ~= nil and f:status() ~= 'dead' then
             f:cancel()
         end
+        call.cond:signal()
     end
     return true
 end
@@ -492,7 +616,7 @@ end
 ---@return boolean
 function Zap:is_running()
     check_zap(self, 'zap:is_running()')
-    return not self.stopped and self.server:is_running()
+    return not ended(self) and not self.socket:is_closed()
 end
 
 M.ENDPOINT = ZAP_ENDPOINT

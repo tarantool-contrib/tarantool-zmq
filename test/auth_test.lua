@@ -445,6 +445,47 @@ g.test_timeout = function(cg)
     t.assert_str_contains(table.concat(lines, '\n'), 'took longer than 0.2 s')
 end
 
+-- A result that comes after the deadline is a timeout, also when the
+-- handler never yielded, so the worker could not see the deadline pass.
+g.test_timeout_of_cpu_bound_handler = function(cg)
+    start(cg, function()
+        local t0 = clock.monotonic()
+        while clock.monotonic() - t0 < 0.03 do end -- no yield
+        return true, 'late'
+    end, { timeout = 0.005 })
+    local ask = asker(cg.ctx)
+    local lines = errors_logged(function()
+        t.assert_equals(ask({ '1.0', '1', 'd', '', '', 'NULL' }),
+            { '1.0', '1', '500', 'Internal error', '', '' })
+    end)
+    t.assert_str_contains(table.concat(lines, '\n'), 'took longer than 0.005 s')
+end
+
+-- The deadline runs from when the request is received, also while it
+-- waits for a worker: one that waited past it gets 500 without the handler.
+g.test_timeout_in_queue = function(cg)
+    local calls = 0
+    start(cg, function()
+        calls = calls + 1
+        local t0 = clock.monotonic()
+        while clock.monotonic() - t0 < 0.3 do end -- no yield
+        return true, 'u'
+    end, { timeout = 0.2 })
+    local d = assert(cg.ctx:socket('dealer', { connect = zmq.auth.ENDPOINT, linger = 0 }))
+    -- Both wait in the queue before the first is handled.
+    assert(d:send_multipart({ '', '1.0', '1', 'd', '', '', 'NULL' }, 1))
+    assert(d:send_multipart({ '', '1.0', '2', 'd', '', '', 'NULL' }, 1))
+    local codes = {}
+    errors_logged(function()
+        for _ = 1, 2 do
+            local r = assert(d:recv_multipart(2))
+            codes[r[3]] = r[4]
+        end
+    end)
+    t.assert_equals(codes, { ['1'] = '500', ['2'] = '500' })
+    t.assert_equals(calls, 1)
+end
+
 -- A handler that yields holds up only its own handshake.
 g.test_slow_handler_does_not_serialise = function(cg)
     start(cg, function(req)
@@ -622,8 +663,10 @@ g.test_usage = function(cg)
         function() zmq.auth.zap(plain_handler(), { context = 1 }) end)
     t.assert_error_msg_contains('workers must be an integer',
         function() zmq.auth.zap(plain_handler(), { context = cg.ctx, workers = 0 }) end)
-    t.assert_error_msg_contains('timeout must be a number',
-        function() zmq.auth.zap(plain_handler(), { context = cg.ctx, timeout = 0 }) end)
+    for _, bad in ipairs({ 0, -1, math.huge, 0 / 0, '1' }) do
+        t.assert_error_msg_contains('timeout must be a finite number > 0',
+            zmq.auth.zap, plain_handler(), { context = cg.ctx, timeout = bad })
+    end
     t.assert_error_msg_contains('domain must be a string',
         function() zmq.auth.zap(plain_handler(), { context = cg.ctx, domain = 1 }) end)
     local z = start(cg, plain_handler())

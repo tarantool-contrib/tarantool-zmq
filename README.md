@@ -436,7 +436,8 @@ local data, meta = pull:recv({ meta = { 'X-Tenant' } })
 ```
 
 `opts`: `context` (the default context if not given), `workers` (the
-requests handled at once, 1 by default), `timeout` (seconds a request has,
+requests handled at once, 1 by default), `timeout` (seconds a request has
+from when it is received, waiting for a worker included: a finite number,
 5 by default), `domain` (serve this ZAP domain only: requests of other
 domains get 400 without the handler, an empty domain among them). It
 returns once the bind succeeded. A context has one handler at most: a
@@ -460,7 +461,7 @@ What it returns:
 | `false[, reason]` | 400: refused. A `reason` goes into the status text as printable ASCII (`?` for any other byte), at most 255 bytes; libzmq does not pass it to the client |
 | `nil[, reason]` | 300: a temporary failure (a backend is unavailable); PLAIN and CURVE disconnect the client without an ERROR command, and it reconnects |
 | an error, anything else | 500: refused, logged with the mechanism, domain and address only, never the credentials |
-| nothing within `timeout` | 500, logged; the handler fiber is cancelled and a late result is dropped. It is a fiber timeout: CPU-bound Lua is not interrupted |
+| nothing within `timeout` | 500, logged; the handler fiber is cancelled and a late result is dropped. CPU-bound Lua is not interrupted, but what it returns after the deadline is a timeout all the same; a request that waited for a worker past its deadline gets 500 without the handler |
 
 A request of another version than 1.0, or a malformed one, gets 400 and is
 logged. The connection gets `user_id` and the metadata as properties of its
