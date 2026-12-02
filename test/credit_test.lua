@@ -566,6 +566,21 @@ end
 
 -- A CREDIT past what the server sent plus the window breaks the protocol:
 -- the session ends.
+-- An inbox closed before it saw the acknowledgement of its HELLO still
+-- ends its session on the server: no lease would.
+g.test_close_before_ack_ends_session = function(cg)
+    local flow, ep = new_flow(cg, { max_sessions = 1 }) ---@type zmq.credit.Flow, string
+    local inproc = helper.inproc('credit')
+    assert(flow.socket:bind(inproc))
+    local d = assert(cg.ctx:socket('dealer', { connect = inproc, routing_id = 'brief', linger = 0 }))
+    local inbox = assert(credit.dealer(d))
+    inbox:close() -- before its reader ran
+    t.assert_equals(inbox:status().acked, false)
+    fiber.sleep(0.2)
+    t.assert_equals(find_session(flow, 'brief'), nil)
+    new_inbox(cg, flow, ep, 'next')
+end
+
 g.test_credit_out_of_range_ends_session = function(cg)
     local flow, ep = new_flow(cg)
     local d = raw_dealer(cg, ep, 'liar')

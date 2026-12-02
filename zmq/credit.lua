@@ -1013,7 +1013,9 @@ local function close_dealer(state)
     if state.closed then
         return
     end
-    if state.epoch ~= nil and state.acked then
+    -- Acknowledged or not: the server may have the session already (its
+    -- HELLO went at creation). A BYE of a session it has not is dropped.
+    if state.epoch ~= nil then
         dealer_send(state, control(BYE, state.epoch, 'closed'))
     end
     state.closed = true

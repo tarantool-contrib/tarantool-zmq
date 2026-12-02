@@ -590,7 +590,7 @@ end
 | `msg:done()` | the message is finished; `batch` of them grant `batch` credits more. A second call raises |
 | `inbox:send(data[, timeout])` | a DATA frame to the server, which `flow:recv()` gets; credit plays no part in it |
 | `inbox:status()` | `{epoch =, acked =, window =, done =, limit =, connected =, bye =}`: `bye` is the reason of the last BYE of the server (`'max_sessions'`, ...) |
-| `inbox:close()`, `inbox:is_closed()` | ends the session (a BYE), the iterators end; the socket stays open |
+| `inbox:close()`, `inbox:is_closed()` | sends the server a BYE of its session, acknowledged or not, best effort (it is lost if it cannot be queued, or the connection goes); the iterators end; the socket stays open. Only `lease` guarantees that the server frees the session of a peer that is gone: set it when peers can vanish |
 
 **Sessions.** A reconnect is invisible to the application, and the peer may
 come back with the same routing id, so the server keeps its state per
