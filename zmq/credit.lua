@@ -212,6 +212,39 @@ local function check_socket(sock, stype, usage)
     end
 end
 
+-- How long a reader waits at a time for room in its queue, seconds: then
+-- it checks its socket.
+local STALL_TICK = 0.1
+
+---Whether a socket is closed, or its context terminated (ZMQ_EVENTS fails
+---with ETERM).
+---@param sock zmq.Socket
+---@return boolean
+local function socket_gone(sock)
+    return sock:is_closed() or not pcall(function() return sock.opts.events end)
+end
+
+---Put `item` into `channel`, waiting for room while the socket the item
+---came from is there: false when it is closed or terminated, or the
+---channel is closed. A reader that waits here does not wait on its
+---socket, so nothing else would tell it that the socket is gone.
+---@param channel any fiber.channel
+---@param item any
+---@param sock zmq.Socket
+---@param on_tick? fun() called on each turn of the wait
+---@return boolean
+local function put_watching(channel, item, sock, on_tick)
+    while not channel:put(item, STALL_TICK) do
+        if channel:is_closed() or socket_gone(sock) then
+            return false
+        end
+        if on_tick ~= nil then
+            on_tick()
+        end
+    end
+    return true
+end
+
 -- The conds of waits that ended, for the next ones.
 ---@type zmq.Cond[]
 local free_conds = {}
@@ -494,6 +527,26 @@ local function on_credit(state, peer, epoch, limit)
     end
 end
 
+---End every session, stop the fibers; the socket stays open.
+---@param state zmq.credit.RouterState
+local function close_router(state)
+    if state.closed then
+        return
+    end
+    state.closed = true
+    local self = fiber.self()
+    for _, f in pairs(state.fibers) do
+        if f ~= self and f:status() ~= 'dead' then
+            f:cancel()
+        end
+    end
+    for _, s in pairs(state.sessions) do
+        end_session(state, s, 'closed')
+    end
+    state.inbox:close()
+    notify(state)
+end
+
 ---@param state zmq.credit.RouterState
 ---@param parts string[]
 local function on_message(state, parts)
@@ -517,9 +570,12 @@ local function on_message(state, parts)
         local item = { peer, frame:sub(DATA_HEAD + 1) }
         if not state.inbox:put(item, 0) then
             state.stalled = true
-            state.inbox:put(item)
+            local put = put_watching(state.inbox, item, state.sock)
             state.stalled = false
             state.resumed = clock.monotonic()
+            if not put then
+                close_router(state)
+            end
         end
         return
     end
@@ -536,26 +592,6 @@ local function on_message(state, parts)
     else
         log.warn('zmq.credit: a frame of an unknown kind %d, dropped', kind)
     end
-end
-
----End every session, stop the fibers; the socket stays open.
----@param state zmq.credit.RouterState
-local function close_router(state)
-    if state.closed then
-        return
-    end
-    state.closed = true
-    local self = fiber.self()
-    for _, f in pairs(state.fibers) do
-        if f ~= self and f:status() ~= 'dead' then
-            f:cancel()
-        end
-    end
-    for _, s in pairs(state.sessions) do
-        end_session(state, s, 'closed')
-    end
-    state.inbox:close()
-    notify(state)
 end
 
 ---The only reader of the ROUTER.
@@ -954,6 +990,27 @@ local function resend(state)
 end
 
 ---@param state zmq.credit.DealerState
+local function close_dealer(state)
+    if state.closed then
+        return
+    end
+    if state.epoch ~= nil and state.acked then
+        dealer_send(state, control(BYE, state.epoch, 'closed'))
+    end
+    state.closed = true
+    local self = fiber.self()
+    for _, f in pairs(state.fibers) do
+        if f ~= self and f:status() ~= 'dead' then
+            f:cancel()
+        end
+    end
+    if state.monitor ~= nil then
+        state.monitor:close()
+    end
+    state.inbox:close()
+end
+
+---@param state zmq.credit.DealerState
 ---@param frame string
 local function on_dealer_frame(state, frame)
     local kind = frame:byte(1)
@@ -970,7 +1027,9 @@ local function on_dealer_frame(state, frame)
             credited = frame:sub(2, DATA_HEAD),
             finished = false,
         }, message_mt)
-        state.inbox:put(msg)
+        if not state.inbox:put(msg, 0) and not put_watching(state.inbox, msg, state.sock) then
+            close_dealer(state)
+        end
         return
     end
     local epoch, value = parse_control(frame)
@@ -994,27 +1053,6 @@ local function on_dealer_frame(state, frame)
         state.acked = false
         state.bye = type(value) == 'string' and value or 'bye'
     end
-end
-
----@param state zmq.credit.DealerState
-local function close_dealer(state)
-    if state.closed then
-        return
-    end
-    if state.epoch ~= nil and state.acked then
-        dealer_send(state, control(BYE, state.epoch, 'closed'))
-    end
-    state.closed = true
-    local self = fiber.self()
-    for _, f in pairs(state.fibers) do
-        if f ~= self and f:status() ~= 'dead' then
-            f:cancel()
-        end
-    end
-    if state.monitor ~= nil then
-        state.monitor:close()
-    end
-    state.inbox:close()
 end
 
 ---@param state zmq.credit.DealerState

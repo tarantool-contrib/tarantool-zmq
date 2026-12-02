@@ -647,9 +647,15 @@ delivered. Also:
 * An inbox works with one connection: a DEALER connected to several
   ROUTERs sends its HELLO and credits to one of them in turn.
 * The flow is the only reader of its ROUTER, so `zmq.rpc` and
-  `sock:serve()` cannot share the socket with it (yet). While its `recv()`
-  queue is full, the flow reads nothing more, control frames included, and
-  no lease runs out meanwhile.
+  `sock:serve()` cannot share the socket with it (yet).
+* While the `recv()` queue of the flow is full (the application does not
+  take the DATA of the dealers), its reader is stalled: it reads nothing
+  more from the ROUTER, the CREDIT of every peer included, so senders to
+  fast peers wait as well: the independence of the peers does not hold
+  while the reader is stalled. No lease runs out meanwhile. A stalled
+  reader still sees its socket closed or its context terminated, within
+  0.1 s, and closes the flow then. An inbox whose queue is full stalls
+  the same way, for its own DEALER only.
 * `max_sessions` bounds the sessions; the senders waiting are the
   application's fibers, bounded by it.
 

@@ -535,6 +535,35 @@ end
 
 -- The acknowledgements of a HELLO are lost for a while (a failed control
 -- send of the server): the session does not run out of credit for good.
+---Whether the reader of the flow waits for room in its recv() queue
+---(internal).
+---@param flow zmq.credit.Flow
+---@return boolean
+local function stalled(flow)
+    return (rawget(flow, 'state') --[[@as table]]).stalled
+end
+
+-- The ROUTER is closed while the reader of the flow waits for room in its
+-- queue: the flow closes all the same, and wakes its senders.
+g.test_socket_closed_while_stalled = function(cg)
+    local flow, ep = new_flow(cg, { queue = 1 }) ---@type zmq.credit.Flow, string
+    local inbox = new_inbox(cg, flow, ep, 's', { window = 1 })
+    t.assert(flow:send('s', '1', 0))
+    local result = fiber.channel(1)
+    fiber.create(function() result:put({ flow:send('s', 'waits') }) end)
+    assert(inbox:send('a'))
+    assert(inbox:send('b'))
+    wait_for(function() return stalled(flow) end, 'the stall')
+    flow.socket:close(0)
+    wait_for(function() return flow:is_closed() end, 'the close')
+    t.assert_equals(flow:sessions(), {})
+    local r = result:get(5)
+    t.assert_not_equals(r, nil, 'the sender woke')
+    local err = failure(r[1], r[2])
+    t.assert_equals(err.code, errno.ECONNRESET)
+    t.assert_equals(err.session_end, 'closed')
+end
+
 -- A fiber cancelled before send() sends nothing, though a credit is there.
 g.test_cancelled_fiber_does_not_send = function(cg)
     local flow, ep = new_flow(cg)
