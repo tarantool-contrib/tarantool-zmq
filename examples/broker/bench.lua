@@ -4,14 +4,17 @@
 --
 --   tt run examples/broker/bench.lua [DIR [SECONDS]]
 --
--- For each WAL mode it starts a broker in a process of its own, with its
--- data in DIR/<mode> (a temporary directory of $TMPDIR by default, removed
--- at the end), and runs every scenario against it over TCP for SECONDS
--- (2 by default) from this process. The clients share this one process
--- (and its one tx thread): at the higher rates they can be what limits.
+-- It makes a directory of its own, a new one with a unique name under DIR
+-- (an existing directory), or a temporary directory of $TMPDIR without
+-- DIR, and removes that one alone at the end. For each WAL mode it starts
+-- a broker in a process of its own, with its data in a subdirectory of
+-- that, and runs every scenario against it over TCP for SECONDS (2 by
+-- default) from this process. The clients share this one process (and its
+-- one tx thread): at the higher rates they can be what limits.
 local clock = require('clock')
 local fiber = require('fiber')
 local fio = require('fio')
+local json = require('json')
 
 local here = fio.dirname(fio.abspath(arg[0]))
 ---@diagnostic disable-next-line: inject-field
@@ -20,9 +23,15 @@ package.path = here .. '/?.lua;' .. package.path
 local zmq = require('zmq')
 
 -- The broker process: `bench.lua serve MODE DIR`. It prints its endpoint
--- once it serves, and exits when its stdin is closed.
+-- once it serves, and exits when its stdin is closed. It refuses a DIR
+-- that holds a database already.
 if arg[1] == 'serve' then
     local mode, dir = arg[2], arg[3]
+    for _, pattern in ipairs({ '*.snap', '*.xlog', '*.vylog' }) do
+        if #(fio.glob(fio.pathjoin(dir, pattern)) or {}) > 0 then
+            error(('bench: %s holds a database: not using it'):format(dir), 0)
+        end
+    end
     box.cfg({
         work_dir = dir,
         wal_mode = mode,
@@ -46,9 +55,34 @@ end
 local client = require('client')
 local popen = require('popen')
 
-local base = arg[1] or fio.tempdir()
 local duration = tonumber(arg[2]) or 2
 local PAYLOAD = string.rep('x', 100)
+-- How long a scenario may take beyond its duration before the bench fails.
+local GRACE = 30
+
+-- The directory of this run, made here and so removed at the end.
+local base
+if arg[1] ~= nil then
+    assert(fio.path.is_dir(arg[1]), 'bench: DIR must be an existing directory')
+    -- mkdir() fails on an existing path: the directory is new, this run's.
+    base = fio.pathjoin(arg[1], ('broker-bench-%s'):format(
+        require('digest').urandom(6):hex()))
+    assert(fio.mkdir(base), 'bench: cannot make ' .. base)
+else
+    base = assert(fio.tempdir())
+end
+
+---The value, or raise with what the client returned.
+---@generic T
+---@param value T?
+---@param err any
+---@return T
+local function must(value, err)
+    if value == nil then
+        error(('bench: %s'):format(json.encode(err)), 2)
+    end
+    return value
+end
 
 ---@param samples number[] seconds
 ---@param q number
@@ -61,35 +95,69 @@ local function percentile(samples, q)
     return samples[math.max(1, math.ceil(#samples * q))] * 1e6
 end
 
+---The write syscalls of the WAL thread of the broker process so far, from
+---/proc (Linux), or nil.
+---@param pid integer
+---@return number?
+local function wal_writes(pid)
+    for _, task in ipairs(fio.glob(('/proc/%d/task/*'):format(pid)) or {}) do
+        local f = fio.open(fio.pathjoin(task, 'comm'))
+        local comm = f and f:read(64) or ''
+        if f then f:close() end
+        if comm:match('^wal') then
+            f = fio.open(fio.pathjoin(task, 'io'))
+            local io_stat = f and f:read(4096) or ''
+            if f then f:close() end
+            return tonumber(io_stat:match('syscw:%s*(%d+)'))
+        end
+    end
+end
+
 ---@param name string
----@param messages integer
+---@param messages number
 ---@param elapsed number
 ---@param samples number[]
-local function report(name, messages, elapsed, samples)
-    print(('  %-46s %9.0f msg/s   p50 %7.0f us   p99 %7.0f us'):format(name,
-        messages / elapsed, percentile(samples, 0.5), percentile(samples, 0.99)))
+---@param writes? number the WAL writes during the scenario
+local function report(name, messages, elapsed, samples, writes)
+    print(('  %-44s %9.0f msg/s  p50 %7.0f us  p99 %7.0f us  %s'):format(name,
+        messages / elapsed, percentile(samples, 0.5), percentile(samples, 0.99),
+        writes and writes > 0 and ('%6.1f msg/WAL write'):format(messages / writes) or ''))
 end
 
 ---Run `fibers` fibers of `body(i, deadline, samples)` for `duration`
----seconds: the messages they report and the latencies they sampled.
+---seconds: the messages they report and the latencies they sampled. The
+---first error of a fiber is raised once all have ended; the wait is
+---bounded.
 ---@param fibers integer
----@param body fun(i: integer, deadline: number, samples: number[]): integer
----@return integer messages
+---@param body fun(i: integer, deadline: number, samples: number[]): number
+---@return number messages
 ---@return number elapsed
 ---@return number[] samples
 local function run(fibers, body)
-    local samples, total, left = {}, 0, fibers
+    local samples, left = {}, fibers
+    local total = 0 ---@type number
+    local failure ---@type any
     local started = clock.monotonic()
     local deadline = started + duration
     for i = 1, fibers do
         fiber.create(function()
-            local n = body(i, deadline, samples) -- yields: add after it
-            total = total + n
+            local ok, n = pcall(body, i, deadline, samples)
+            if ok then
+                total = total + n -- after body(): it yields
+            else
+                failure = failure or n
+            end
             left = left - 1
         end)
     end
     while left > 0 do
+        if clock.monotonic() > deadline + GRACE then
+            error('bench: the workers did not end in time')
+        end
         fiber.sleep(0.01)
+    end
+    if failure ~= nil then
+        error(failure, 0)
     end
     return total, clock.monotonic() - started, samples
 end
@@ -105,106 +173,158 @@ local function publishers(c, topic, fibers, partition_of)
         local n, producer = 0, topic .. '/' .. i
         while clock.monotonic() < deadline do
             local t0 = clock.monotonic()
-            assert(c:publish(topic, partition_of(i), producer, n, PAYLOAD))
+            must(c:publish(topic, partition_of(i), producer, n, PAYLOAD))
             samples[#samples + 1] = clock.monotonic() - t0
             n = n + 1
         end
         return n
     end)
+end
+
+---End to end: a producer publishes, one at a time, its send time in a
+---payload of PAYLOAD's size; a consumer polls FETCH back to back (stage 1
+---has no push). The rate counts until the consumer has every message.
+---@param c broker.Client
+---@return number messages
+---@return number elapsed
+---@return number[] samples
+local function end_to_end(c)
+    local received, e2e = 0, {} ---@type number, number[]
+    local last ---@type number?
+    local failure ---@type any
+    local done = false
+    local started = clock.monotonic()
+    local consumer = fiber.new(function()
+        local ok, err = pcall(function()
+            local offset = 0 ---@type number
+            while not done do
+                local messages = must(c:fetch('e2e', 0, offset, 100)) --[[@as table[] ]]
+                local now = clock.monotonic()
+                for _, m in ipairs(messages) do
+                    e2e[#e2e + 1] = now - tonumber(m[2]:match('^(%S+)'))
+                end
+                if #messages > 0 then
+                    last = now
+                end
+                offset = offset + #messages
+                received = received + #messages
+            end
+        end)
+        if not ok then
+            failure = err
+        end
+    end)
+    consumer:set_joinable(true)
+    local ok, sent = pcall(run, 1, function(_, deadline)
+        local n = 0
+        while clock.monotonic() < deadline and failure == nil do
+            local stamp = ('%.9f'):format(clock.monotonic())
+            must(c:publish('e2e', 0, 'e2e', n, stamp .. (' '):rep(#PAYLOAD - #stamp)))
+            n = n + 1
+        end
+        return n
+    end)
+    while ok and failure == nil and received < sent and
+        clock.monotonic() < started + duration + GRACE do
+        fiber.sleep(0.001)
+    end
+    done = true
+    consumer:join()
+    if not ok then
+        error(sent, 0)
+    elseif failure ~= nil then
+        error(failure, 0)
+    elseif received < sent then
+        error(('bench: end to end: %d of %d messages arrived'):format(received, sent))
+    end
+    return received, (last or clock.monotonic()) - started, e2e
 end
 
 ---@param mode string
 local function bench(mode)
     local dir = fio.pathjoin(base, mode)
-    assert(fio.mktree(dir))
+    assert(fio.mkdir(dir))
     local server = assert(popen.new({ arg[-1], arg[0], 'serve', mode, dir },
         { stdin = popen.opts.PIPE, stdout = popen.opts.PIPE }))
-    local endpoint = assert(server:read({ timeout = 30 })):match('^(%S+)')
-    local c = assert(client.new({ connect = endpoint, timeout = 10, retries = 0 }))
-    print(('wal.mode = %s (%s)'):format(mode, endpoint))
+    local ok, err = pcall(function()
+        local endpoint = assert(server:read({ timeout = 30 })):match('^(%S+)')
+        assert(endpoint, 'bench: the broker did not start')
+        local c = assert(client.new({ connect = endpoint, timeout = 10, retries = 0 }))
+        print(('wal.mode = %s (%s)'):format(mode, endpoint))
 
-    report('publish, 1 publisher', publishers(c, 'seq', 1, function() return 0 end))
-    report('publish, 64 publishers, 1 partition', publishers(c, 'one', 64,
-        function() return 0 end))
-    report('publish, 64 publishers, 64 partitions (group commit)',
-        publishers(c, 'many', 64, function(i) return i end))
-
-    local BATCH = 100
-    local payloads = {}
-    for i = 1, BATCH do
-        payloads[i] = PAYLOAD
-    end
-    report(('publish, 1 publisher, batches of %d (1 txn each)'):format(BATCH),
-        run(1, function(_, deadline, samples)
-            local n = 0
-            while clock.monotonic() < deadline do
-                local t0 = clock.monotonic()
-                assert(c:publish_batch('batch', 0, 'batch', n, payloads))
-                samples[#samples + 1] = clock.monotonic() - t0
-                n = n + BATCH
-            end
-            return n
-        end))
-
-    report('fetch, 1 consumer, 100 per FETCH', run(1, function(_, deadline, samples)
-        local offset, n = 0, 0
-        while clock.monotonic() < deadline do
-            local t0 = clock.monotonic()
-            local messages = assert(c:fetch('batch', 0, offset, 100))
-            samples[#samples + 1] = clock.monotonic() - t0
-            n = n + #messages
-            -- From the start again at the end of the partition.
-            offset = #messages > 0 and offset + #messages or 0
+        ---Report a scenario with the WAL writes it made.
+        ---@param name string
+        ---@param fn fun(): number, number, number[]
+        local function scenario(name, fn)
+            local w0 = wal_writes(server.pid)
+            local n, elapsed, samples = fn()
+            local w1 = wal_writes(server.pid)
+            report(name, n, elapsed, samples, w0 and w1 and w1 - w0 or nil)
         end
-        return n
-    end))
 
-    -- End to end: a producer publishes, one at a time, its send time in the
-    -- payload; a consumer polls FETCH back to back (stage 1 has no push).
-    local received = 0
-    local e2e = {}
-    local done = false
-    local consumer = fiber.new(function()
-        local offset = 0
-        while not done do
-            local messages = assert(c:fetch('e2e', 0, offset, 100))
-            local now = clock.monotonic()
-            for _, m in ipairs(messages) do
-                e2e[#e2e + 1] = now - tonumber(m[2])
-            end
-            offset = offset + #messages
-            received = received + #messages
+        scenario('publish, 1 publisher', function()
+            return publishers(c, 'seq', 1, function() return 0 end)
+        end)
+        scenario('publish, 64 publishers, 1 partition', function()
+            return publishers(c, 'one', 64, function() return 0 end)
+        end)
+        scenario('publish, 64 publishers, 64 partitions', function()
+            return publishers(c, 'many', 64, function(i) return i end)
+        end)
+        local BATCH = 100
+        local payloads = {}
+        for i = 1, BATCH do
+            payloads[i] = PAYLOAD
         end
+        scenario(('publish, 1 publisher, batches of %d'):format(BATCH), function()
+            return run(1, function(_, deadline, samples)
+                local n = 0
+                while clock.monotonic() < deadline do
+                    local t0 = clock.monotonic()
+                    must(c:publish_batch('batch', 0, 'batch', n, payloads))
+                    samples[#samples + 1] = clock.monotonic() - t0
+                    n = n + BATCH
+                end
+                return n
+            end)
+        end)
+        scenario('fetch, 1 consumer, 100 per FETCH', function()
+            return run(1, function(_, deadline, samples)
+                local offset, n = 0, 0 ---@type number, number
+                while clock.monotonic() < deadline do
+                    local t0 = clock.monotonic()
+                    local messages = must(c:fetch('batch', 0, offset, 100)) --[[@as table[] ]]
+                    samples[#samples + 1] = clock.monotonic() - t0
+                    n = n + #messages
+                    -- From the start again at the end of the partition.
+                    offset = #messages > 0 and offset + #messages or 0
+                end
+                return n
+            end)
+        end)
+        scenario('end to end, 1 producer, 1 consumer polling', function()
+            return end_to_end(c)
+        end)
+        c:close()
     end)
-    consumer:set_joinable(true)
-    local sent, elapsed = run(1, function(_, deadline)
-        local n = 0
-        while clock.monotonic() < deadline do
-            assert(c:publish('e2e', 0, 'e2e', n, ('%.9f'):format(clock.monotonic())))
-            n = n + 1
-        end
-        return n
-    end)
-    while received < sent do
-        fiber.sleep(0.01)
-    end
-    done = true
-    consumer:join()
-    report('end to end, 1 producer, 1 consumer polling', sent, elapsed, e2e)
-
-    c:close()
     server:shutdown({ stdin = true })
-    server:wait()
+    server:wait({ timeout = 10 })
+    server:kill()
     server:close()
-    fio.rmtree(dir)
+    if not ok then
+        error(err, 0)
+    end
 end
 
 print(('broker bench: %s s per scenario, %d B payloads, %s'):format(duration, #PAYLOAD,
     _TARANTOOL))
-bench('write')
-bench('fsync')
-if arg[1] == nil then
-    fio.rmtree(base)
-end
+local ok, err = pcall(function()
+    bench('write')
+    bench('fsync')
+end)
+fio.rmtree(base)
 zmq.default_context():term(0)
+if not ok then
+    error(err, 0)
+end
 os.exit(0)

@@ -209,45 +209,60 @@ msgpack maps with stable codes that any msgpack client can read.
 tt run examples/broker/bench.lua [DIR [SECONDS]]    # from the root of the checkout
 ```
 
-For each `wal.mode`, `write` then `fsync`, it starts a broker process with
-its data in `DIR/<mode>` (a temporary directory of `$TMPDIR` by default) and
-runs, for `SECONDS` each (2 by default; about 25 s in all), from one client
-process over TCP with 100-byte payloads:
+It makes a directory of its own: a new one with a unique name under `DIR`
+(an existing directory), or a temporary one of `$TMPDIR` without `DIR`; it
+removes that directory alone at the end, and a broker refuses to start in
+a directory that already holds a database. For each `wal.mode`, `write`
+then `fsync`, it starts a broker process with its data there and runs, for
+`SECONDS` each (2 by default; about 30 s in all), from one client process
+over TCP with 100-byte payloads:
 
 * publishes of one message, by 1 publisher, by 64 to one partition (which
   its latch serializes), and by 64 to 64 partitions, whose commits the WAL
-  may group;
+  may write together;
 * publishes of batches of 100 messages, each batch one transaction;
 * FETCH of 100 messages at a time;
-* end to end: one producer publishes its send time, one consumer polls FETCH
-  back to back; the latency is from before the PUBLISH to the FETCH reply.
+* end to end: one producer publishes its send time in a 100-byte payload,
+  one consumer polls FETCH back to back; the latency is from before the
+  PUBLISH to the FETCH reply, the rate counts until the consumer has the
+  last message.
 
-Rates are messages per second; latencies are per call (per batch for the
-batches). One run, Tarantool 3.9.0, a VM of 5 vCPUs (AMD EPYC 7R43) shared
-with other jobs, its disk 95% full; client and broker on the same machine.
-Expect noise, most of all in the fsync rows.
+A failure of any client stops the bench with an error, and every wait has a
+bound. Rates are messages per second; latencies are per call (per batch for
+the batches). The last column, on Linux, is messages per write syscall of
+the WAL thread of the broker (`/proc/<pid>/task/<tid>/io`), a measure of
+how many commits the WAL writes together. One run, Tarantool 3.9.0, a VM of
+5 vCPUs (AMD EPYC 7R43) shared with other jobs, its disk 95% full; client
+and broker on the same machine. Expect noise, most of all in the fsync rows.
 
-| Scenario | write: msg/s | p50 / p99 µs | fsync: msg/s | p50 / p99 µs |
-|---|---|---|---|---|
-| publish, 1 publisher | 3586 | 252 / 669 | 652 | 1456 / 2871 |
-| publish, 64 publishers, 1 partition | 10787 | 5285 / 14952 | 860 | 73114 / 106850 |
-| publish, 64 publishers, 64 partitions | 20047 | 2564 / 9396 | 764 | 63024 / 321532 |
-| publish, batches of 100, 1 publisher | 64139 | 1429 / 3318 | 27058 | 2839 / 26226 |
-| fetch, 100 per FETCH | 127359 | 630 / 2450 | 146227 | 593 / 1833 |
-| end to end, 1 producer, 1 consumer | 3126 | 389 / 1392 | 568 | 1302 / 20933 |
+| Scenario | write: msg/s | p50 / p99 µs | msg/WAL write | fsync: msg/s | p50 / p99 µs | msg/WAL write |
+|---|---|---|---|---|---|---|
+| publish, 1 publisher | 3585 | 243 / 668 | 0.5 | 697 | 1358 / 2649 | 0.5 |
+| publish, 64 publishers, 1 partition | 10535 | 5381 / 14513 | 0.6 | 707 | 64684 / 377824 | 0.5 |
+| publish, 64 publishers, 64 partitions | 19001 | 2651 / 11952 | 1.0 | 840 | 65409 / 213829 | 1.0 |
+| publish, batches of 100, 1 publisher | 69913 | 1305 / 3651 | 50.0 | 38966 | 2360 / 6784 | 50.0 |
+| fetch, 100 per FETCH | 160355 | 533 / 1671 | | 155707 | 570 / 1681 | |
+| end to end, 1 producer, 1 consumer | 3078 | 397 / 1295 | 0.6 | 799 | 1268 / 2391 | 0.6 |
 
 What they say:
 
-* With `write`, concurrent publishers help: 64 of them to 64 partitions
-  reach 5.6 times the rate of one; to a single partition 3 times, its latch
-  letting one commit through at a time.
-* With `fsync`, concurrent publishers over the network gained little here:
-  a commit costs about one fsync (1.4 ms), and the WAL grouped few of them.
-  In a run of 64 fibers that commit at the same moment in the broker's own
-  process (no network), the same code reached about 18000 msg/s with fsync:
-  the WAL groups the commits that reach it together, which clients over a
-  network do not ensure.
-* Batching does not depend on timing: 100 messages in one transaction pay
-  one WAL write, and one fsync, for all of them (about 40 times the rate of
-  one publisher with fsync in this run).
+* A transaction alone costs the WAL thread 2 write syscalls (the first row:
+  0.5 message per write). From that, inferred: 64 publishers to 64
+  partitions got about 2 transactions into each WAL write, with `write` and
+  with `fsync` alike, and those to one partition none (its latch lets one
+  commit through at a time). Fsyncs are not counted; that `fsync` mode
+  syncs once per WAL write is Tarantool's design, not measured here.
+* With `write`, concurrent publishers still help: 64 to 64 partitions reach
+  5.3 times the rate of one, to one partition 2.9 times. As the WAL wrote
+  few commits together, the gain comes, by inference, from the network and
+  the handlers of many requests overlapping.
+* With `fsync`, concurrent publishers gained little (840 against 697
+  msg/s): each WAL write waits for the disk, and the WAL took about 2
+  commits per write. In an earlier run of 64 fibers that commit at the same
+  moment in the broker's own process (no network), the same code reached
+  about 18000 msg/s with fsync: grouping depends on commits reaching the
+  WAL together, which clients over a network do not ensure.
+* Batching does not depend on timing: the 100 messages of a batch go in one
+  transaction, 50 messages per write syscall, so one WAL write for them
+  all; with `fsync`, 56 times the rate of one publisher in this run.
 * The client process, single-threaded, is part of every number.
