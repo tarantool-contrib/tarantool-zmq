@@ -230,12 +230,13 @@ over TCP with 100-byte payloads:
 A failure of any client stops the bench with an error, and every wait has a
 bound. Rates are messages per second; latencies are per call (per batch for
 the batches). The last column, on Linux, is messages per write syscall of
-the WAL thread of the broker (`/proc/<pid>/task/<tid>/io`), a measure of
-how many commits the WAL writes together. One run, Tarantool 3.9.0, a VM of
+the WAL thread of the broker (`/proc/<pid>/task/<tid>/io`, `syscw`). That
+counts every write syscall of the thread, not WAL batches: how many commits
+went into one WAL write is only inferred from it below. One run, Tarantool 3.9.0, a VM of
 5 vCPUs (AMD EPYC 7R43) shared with other jobs, its disk 95% full; client
 and broker on the same machine. Expect noise, most of all in the fsync rows.
 
-| Scenario | write: msg/s | p50 / p99 µs | msg/WAL write | fsync: msg/s | p50 / p99 µs | msg/WAL write |
+| Scenario | write: msg/s | p50 / p99 µs | msg/syscall | fsync: msg/s | p50 / p99 µs | msg/syscall |
 |---|---|---|---|---|---|---|
 | publish, 1 publisher | 3585 | 243 / 668 | 0.5 | 697 | 1358 / 2649 | 0.5 |
 | publish, 64 publishers, 1 partition | 10535 | 5381 / 14513 | 0.6 | 707 | 64684 / 377824 | 0.5 |
@@ -244,25 +245,30 @@ and broker on the same machine. Expect noise, most of all in the fsync rows.
 | fetch, 100 per FETCH | 160355 | 533 / 1671 | | 155707 | 570 / 1681 | |
 | end to end, 1 producer, 1 consumer | 3078 | 397 / 1295 | 0.6 | 799 | 1268 / 2391 | 0.6 |
 
-What they say:
+What they say (measured: rates, latencies, messages per write syscall;
+everything about WAL writes and fsyncs is inferred):
 
-* A transaction alone costs the WAL thread 2 write syscalls (the first row:
-  0.5 message per write). From that, inferred: 64 publishers to 64
-  partitions got about 2 transactions into each WAL write, with `write` and
-  with `fsync` alike, and those to one partition none (its latch lets one
-  commit through at a time). Fsyncs are not counted; that `fsync` mode
-  syncs once per WAL write is Tarantool's design, not measured here.
+* A transaction alone comes with 2 write syscalls of the WAL thread (the
+  first row: 0.5 message per syscall). If every WAL write takes 2 syscalls
+  whatever it holds, 64 publishers to 64 partitions got about 2
+  transactions into a WAL write, with `write` and with `fsync` alike, and
+  those to one partition about 1 (its latch lets one commit through at a
+  time).
+  Neither WAL writes nor fsyncs are counted; that `fsync` mode syncs once
+  per WAL write is Tarantool's design, not measured here.
 * With `write`, concurrent publishers still help: 64 to 64 partitions reach
-  5.3 times the rate of one, to one partition 2.9 times. As the WAL wrote
-  few commits together, the gain comes, by inference, from the network and
-  the handlers of many requests overlapping.
+  5.3 times the rate of one, to one partition 2.9 times. As the syscalls
+  per message hardly fell, the gain comes, by inference, from the network
+  and the handlers of many requests overlapping.
 * With `fsync`, concurrent publishers gained little (840 against 697
-  msg/s): each WAL write waits for the disk, and the WAL took about 2
-  commits per write. In an earlier run of 64 fibers that commit at the same
-  moment in the broker's own process (no network), the same code reached
-  about 18000 msg/s with fsync: grouping depends on commits reaching the
-  WAL together, which clients over a network do not ensure.
+  msg/s), and the syscalls per message hardly fell either: by inference,
+  each WAL write waits for the disk and takes few commits. In an earlier
+  run of 64 fibers that commit at the same moment in the broker's own
+  process (no network), the same code reached about 18000 msg/s with fsync:
+  grouping depends on commits reaching the WAL together, which clients over
+  a network do not ensure.
 * Batching does not depend on timing: the 100 messages of a batch go in one
-  transaction, 50 messages per write syscall, so one WAL write for them
-  all; with `fsync`, 56 times the rate of one publisher in this run.
+  transaction, with 2 write syscalls for the 100 (50 messages per syscall),
+  so, by inference, one WAL write for them all; with `fsync`, 56 times the
+  rate of one publisher in this run.
 * The client process, single-threaded, is part of every number.

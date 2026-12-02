@@ -26,7 +26,7 @@ local zmq = require('zmq')
 -- once it serves, and exits when its stdin is closed. It refuses a DIR
 -- that holds a database already.
 if arg[1] == 'serve' then
-    local mode, dir = arg[2], arg[3]
+    local mode, dir = arg[2], fio.abspath(arg[3])
     for _, pattern in ipairs({ '*.snap', '*.xlog', '*.vylog' }) do
         if #(fio.glob(fio.pathjoin(dir, pattern)) or {}) > 0 then
             error(('bench: %s holds a database: not using it'):format(dir), 0)
@@ -71,6 +71,9 @@ if arg[1] ~= nil then
 else
     base = assert(fio.tempdir())
 end
+-- Absolute: the broker process changes its directory to its work_dir, and
+-- then opens its log by the path it was given.
+base = fio.abspath(base)
 
 ---The value, or raise with what the client returned.
 ---@generic T
@@ -117,11 +120,11 @@ end
 ---@param messages number
 ---@param elapsed number
 ---@param samples number[]
----@param writes? number the WAL writes during the scenario
+---@param writes? number the write syscalls of the WAL thread during the scenario
 local function report(name, messages, elapsed, samples, writes)
     print(('  %-44s %9.0f msg/s  p50 %7.0f us  p99 %7.0f us  %s'):format(name,
         messages / elapsed, percentile(samples, 0.5), percentile(samples, 0.99),
-        writes and writes > 0 and ('%6.1f msg/WAL write'):format(messages / writes) or ''))
+        writes and writes > 0 and ('%6.1f msg/WAL-thread write syscall'):format(messages / writes) or ''))
 end
 
 ---Run `fibers` fibers of `body(i, deadline, samples)` for `duration`
@@ -252,7 +255,7 @@ local function bench(mode)
         local c = assert(client.new({ connect = endpoint, timeout = 10, retries = 0 }))
         print(('wal.mode = %s (%s)'):format(mode, endpoint))
 
-        ---Report a scenario with the WAL writes it made.
+        ---Report a scenario with the write syscalls of the WAL thread in it.
         ---@param name string
         ---@param fn fun(): number, number, number[]
         local function scenario(name, fn)
