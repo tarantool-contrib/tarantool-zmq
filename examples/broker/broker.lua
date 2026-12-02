@@ -634,6 +634,18 @@ function M.route(names, handler)
     end
 end
 
+---The fencing of a replicaset (ha.lua sets it while its role runs; nil
+---without): the serving fibers ask `admit(request)` before they handle a
+---request, a reply that refuses it or nil, and `release(request, reply)`
+---after, the reply to send in place of `reply`, which they send at once:
+---nothing yields from the last check of release() to the send.
+---@class broker.Fence
+---@field admit fun(request: any): broker.Reply?
+---@field release fun(request: any, reply: broker.Reply): broker.Reply
+
+---@type broker.Fence?
+M.fence = nil
+
 ---A request `[id, op, args...]` (decoded), whose message has the metadata
 ---`meta` (recv_multipart({meta = authz.PROPERTIES}); authz.metadata() in
 ---the process), to its reply: a map with the same `id`. Without a principal
@@ -703,7 +715,18 @@ local function on_message(frames, meta)
     elseif pos ~= #frame + 1 then
         return bad_request(nil, 'msgpack decode: bytes after the value')
     end
-    return M.handle(request, meta)
+    local fence = M.fence
+    if fence ~= nil then
+        local refused = fence.admit(request)
+        if refused ~= nil then
+            return refused
+        end
+    end
+    local reply = M.handle(request, meta)
+    if reply ~= nil and fence ~= nil then
+        reply = fence.release(request, reply)
+    end
+    return reply
 end
 
 ---Send `reply` back after the envelope of its request.
@@ -847,6 +870,9 @@ local function serve_loop(s)
                     ---@diagnostic disable-next-line: undefined-field
                     log.verbose('broker: a request dropped: its client set its routing id')
                 else
+                    -- Sent as soon as on_message() returns: under the role
+                    -- ha, nothing yields from its last check of the leader
+                    -- to the send (a send that does not wait).
                     local reply = on_message(frames, meta)
                     if reply ~= nil then
                         send_reply(sock, envelope, reply)

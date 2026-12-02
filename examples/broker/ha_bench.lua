@@ -11,11 +11,14 @@
 -- $TMPDIR without DIR, and removes that one alone at the end. Each
 -- instance runs in a process of its own (`tarantool --name --config`),
 -- with its data in a subdirectory of that one; wal.mode is `write` in
--- both. The clients share this one process, as in bench.lua.
+-- both. The clients share this one process, as in bench.lua, and speak
+-- CURVE as a principal of every right (stage 4), with keys made for the
+-- run; the bench puts the principal on the leader over iproto.
 local clock = require('clock')
 local fiber = require('fiber')
 local fio = require('fio')
 local json = require('json')
+local net_box = require('net.box')
 local popen = require('popen')
 local yaml = require('yaml')
 
@@ -211,25 +214,30 @@ end
 ---@param ha boolean
 ---@param endpoints string[]
 ---@param iproto integer[]
+---@param server_secret string the broker's CURVE secret key
 ---@return table
-local function make_config(dir, names, ha, endpoints, iproto)
+local function make_config(dir, names, ha, endpoints, iproto, server_secret)
     local instances = {}
     for i, name in ipairs(names) do
         instances[name] = {
             process = { work_dir = fio.pathjoin(dir, name) },
             iproto = { listen = { { uri = '127.0.0.1:' .. iproto[i] } } },
             roles_cfg = { ['zmq.role'] = {
+                context = { name = 'broker' },
                 on_change = ha and 'ha.on_change' or nil,
                 sockets = { broker = {
                     type = 'router', bind = endpoints[i], when = ha and 'rw' or nil,
-                    handler = ha and 'ha.handle' or 'queue.handle',
-                    on_error = 'broker.on_error', decode = true, workers = 256,
+                    options = { curve_server = true, curve_secretkey = server_secret },
                 } },
             } },
         }
     end
     local cfg = {
-        credentials = { users = { replicator = { password = 'bench', roles = { 'replication' } } } },
+        credentials = { users = {
+            replicator = { password = 'bench', roles = { 'replication' } },
+            -- The bench puts its principal on the leader as this user.
+            bench = { password = 'bench', roles = { 'super' } },
+        } },
         iproto = { advertise = { peer = { login = 'replicator' } } },
         database = { use_mvcc_engine = true },
         memtx = { memory = 1024 * 1024 * 1024 },
@@ -238,7 +246,8 @@ local function make_config(dir, names, ha, endpoints, iproto)
         -- Its unix socket under a long DIR would pass the limit of a path.
         console = { enabled = false },
         roles = { 'broker', 'queue', 'zmq.role' },
-        roles_cfg = { broker = {}, queue = {} },
+        roles_cfg = { broker = { context = 'broker', sockets = { 'broker' }, workers = 256 },
+            queue = {} },
         groups = { g = { replicasets = { r = { instances = instances } } } },
     }
     if ha then
@@ -267,7 +276,9 @@ local function bench(setup, names, ha)
     end
     local config = fio.pathjoin(dir, 'config.yaml')
     local f = assert(fio.open(config, { 'O_WRONLY', 'O_CREAT' }, tonumber('644', 8)))
-    f:write(yaml.encode(make_config(dir, names, ha, endpoints, iproto)))
+    local server_public, server_secret = zmq.curve_keypair()
+    local client_public, client_secret = zmq.curve_keypair()
+    f:write(yaml.encode(make_config(dir, names, ha, endpoints, iproto, server_secret)))
     f:close()
     -- The modules of the example, and zmq of .rocks/ of the checkout:
     -- the instances run in their own work_dir.
@@ -288,13 +299,42 @@ local function bench(setup, names, ha)
                 { stdin = popen.opts.DEVNULL, stdout = popen.opts.DEVNULL,
                     stderr = popen.opts.DEVNULL, env = env }))
         end
+        -- The principal of the clients, every right, put on the leader
+        -- once it is writable.
+        local deadline = clock.monotonic() + START_TIMEOUT
+        local put = false
+        while not put do
+            for i = 1, #names do
+                local conn = net_box.connect(('bench:bench@127.0.0.1:%d'):format(iproto[i]),
+                    { connect_timeout = 0.5 })
+                local done = pcall(function()
+                    assert(conn:eval('return not box.info.ro and box.space.broker_principals ~= nil'))
+                    conn:eval([[require('authz').put('bench', ..., { produce = true,
+                        consume = true, groups = true })]], { client_public })
+                end)
+                conn:close()
+                if done then
+                    put = true
+                    break
+                end
+            end
+            if not put then
+                if clock.monotonic() > deadline then
+                    error(('bench: %s has no writable leader; logs in %s'):format(setup, dir), 0)
+                end
+                fiber.sleep(0.1)
+            end
+        end
+        local keys = { server_key = server_public, public_key = client_public,
+            secret_key = client_secret }
         local c = assert(client.new({ connect = endpoints, timeout = 10, retries = 0,
-            options = { immediate = true } }))
+            options = { immediate = true }, server_key = keys.server_key,
+            public_key = keys.public_key, secret_key = keys.secret_key }))
         -- Serving: a FETCH answered (the leader is elected, its schema
         -- made, its listener open).
-        local deadline = clock.monotonic() + START_TIMEOUT
         local probe = assert(client.new({ connect = endpoints, timeout = 0.5, retries = 0,
-            options = { immediate = true } }))
+            options = { immediate = true }, server_key = keys.server_key,
+            public_key = keys.public_key, secret_key = keys.secret_key }))
         while probe:fetch('probe', 0, 0, 1) == nil do
             if clock.monotonic() > deadline then
                 error(('bench: %s does not serve; logs in %s'):format(setup, dir), 0)

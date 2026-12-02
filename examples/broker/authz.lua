@@ -102,10 +102,12 @@ local function get_confirmed(index, key)
     return row
 end
 
----Create the space of the principals, on a writable instance.
+---Create the space of the principals, on a writable instance:
+---synchronous under the role `ha` (README-ha.md), as the broker's.
 function M.create_schema()
     local s = box.schema.space.create('broker_principals', {
         if_not_exists = true,
+        is_sync = require('ha').enabled(),
         format = {
             { name = 'name', type = 'string' },
             { name = 'public_key', type = 'string' },

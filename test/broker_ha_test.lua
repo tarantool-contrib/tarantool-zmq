@@ -2,9 +2,16 @@
 -- three instances a, b and c of luatest's, with leader election in manual
 -- mode (a test chooses the leader with box.ctl.promote()), synchronous
 -- replication with a quorum of 2, and the roles broker, queue, ha and
--- zmq.role, whose ROUTER listens on the leader only (`when: rw`). The
--- clients of examples/broker in the test process connect to the three
--- endpoints with `immediate = true`, or to one of them.
+-- zmq.role, whose ROUTER the broker serves over CURVE. The clients of
+-- examples/broker in the test process speak CURVE as a principal of every
+-- right, as the other broker tests do, and connect to the three endpoints
+-- with `immediate = true`, or to one of them.
+--
+-- The ROUTERs listen on every instance (`when: any`), not on the leader
+-- only as in config-ha.yaml: the broker serves them, so zmq.role closes a
+-- `when: rw` one at once on a demotion, and the replies of the requests in
+-- progress on it are lost (README-ha.md); the tests read those replies,
+-- the NOT_LEADER of the old leader's fencing.
 --
 -- Every test has a cluster of its own: they change the leader and the
 -- replication of the instances.
@@ -57,10 +64,11 @@ local function free_ports(n)
 end
 
 ---The config: a replicaset of a, b and c, each with the ROUTER of the
----broker on its own endpoint, open on the leader only.
+---broker on its own endpoint, CURVE with the secret key `server_secret`.
 ---@param endpoints table<string, string>
+---@param server_secret string
 ---@return table
-local function make_config(endpoints)
+local function make_config(endpoints, server_secret)
     local b = cbuilder:new()
         :set_global_option('database.use_mvcc_engine', true)
         :set_global_option('database.txn_synchro_timeout', 365 * 86400)
@@ -73,21 +81,19 @@ local function make_config(endpoints)
         :set_global_option('replication.election_timeout', 1)
         :set_global_option('roles', { 'broker', 'queue', 'ha', 'zmq.role' })
         :set_global_option('roles_cfg', {
-            broker = { retention = { interval = 0.05 } },
+            broker = { retention = { interval = 0.05 }, context = 'broker',
+                sockets = { 'broker' }, workers = 32 },
             queue = { expiry_interval = 0.05, default = { visibility_timeout = 1 } },
         })
         :use_group('g')
         :use_replicaset('r')
     for _, name in ipairs(NAMES) do
         b:add_instance(name, { roles_cfg = { ['zmq.role'] = {
+            context = { name = 'broker' },
             on_change = 'ha.on_change',
-            -- The held handlers of the tests keep the listener of an old
-            -- leader open until they reply.
-            stop_timeout = 30,
             sockets = { broker = {
-                type = 'router', bind = endpoints[name], handler = 'ha.handle',
-                on_error = 'broker.on_error', decode = true, workers = 32,
-                when = 'rw',
+                type = 'router', bind = endpoints[name], when = 'any',
+                options = { curve_server = true, curve_secretkey = server_secret },
             } },
         } } })
     end
@@ -135,7 +141,7 @@ local function wait_ro(cg, name)
     end)
 end
 
----Hold on `name`, in ha.handle(), every request with an argument equal to
+---Hold on `name`, in the fencing of ha, every request with an argument equal to
 ---`key`, after the operation and before the last check of the leader,
 ---until release(): `_G.ha_held` counts them.
 ---@param cg table
@@ -182,17 +188,22 @@ end
 ---The options of a client of the replicaset: the three endpoints,
 ---`immediate = true`, and retries enough for a failover; with `name`, of
 ---that instance alone: one attempt, a long timeout, and no `immediate`,
----whose connection drops the replies not read yet when it ends (an old
----leader closes its listener right after its last replies).
+---whose connection drops the replies not read yet when it ends. CURVE,
+---as the principal of every right.
 ---@param cg table
 ---@param name? string
 ---@return broker.ClientOpts
 local function client_opts(cg, name)
+    local opts
     if name ~= nil then
-        return { connect = cg.endpoints[name], context = cg.ctx, timeout = 20, retries = 0 }
+        opts = { connect = cg.endpoints[name], context = cg.ctx, timeout = 20, retries = 0 }
+    else
+        opts = { connect = cg.all, context = cg.ctx, options = { immediate = true },
+            timeout = 0.5, retries = 40, backoff = 0.05 }
     end
-    return { connect = cg.all, context = cg.ctx, options = { immediate = true },
-        timeout = 0.5, retries = 40, backoff = 0.05 }
+    opts.server_key, opts.public_key, opts.secret_key =
+        cg.server_public, cg.admin_keys[1], cg.admin_keys[2]
+    return opts
 end
 
 ---@param cg table
@@ -292,11 +303,18 @@ g.before_each(function(cg)
         cg.endpoints[name] = 'tcp://127.0.0.1:' .. ports[i]
         cg.all[i] = cg.endpoints[name]
     end
+    cg.server_public, cg.server_secret = zmq.curve_keypair()
+    cg.admin_keys = { zmq.curve_keypair() }
     local lua_path = example .. '/?.lua;' .. (os.getenv('LUA_PATH') or ';')
-    cg.cluster = cluster:new(make_config(cg.endpoints), { env = { LUA_PATH = lua_path } },
-        { auto_cleanup = false })
+    cg.cluster = cluster:new(make_config(cg.endpoints, cg.server_secret),
+        { env = { LUA_PATH = lua_path } }, { auto_cleanup = false })
     cg.cluster:start()
     promote(cg, 'a')
+    -- The principal of the tests: every right.
+    cg.cluster.a:exec(function(k)
+        require('authz').put('admin', k, { produce = true, consume = true, groups = true,
+            queues = { produce = true, consume = true } })
+    end, { cg.admin_keys[1] })
     cg.ctx = zmq.context({ linger = 0 })
     cg.clients = {}
 end)
@@ -540,7 +558,7 @@ g.test_pending_write_not_duplicate = function(cg)
             box.cfg({ txn_synchro_timeout = to, txn_isolation = 'read-committed' })
             local replies = {}
             for i, r in ipairs(reqs) do
-                replies[i] = require('ha').handle({ i, unpack(r) })
+                replies[i] = require('ha').handle({ i, unpack(r) }, require('authz').metadata('admin'))
             end
             return replies
         end, { requests, timeout })
@@ -637,7 +655,8 @@ g.test_schema_ready = function(cg)
         return cg.cluster.b:exec(function()
             local ha = require('ha')
             ha.on_status()
-            return { ha.serving(), (ha.handle({ 1, 'CURSOR', 'g', 't', 0 }) or {}).code }
+            return { ha.serving(),
+                (ha.handle({ 1, 'CURSOR', 'g', 't', 0 }, require('authz').metadata('admin')) or {}).code }
         end)
     end
     t.assert_equals(state(), { false, 'NOT_LEADER' })
@@ -650,7 +669,8 @@ g.test_schema_ready = function(cg)
         t.assert(serves(cg, 'b'), 'b serves')
     end)
     t.assert_equals(cg.cluster.b:exec(function()
-        return { box.space.broker_acks.is_sync, (require('ha').handle({ 1, 'CURSOR', 'g', 't', 0 }) or {}).ok }
+        return { box.space.broker_acks.is_sync,
+            (require('ha').handle({ 1, 'CURSOR', 'g', 't', 0 }, require('authz').metadata('admin')) or {}).ok }
     end), { true, true })
 end
 

@@ -97,6 +97,7 @@ A failure is `{id, ok = false, code, message, ...}`. The codes are stable:
 | `OFFSET_OUT_OF_RANGE` | the offset is above `next` (in the reply), the offset the next message gets; COMMIT: at or above it |
 | `NOT_COMMITTED` | the commit failed and its transaction is rolled back (a WAL write that failed; on a replicaset, also the rollback of the synchronous queue: [README-ha.md](README-ha.md)) |
 | `NOT_LEADER` | on a replicaset only ([README-ha.md](README-ha.md)): this instance is not the writable leader |
+| `PENDING` | on a replicaset only ([README-ha.md](README-ha.md)), with `unknown = true`: the request met a write of its keys whose commit is still going on |
 | `INTERNAL` | the broker failed otherwise; the message says how |
 
 `client.lua` adds codes of its own: `TIMEOUT` (no reply to any attempt)
@@ -209,7 +210,8 @@ a SEEK to `earliest` or later. Messages are deleted some time after they
 expire: up to an interval later, and later still behind a large backlog.
 
 What the broker does not give: replication, failover, fencing of a stale
-leader (stage 3, [README-ha.md](README-ha.md)); push delivery (consumers poll FETCH) and flow control
+leader (stage 3, [README-ha.md](README-ha.md)); push delivery (consumers
+poll FETCH) and flow control
 beyond the ZeroMQ high-water marks (stage 5). A reply to a client that is
 gone, or whose queue in the ROUTER is full, is dropped by ZeroMQ; the
 client times out and retries.

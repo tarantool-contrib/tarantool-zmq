@@ -1,14 +1,24 @@
 # The broker of stage 3 (README-ha.md): a replicaset of three instances
-# with leader election and synchronous replication. From examples/broker,
-# after `tt package build` in the root of the checkout, one per terminal:
+# with leader election and synchronous replication, CURVE and principals
+# as in config.yaml (stage 4). From examples/broker, after
+# `tt package build` in the root of the checkout, one per terminal:
 #
+#   export BROKER_SECRET_KEY=...   # the broker's CURVE secret key, Z85
 #   tt run --name broker-a --config config-ha.yaml
 #   tt run --name broker-b --config config-ha.yaml
 #   tt run --name broker-c --config config-ha.yaml
 #
-# The data of each goes to var/lib/<name>/ of the current directory. The
+# The three share the broker's key: a client knows one server key. The
+# data of each goes to var/lib/<name>/ of the current directory. The
 # leader listens on its own endpoint of the three below; clients connect to
-# all three with immediate = true.
+# all three with immediate = true. Principals are put on the leader
+# (README.md, Running it) and replicated to the others.
+config:
+  context:
+    broker_secret:
+      from: env
+      env: BROKER_SECRET_KEY
+
 credentials:
   users:
     replicator:
@@ -51,8 +61,10 @@ replication:
   # 2 of 3: one instance may be down.
   synchro_quorum: 2
 
-# `ha` after `broker` and `queue`: it makes their spaces synchronous, and
-# zmq.role last, so that the schema exists before the socket opens.
+# `ha` after `broker` and `queue`: it makes their spaces synchronous and
+# fences the fibers of the broker that serve; zmq.role last, so that the
+# schema and the fencing exist before the socket opens (and the broker
+# first, as in config.yaml, for its ZAP handler).
 roles: [broker, queue, ha, zmq.role]
 
 roles_cfg:
@@ -61,6 +73,10 @@ roles_cfg:
       ttl: 604800
       max_messages: 1000000
       interval: 1
+    context: broker
+    sockets: [broker]
+    workers: 64
+    zap: {workers: 4, timeout: 1}
   queue:
     default: {visibility_timeout: 30, max_attempts: 5, acked_retention: 3600}
 
@@ -73,41 +89,43 @@ groups:
             iproto: {listen: [{uri: '127.0.0.1:3311'}]}
             roles_cfg:
               zmq.role:
+                context: {name: broker}
                 on_change: ha.on_change
                 sockets:
                   broker:
                     type: router
                     bind: 'tcp://127.0.0.1:5591'
                     when: rw            # the leader listens; it is not fencing
-                    handler: ha.handle  # the fencing: README-ha.md
-                    on_error: broker.on_error
-                    decode: true
-                    workers: 64
+                    # No handler: the broker serves it, fenced by ha
+                    # (README-ha.md).
+                    options:
+                      curve_server: true
+                      curve_secretkey: '{{ context.broker_secret }}'
           broker-b:
             iproto: {listen: [{uri: '127.0.0.1:3312'}]}
             roles_cfg:
               zmq.role:
+                context: {name: broker}
                 on_change: ha.on_change
                 sockets:
                   broker:
                     type: router
                     bind: 'tcp://127.0.0.1:5592'
                     when: rw
-                    handler: ha.handle
-                    on_error: broker.on_error
-                    decode: true
-                    workers: 64
+                    options:
+                      curve_server: true
+                      curve_secretkey: '{{ context.broker_secret }}'
           broker-c:
             iproto: {listen: [{uri: '127.0.0.1:3313'}]}
             roles_cfg:
               zmq.role:
+                context: {name: broker}
                 on_change: ha.on_change
                 sockets:
                   broker:
                     type: router
                     bind: 'tcp://127.0.0.1:5593'
                     when: rw
-                    handler: ha.handle
-                    on_error: broker.on_error
-                    decode: true
-                    workers: 64
+                    options:
+                      curve_server: true
+                      curve_secretkey: '{{ context.broker_secret }}'

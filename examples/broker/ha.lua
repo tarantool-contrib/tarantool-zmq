@@ -1,19 +1,19 @@
 -- The HA layer of examples/broker, stage 3: the broker and the queues on a
 -- Tarantool 3 replicaset with leader election and synchronous replication.
 --
--- It is a Tarantool 3 role (validate, apply, stop) and the handler of the
--- broker's ROUTER socket in config-ha.yaml: `handle(request)` checks that
--- this instance is the writable leader, hands the request to
--- queue.handle() (which hands the stream operations to broker.handle()),
--- and checks again right before it returns the reply, so that an instance
--- that stopped being the leader meanwhile delivers and acknowledges
--- nothing. README-ha.md states every guarantee; this file is the
--- implementation of the fencing, of the error codes of a synchronous
--- commit and of the schema setup on a new leader.
+-- It is a Tarantool 3 role (validate, apply, stop) and the fencing of the
+-- fibers that serve the broker's ROUTER sockets (broker.fence): they ask
+-- it whether this instance is the writable leader before they hand a
+-- request to broker.handle() (which routes the queue ops to queue.lua),
+-- and again right before they send the reply, so that an instance that
+-- stopped being the leader meanwhile delivers and acknowledges nothing.
+-- README-ha.md states every guarantee; this file is the implementation of
+-- the fencing, of the error codes of a synchronous commit and of the
+-- schema setup on a new leader.
 --
--- With the role `ha` in the config, broker.lua and queue.lua make their
--- spaces synchronous (`is_sync`): a commit returns only once a quorum of
--- the replicaset has the transaction (README-ha.md, Guarantees).
+-- With the role `ha` in the config, broker.lua, queue.lua and authz.lua
+-- make their spaces synchronous (`is_sync`): a commit returns only once a
+-- quorum of the replicaset has the transaction (README-ha.md, Guarantees).
 local fiber = require('fiber')
 local log = require('log')
 
@@ -35,12 +35,15 @@ M.test_hooks = {}
 ---@field name fun(self: ha.Fiber, name: string)
 ---@field cancel fun(self: ha.Fiber)
 
--- The spaces of broker.lua and queue.lua, all synchronous under the role.
+-- The spaces of broker.lua, queue.lua and authz.lua, all synchronous
+-- under the role.
 local SPACES = { 'broker_messages', 'broker_partitions', 'broker_cursors',
-    'broker_acks', 'broker_queue' }
+    'broker_acks', 'broker_queue', 'broker_principals' }
 
--- The indexes of each space, as broker.lua and queue.lua make them.
+-- The indexes of each space, as broker.lua, queue.lua and authz.lua make
+-- them.
 local INDEXES = {
+    broker_principals = { 'primary', 'public_key' },
     broker_messages = { 'primary', 'dedup' },
     broker_partitions = { 'primary' },
     broker_cursors = { 'primary' },
@@ -57,9 +60,11 @@ local SETUP_BACKOFF_FIRST, SETUP_BACKOFF_MAX = 0.05, 1
 local READS = { FETCH = true, CURSOR = true }
 
 -- Replies that the last check lets through, leader or not: they hold
--- whatever the instance is (BAD_REQUEST), or say that nothing was done
--- (NOT_COMMITTED: the transaction was rolled back, for good).
-local KEEP = { BAD_REQUEST = true, NOT_COMMITTED = true, NOT_LEADER = true }
+-- whatever the instance is (BAD_REQUEST, UNAUTHENTICATED, FORBIDDEN: the
+-- request was refused before anything was done), or say that nothing was
+-- done (NOT_COMMITTED: the transaction was rolled back, for good).
+local KEEP = { BAD_REQUEST = true, UNAUTHENTICATED = true, FORBIDDEN = true,
+    NOT_COMMITTED = true, NOT_LEADER = true }
 
 -- Errors of a transaction that rolled it back, for good: nothing of it is
 -- or will be committed anywhere.
@@ -249,31 +254,36 @@ local function confirmed_take(reply)
     return reply
 end
 
----The handler of the broker's ROUTER socket under the role (config-ha.yaml):
----as queue.handle(), between two checks of the leader. A request that
----comes while this instance is not the serving leader gets NOT_LEADER and
----is not handled. After the operation, right before the reply is returned
----(and then sent by serve()), the check is made again: if it fails, the
----reply is NOT_LEADER instead, with `unknown = true` for an operation
----that may have changed something (a write answered `ok`) or whose reply
----already said that its outcome is unknown (a commit that stopped
----waiting), and the instance stops serving.
+---The first check, before the request is handled: a request that comes
+---while this instance is not the serving leader gets NOT_LEADER and is not
+---handled; nil lets it through.
 ---@param request any
 ---@return table?
-function M.handle(request, ...)
-    local id, op
-    if type(request) == 'table' then
-        id, op = request[1], request[2]
-    end
+local function admit(request)
+    local id = type(request) == 'table' and request[1] or nil
     if not (serving and M.is_leader()) then
         return not_leader(id, false)
     end
     if not quorum_registered() then
         return not_leader(id, false, 'the replicaset has fewer instances than its quorum yet')
     end
-    local reply = require('queue').handle(request, ...)
-    if reply == nil then
-        return nil
+    return nil
+end
+
+---The last check, after the operation, right before the serving fiber
+---sends the reply: if it fails, the reply is NOT_LEADER instead, with
+---`unknown = true` for an operation that may have changed something (a
+---write answered `ok`) or whose reply already said that its outcome is
+---unknown (a commit that stopped waiting), and the instance stops serving.
+---Nothing yields from the check to the return, and the fiber sends the
+---reply at once.
+---@param request any
+---@param reply table
+---@return table
+local function release(request, reply)
+    local id, op
+    if type(request) == 'table' then
+        id, op = request[1], request[2]
     end
     local hook = M.test_hooks.before_reply
     if hook ~= nil then
@@ -291,6 +301,27 @@ function M.handle(request, ...)
         return not_leader(id, reply.unknown == true or (reply.ok == true and not READS[op]))
     end
     return reply
+end
+
+---The fencing of the broker's serving fibers under the role.
+---@type broker.Fence
+local fence = { admit = admit, release = release }
+
+---A request handled as the serving fibers do under the role, between the
+---two checks (for tests): its reply, nil if it gets none.
+---@param request any
+---@param meta? table<string, string> the metadata of the request's message (authz.metadata())
+---@return table?
+function M.handle(request, meta)
+    local refused = admit(request)
+    if refused ~= nil then
+        return refused
+    end
+    local reply = require('broker').handle(request, meta)
+    if reply == nil then
+        return nil
+    end
+    return release(request, reply)
 end
 
 ---Make synchronous the spaces of the broker and the queues that were made
@@ -466,6 +497,7 @@ function M.apply(cfg)
     elseif not try_setup() then
         retry_setup()
     end
+    require('broker').fence = fence
     if watcher == nil then
         watcher = box.watch('box.status', function()
             M.on_status()
@@ -476,6 +508,10 @@ end
 ---Role: stop serving.
 function M.stop()
     serving, schema_ready = false, false
+    local broker = package.loaded.broker
+    if broker ~= nil and broker.fence == fence then
+        broker.fence = nil
+    end
     if setup_fiber ~= nil then
         setup_fiber:cancel()
         setup_fiber = nil
