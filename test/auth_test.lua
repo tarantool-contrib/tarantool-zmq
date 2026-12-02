@@ -146,6 +146,23 @@ local function start(cg, handler, opts)
     return z
 end
 
+---A function that sends a ZAP request (its frames after the delimiter) to
+---the handler of `ctx` as libzmq would, and returns the reply's frames.
+---@param ctx zmq.Context
+---@return fun(frames: string[]): string[]
+local function asker(ctx)
+    local d = assert(ctx:socket('dealer', { connect = zmq.auth.ENDPOINT, linger = 0 }))
+    return function(frames)
+        local parts = { '' }
+        for _, f in ipairs(frames) do parts[#parts + 1] = f end
+        assert(d:send_multipart(parts, 1))
+        local r = assert(d:recv_multipart(2))
+        t.assert_equals(r[1], '')
+        table.remove(r, 1)
+        return r
+    end
+end
+
 local USERS = { alice = 'secret-pw' }
 
 ---A PLAIN handler of USERS; the requests it got go to `seen`.
@@ -345,6 +362,43 @@ g.test_bad_results = function(cg)
     t.assert_equals(handshake(mon), 'ok')
 end
 
+-- What the application reads is what the handler returned, whole: libzmq
+-- gives properties as C strings, so a NUL would cut them short.
+g.test_nul_and_lengths = function(cg)
+    local result
+    start(cg, function()
+        return unpack(result, 1, result.n or #result)
+    end)
+    local srv, ep, mon = server(cg.ctx, { plain_server = true })
+    local function try(r)
+        result = r
+        client(cg.ctx, ep, { plain_username = 'alice', plain_password = 'x' })
+        return handshake(mon)
+    end
+    t.assert_equals({ try({ true, 'alice\0admin' }) }, { 'handshake_failed_auth', 500 })
+    t.assert_equals({ try({ true, 'alice', { ['X-Tenant'] = 't1\0t2' } }) },
+        { 'handshake_failed_auth', 500 })
+    t.assert_equals({ try({ true, string.rep('u', 256) }) },
+        { 'handshake_failed_auth', 500 })
+    -- The longest user id and a long value come whole.
+    local user, value = string.rep('u', 255), string.rep('v', 1000) .. '\1\255'
+    result = { true, user, { ['X-Tenant'] = value } }
+    local c = client(cg.ctx, ep, { plain_username = 'alice', plain_password = 'x' })
+    t.assert_equals(handshake(mon), 'ok')
+    assert(c:send('m', 1))
+    local data, meta = srv:recv({ timeout = 2, meta = { 'X-Tenant' } })
+    t.assert_equals(data, 'm')
+    t.assert_equals(meta['User-Id'], user)
+    t.assert_equals(meta['X-Tenant'], value)
+
+    -- The status text: printable ASCII, 255 bytes at most.
+    local ask = asker(cg.ctx)
+    result = { false, 'no\0pe\n\200' .. string.rep('x', 300) }
+    local r = ask({ '1.0', '1', 'd', '', '', 'NULL' })
+    t.assert_equals(r[3], '400')
+    t.assert_equals(r[4], 'no?pe??' .. string.rep('x', 248))
+end
+
 g.test_handler_error = function(cg)
     local calls = 0
     start(cg, function(req)
@@ -536,16 +590,7 @@ g.test_protocol = function(cg)
         seen = seen + 1
         return true, 'u'
     end)
-    local d = assert(cg.ctx:socket('dealer', { connect = zmq.auth.ENDPOINT, linger = 0 }))
-    local function ask(frames)
-        local parts = { '' }
-        for _, f in ipairs(frames) do parts[#parts + 1] = f end
-        assert(d:send_multipart(parts, 1))
-        local r = assert(d:recv_multipart(2))
-        t.assert_equals(r[1], '')
-        table.remove(r, 1)
-        return r
-    end
+    local ask = asker(cg.ctx)
     t.assert_equals(ask({ '1.0', '7', 'd', '10.0.0.1', '', 'NULL' }),
         { '1.0', '7', '200', 'OK', 'u', '' })
     local lines = errors_logged(function()

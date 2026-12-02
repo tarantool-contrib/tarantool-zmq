@@ -456,8 +456,8 @@ What it returns:
 
 | | |
 |---|---|
-| `true, user_id[, metadata]` | 200: admitted. `user_id` is required for PLAIN and CURVE; `metadata` is a table of strings |
-| `false[, reason]` | 400: refused |
+| `true, user_id[, metadata]` | 200: admitted. `user_id` is required for PLAIN and CURVE, at most 255 bytes without NUL; `metadata` is a table of byte strings without NUL |
+| `false[, reason]` | 400: refused. A `reason` goes into the status text as printable ASCII (`?` for any other byte), at most 255 bytes; libzmq does not pass it to the client |
 | `nil[, reason]` | 300: a temporary failure (a backend is unavailable); PLAIN and CURVE disconnect the client without an ERROR command, and it reconnects |
 | an error, anything else | 500: refused, logged with the mechanism, domain and address only, never the credentials |
 | nothing within `timeout` | 500, logged; the handler fiber is cancelled and a late result is dropped. It is a fiber timeout: CPU-bound Lua is not interrupted |
@@ -465,6 +465,9 @@ What it returns:
 A request of another version than 1.0, or a malformed one, gets 400 and is
 logged. The connection gets `user_id` and the metadata as properties of its
 messages: `sock:recv({meta = {'X-Tenant'}})` returns them with `User-Id`.
+libzmq hands a property to the application as a C string, so a `user_id`
+or a metadata value with a NUL in it is an error of the handler (500), not
+a value cut short.
 Metadata names are ZMTP property names (1 to 255 of `A-Za-z0-9-_.+`); the
 names libzmq sets (`User-Id`, `Socket-Type`, `Routing-Id`, `Peer-Address`,
 `Identity`) are refused, and so is metadata of more than 64 KiB: an error of

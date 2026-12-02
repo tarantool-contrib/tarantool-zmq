@@ -85,8 +85,9 @@ end
 
 ---The metadata frame of a reply: ZMTP properties, each a name of 1 to 255
 ---bytes of [A-Za-z0-9-_.+], its length in one byte before it, and a value
----of any bytes, its length in 4 big-endian bytes before it. Raises on a
----table that is not that.
+---of bytes without NUL (libzmq gives a property to the application as a C
+---string), its length in 4 big-endian bytes before it. Raises on a table
+---that is not that.
 ---@param metadata any
 ---@return string
 local function encode_metadata(metadata)
@@ -110,6 +111,9 @@ local function encode_metadata(metadata)
             error(('zmq.auth: metadata %q must be a string, got %s'):format(name,
                 type(value)), 0)
         end
+        if value:find('\0', 1, true) then
+            error(('zmq.auth: metadata %q holds a NUL'):format(name), 0)
+        end
         names[#names + 1] = name
     end
     -- A stable order, for the same frame from the same table.
@@ -127,6 +131,18 @@ local function encode_metadata(metadata)
 end
 
 -- }}}
+
+-- The longest user id and status text: RFC 27 makes them strings of at
+-- most 255 characters.
+local TEXT_MAX = 255
+
+---A status text as a reply carries it: printable ASCII, a '?' for any
+---other byte, at most TEXT_MAX bytes.
+---@param text string
+---@return string
+local function status_text(text)
+    return (text:sub(1, TEXT_MAX):gsub('[^\32-\126]', '?'))
+end
 
 -- {{{ The handler
 
@@ -172,8 +188,8 @@ local zap_mt = {
 ---@param metadata? string
 ---@return string[]
 local function reply(id, code, text, user_id, metadata)
-    return { ZAP_VERSION, id, code, text or STATUS_TEXT[code], user_id or '',
-        metadata or '' }
+    return { ZAP_VERSION, id, code, text and status_text(text) or STATUS_TEXT[code],
+        user_id or '', metadata or '' }
 end
 
 ---What the log says of a request: never its credentials.
@@ -237,6 +253,10 @@ local function reply_of(req, id, ok, a, b)
         end
         if (a == nil or a == '') and req.mechanism ~= 'NULL' then
             error(('zmq.auth: an allow of %s needs a user id'):format(req.mechanism), 0)
+        end
+        if a ~= nil and (#a > TEXT_MAX or a:find('\0', 1, true)) then
+            error(('zmq.auth: the user id must be at most %d bytes without NUL')
+                :format(TEXT_MAX), 0)
         end
         return reply(id, '200', nil, a, encode_metadata(b))
     elseif ok == false or ok == nil then
