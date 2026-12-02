@@ -600,3 +600,67 @@ g.test_fenced_unknown_kept = function(cg)
     t.assert_equals(offset, nil)
     t.assert_covers(err, { code = 'NOT_LEADER', unknown = true })
 end
+
+-- The client against fake instances: two ROUTERs of the test process.
+local gc = t.group('broker_ha_client')
+
+gc.before_each(function(cg)
+    cg.ctx = zmq.context({ linger = 0 })
+    local ports = free_ports(2)
+    cg.routers, cg.eps = {}, {}
+    for i = 1, 2 do
+        cg.eps[i] = 'tcp://127.0.0.1:' .. ports[i]
+        cg.routers[i] = assert(cg.ctx:socket('router', { bind = cg.eps[i], linger = 0 }))
+    end
+end)
+
+gc.after_each(function(cg)
+    if cg.client ~= nil then
+        cg.client:close()
+    end
+    for _, r in ipairs(cg.routers or {}) do
+        r:close(0)
+    end
+    cg.ctx:term(0)
+end)
+
+-- Attempt 1 gets its reply late, attempt 2 a NOT_LEADER; the late OK comes
+-- during the backoff after the NOT_LEADER: it is the reply of the call,
+-- which sends nothing more.
+gc.test_late_reply_during_backoff = function(cg)
+    local frames = 0
+    for i = 1, 2 do
+        fiber.create(function(router)
+            while not router:is_closed() do
+                local parts = router:recv_multipart(0.05)
+                if parts ~= nil then
+                    frames = frames + 1
+                    local n = frames
+                    local req = require('msgpack').decode(parts[2])
+                    fiber.create(function()
+                        local reply
+                        if n == 1 then
+                            fiber.sleep(0.5)
+                            reply = { id = req[1], ok = true, offset = 5, duplicate = false }
+                        else
+                            reply = { id = req[1], ok = false, code = 'NOT_LEADER',
+                                message = 'this instance is not the writable leader' }
+                        end
+                        if not router:is_closed() then
+                            router:send_multipart({ parts[1], require('msgpack').encode(reply) })
+                        end
+                    end)
+                end
+            end
+        end, cg.routers[i])
+    end
+    cg.client = assert(client.new({ connect = cg.eps, context = cg.ctx,
+        options = { immediate = true }, timeout = 0.3, retries = 3, backoff = 2 }))
+    -- Both connections complete: the DEALER sends to each in turn.
+    fiber.sleep(0.3)
+    local started = fiber.clock()
+    t.assert_equals({ cg.client:publish('t', 0, 'p', 1, 'm') }, { 5, false })
+    t.assert_lt(fiber.clock() - started, 1.5)
+    fiber.sleep(0.2)
+    t.assert_equals(frames, 2)
+end

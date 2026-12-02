@@ -96,8 +96,13 @@ That of stages 1 and 2, with three more codes:
 
 `client.lua` sends a request again, the same frame, after a `NOT_LEADER`,
 `backoff` seconds later (0.1 by default), as an attempt of its own (it
-counts in `retries`). When it gives up, the error has `unknown = true` if
-any attempt got no reply or a `NOT_LEADER` with `unknown`.
+counts in `retries`). The call takes the replies to all its attempts until
+it ends: a late reply to an earlier attempt, one that comes during the
+backoff or before a resend, is the reply, and nothing more is sent (the
+test: attempt 1 answered late by one instance, attempt 2 refused by the
+other, the late `ok` during the backoff). When it gives up, the error has
+`unknown = true` if any attempt got no reply or a `NOT_LEADER` with
+`unknown`.
 
 ## Guarantees
 

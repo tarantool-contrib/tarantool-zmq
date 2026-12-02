@@ -22,9 +22,10 @@
 -- the list of the endpoints of every instance, with `options =
 -- {immediate = true}` (which also drops the replies not read yet when a
 -- connection ends: retries cover it). A NOT_LEADER reply is sent again,
--- after `backoff` seconds, as an attempt of its own; a failure that
--- answers one attempt while another attempt got no answer has
--- `unknown = true`, as that one may have been done.
+-- after `backoff` seconds, as an attempt of its own; a late reply to an
+-- earlier attempt that comes meanwhile is the reply, and nothing more is
+-- sent. A failure that answers one attempt while another attempt got no
+-- answer has `unknown = true`, as that one may have been done.
 --
 --   local client = require('client')
 --   local c = assert(client.new({ connect = 'tcp://127.0.0.1:5590',
@@ -83,8 +84,10 @@ Client.__index = Client
 
 local M = {}
 
----Read the replies and hand each to the call of its id. A reply to no call
----waiting (it gave up, or an earlier attempt was answered) is dropped.
+---Read the replies and hand each to the call of its id, which stays
+---registered until the call ends, across its backoffs and retries: a late
+---reply to an earlier attempt reaches it too. A reply to no call (it
+---ended) is dropped.
 ---@param self broker.Client
 local function read_loop(self)
     while true do
@@ -97,7 +100,6 @@ local function read_loop(self)
         elseif type(reply) == 'table' then
             local ch = self.pending[reply.id]
             if ch ~= nil then
-                self.pending[reply.id] = nil
                 ch:put(reply, 0)
             end
         end
@@ -144,45 +146,68 @@ end
 
 ---The attempts of a request: the reply (the last NOT_LEADER when every
 ---attempt got one), or nil; the attempts sent; and the replies that said
----their attempt did nothing (a NOT_LEADER without `unknown`).
+---their attempt did nothing (a NOT_LEADER without `unknown`). `ch` gets
+---the replies to every attempt, in the order they come: a reply other
+---than NOT_LEADER, to any attempt, is the reply of the request, also one
+---that comes during a backoff or before a resend.
 ---@param self broker.Client
----@param id integer
 ---@param frame string
 ---@param ch broker.Channel
 ---@return table? reply
 ---@return integer sent
 ---@return integer refused
-local function attempts(self, id, frame, ch)
+local function attempts(self, frame, ch)
     local sent, refused = 0, 0
     local last
+    ---The next reply within `timeout`: true and the reply of the request,
+    ---or false after a NOT_LEADER (counted), or nil (none came).
+    ---@param timeout number
+    ---@return boolean?
+    ---@return table?
+    local function next_reply(timeout)
+        local reply = ch:get(timeout)
+        if reply == nil then
+            return nil
+        elseif reply.code ~= 'NOT_LEADER' then
+            return true, reply
+        end
+        last = reply
+        if not reply.unknown then
+            refused = refused + 1
+        end
+        return false
+    end
     for attempt = 0, self.retries do
-        if self.socket:is_closed() then
+        -- The replies that came to earlier attempts meanwhile.
+        repeat
+            local early, early_reply = next_reply(0)
+            if early then
+                return early_reply, sent, refused
+            end
+        until early == nil
+        if self.socket:is_closed() or ch:is_closed() then
             break
         end
-        -- A reply takes the call out of pending: back in for this attempt.
-        self.pending[id] = ch
         local deadline = fiber.clock() + self.timeout
         if self.socket:send(frame, self.timeout) then
             sent = sent + 1
         end
         -- Whether the send went or not: a reply to an earlier attempt may
         -- have come meanwhile, or come in the rest of this attempt.
-        local reply = ch:get(math.max(0, deadline - fiber.clock()))
-        if reply ~= nil and reply.code ~= 'NOT_LEADER' then
+        local done, reply = next_reply(math.max(0, deadline - fiber.clock()))
+        if done then
             return reply, sent, refused
-        end
-        if reply ~= nil then
+        elseif done == false and attempt < self.retries then
             -- Not the leader: the next attempt goes to another instance,
-            -- or to this one when it is the leader again.
-            last = reply
-            if not reply.unknown then
-                refused = refused + 1
-            end
-            if attempt < self.retries then
-                fiber.sleep(self.backoff)
-            end
-        elseif ch:is_closed() then
-            break
+            -- or to this one when it is the leader again; a reply to an
+            -- earlier attempt that comes meanwhile ends the request.
+            local until_ = fiber.clock() + self.backoff
+            repeat
+                done, reply = next_reply(math.max(0, until_ - fiber.clock()))
+                if done then
+                    return reply, sent, refused
+                end
+            until done == nil
         end
     end
     return last, sent, refused
@@ -201,8 +226,10 @@ function Client:request(op, ...)
     -- Encoded now, once: the caller may change its tables while it waits,
     -- a retry is still this request.
     local frame = mp.encode({ id, op, ... })
-    local ch = fiber.channel(1) --[[@as broker.Channel]]
-    local ok, reply, sent, refused = pcall(attempts, self, id, frame, ch)
+    -- Room for a reply to every attempt: none is dropped.
+    local ch = fiber.channel(self.retries + 1) --[[@as broker.Channel]]
+    self.pending[id] = ch
+    local ok, reply, sent, refused = pcall(attempts, self, frame, ch)
     self.pending[id] = nil
     if not ok then
         error(reply, 0)
