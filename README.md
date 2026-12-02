@@ -898,7 +898,11 @@ port still taken) is logged, raises an alert of the config (namespace
 twice as long each time, up to 30 s, until it opens or its `when` no longer
 holds. Tarantool 3.9 and later also see it in the role's health check
 (`health_check()` of the role fails while a socket that is to be open is
-not).
+not). A retry opens the socket as the config says, not as a change that
+failed left it, and on the addresses it had (`tcp://host:*` its port): a
+bind error, such as a port that another listener took meanwhile, keeps
+that address for the next retry, until the socket opens on it or a reload
+drops that bind.
 
 **Discovery.** A target of `connect` is resolved from the cluster config
 at validate and apply (a change on the other side comes with the reload of
@@ -1023,7 +1027,7 @@ running: ...`, and the health check fails (`context.zap: ...`) while the
 handler does not run. It is retried as a socket that failed outside of
 apply is (an alert of the config, `zmq.role: zap: ...; retrying`, after the
 first retry fails); once it runs, the protected sockets open, on the
-addresses they had if a change of the handler closed them.
+addresses they had if a restart of the handler closed them.
 
 The connections that a handler admitted stay when it is removed or its
 function swapped; when it restarts, those of the protected sockets close

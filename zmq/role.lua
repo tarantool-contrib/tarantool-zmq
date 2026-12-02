@@ -1506,10 +1506,26 @@ local function sync_monitor(e)
     end
 end
 
+---What the socket has bound, to bind again: a bind of the config -> its
+---address. Not an ipc://* bind: libzmq makes a directory of its own for
+---its path and removes it on close, so it is bound anew (a new path).
+---@param e zmq.role.Entry
+---@return table<string, string>
+local function copy_bound(e)
+    local had = {}
+    for ep, addr in pairs(e.bound) do
+        local t, address = split_endpoint(ep)
+        if not (t == 'ipc' and address ~= nil and address:sub(1, 1) == '*') then
+            had[ep] = addr
+        end
+    end
+    return had
+end
+
 ---Open the socket of the entry and start its server: open only once the
----server runs. Its binds go to the addresses of `pin`, else of `e.pin`
----(once: it is dropped, as `e.rebind`; kept while the ZAP handler it
----needs does not run).
+---server runs. Its binds go to the addresses of `pin`, else of `e.pin`.
+---`e.pin` (and `e.rebind`) is dropped once the socket is open, and kept
+---while it fails to open: a bind error does not lose a saved port.
 ---@param e zmq.role.Entry
 ---@param rebind? boolean its binds may have been closed just before
 ---@param pin? table<string, string>
@@ -1522,15 +1538,18 @@ local function open_entry(e, rebind, pin)
     end
     pin = pin or e.pin
     rebind = rebind or e.rebind
-    e.pin, e.rebind = nil, nil
     local opened, err = open_socket(e.name, e.spec, rebind, pin)
     if opened == nil then
         return nil, err
     end
     adopt(e, opened)
+    e.pin, e.rebind = nil, nil
     local ok, serr = start_server(e)
     if not ok then
+        -- Its addresses stay for the next open.
+        local had = copy_bound(e)
         server_failed(e, serr --[[@as string]])
+        e.pin, e.rebind = had, true
         return nil, serr
     end
     return true
@@ -1923,22 +1942,6 @@ local function needs_reopen(old, new)
         not same(old.options, new.options)
 end
 
----What the socket has bound, to bind again: a bind of the config -> its
----address. Not an ipc://* bind: libzmq makes a directory of its own for
----its path and removes it on close, so it is bound anew (a new path).
----@param e zmq.role.Entry
----@return table<string, string>
-local function copy_bound(e)
-    local had = {}
-    for ep, addr in pairs(e.bound) do
-        local t, address = split_endpoint(ep)
-        if not (t == 'ipc' and address ~= nil and address:sub(1, 1) == '*') then
-            had[ep] = addr
-        end
-    end
-    return had
-end
-
 ---Whether going from what the socket has to `spec` removes an address in
 ---one direction and adds it in the other (a bind becomes a connect, or a
 ---connect a bind): the same tcp port, inproc name or ipc file, the old
@@ -2143,6 +2146,8 @@ local function reopen(e, spec)
     err = ('%s; the old socket failed to open again: %s'):format(err, rerr)
     e.spec = spec
     e.status, e.error = 'failed', err
+    -- The addresses it had, for the next open.
+    e.pin, e.rebind = had, true
     return nil, err
 end
 
@@ -2460,10 +2465,21 @@ local function apply_desired(d)
     end
     for _, e in pairs(state.sockets) do
         sync_monitor(e)
-        -- The addresses of a socket that did not open again, but one that
-        -- waits for the ZAP handler: it opens on them once it runs.
-        if e.sock ~= nil or zap_gate(e.spec) == nil then
+        -- A saved address stays until the socket opens on it, or until the
+        -- config no longer has its bind.
+        if e.sock ~= nil then
             e.pin, e.rebind = nil, nil
+        elseif e.pin ~= nil then
+            local pin = e.pin --[[@as table<string, string>]]
+            local keep = {} ---@type table<string, string>
+            for _, ep in ipairs((e.want or e.spec).bind) do
+                keep[ep] = pin[ep]
+            end
+            if next(keep) ~= nil then
+                e.pin = keep
+            else
+                e.pin, e.rebind = nil, nil
+            end
         end
     end
     if state.zap_spec == nil then

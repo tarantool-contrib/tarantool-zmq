@@ -755,3 +755,60 @@ g.test_retry_opens_what_the_config_says = function(cg)
     end), 'fresh')
     push:close(0)
 end
+
+g.test_saved_port_survives_bind_errors = function(cg)
+    local function cfg(zap)
+        return make_config({ i1 = { context = zap, sockets = { sec = {
+            type = 'pull', bind = 'tcp://127.0.0.1:*', options = {
+                curve_server = true, curve_secretkey = cg.server[2] } } } } })
+    end
+    local function sec()
+        return cg.cluster.i1:exec(function()
+            local st = require('zmq.role').status().sec
+            return { st.state, st.bind, st.error or '' }
+        end)
+    end
+    reload_ok(cg, cfg(ZAP_FIRST))
+    local before = sec()[2]
+    local port = assert(tonumber(before[1]:match(':(%d+)$'))) --[[@as integer]]
+    -- The restart of the handler fails: sec is closed, its port saved.
+    cg.cluster.i1:exec(function()
+        local auth = require('zmq.auth') --[[@as table]]
+        local zap0 = auth.zap
+        rawset(auth, 'zap', function()
+            error('test failure', 0)
+        end)
+        local restore = (rawget(_G --[[@as table]], 'test_restore') or {}) --[[@as function[] ]]
+        rawset(_G --[[@as table]], 'test_restore', restore)
+        local function unbreak()
+            rawset(auth, 'zap', zap0)
+        end
+        restore[#restore + 1] = unbreak
+        rawset(_G --[[@as table]], 'test_unbreak', unbreak)
+    end)
+    t.assert_str_contains(reload(cg, cfg(ZAP_SECOND_3)).i1 or '', 'context.zap: ')
+    -- Another listener takes the port while the retries go on.
+    local squatter ---@type zmq.Socket?
+    t.helpers.retrying({ timeout = 5 }, function()
+        squatter = assert(cg.ctx:socket('pull', { bind = tcp(port), linger = 0 }))
+    end)
+    cg.cluster.i1:exec(function()
+        local unbreak = rawget(_G --[[@as table]], 'test_unbreak') --[[@as fun()]]
+        unbreak()
+    end)
+    t.helpers.retrying({ timeout = 10 }, function()
+        t.assert_str_contains(sec()[3], 'Address already in use')
+    end)
+    -- The next retries fail too: never on another port.
+    local fiber = require('fiber')
+    local deadline = fiber.clock() + 7
+    while fiber.clock() < deadline do
+        t.assert_equals(sec()[1], 'failed')
+        fiber.sleep(0.1)
+    end
+    assert(squatter):close(0)
+    t.helpers.retrying({ timeout = 40 }, function()
+        t.assert_equals(sec(), { 'open', before, '' })
+    end)
+    t.assert_equals(admitted(cg, cg.cluster.i1, port, cg.second), 'second')
+end
