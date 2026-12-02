@@ -659,6 +659,32 @@ g.test_latest = function(cg)
     t.assert_equals(code_of(ch:get(1)), errno.EPIPE)
 end
 
+-- The first get of a state takes a value that is in the channel at once,
+-- without waiting for its subscription (the broker held up); one put
+-- while it subscribes is not lost either. subscribe() still waits.
+g.test_latest_first_get_takes_the_value = function(cg)
+    local name = new_name(cg, 'latest-first')
+    local ch = assert(zmq.channel(name, { mode = 'latest' }))
+    t.assert(lib.chan_test_delay(name, 0.4))
+    fiber.sleep(0.01)
+    assert(ch:put('value'))
+    local v, err = ch:get(0.05)
+    t.assert_equals(v, 'value', tostring(err))
+    t.assert_equals(code_of(ch:subscribe(0.05)), errno.ETIMEDOUT)
+    t.assert(ch:subscribe(2))
+
+    local other = new_name(cg, 'latest-first-put')
+    local o = assert(zmq.channel(other, { mode = 'latest' }))
+    t.assert(lib.chan_test_delay(other, 0.4))
+    fiber.sleep(0.01)
+    fiber.create(function()
+        fiber.sleep(0.02)
+        assert(o:put('late'))
+    end)
+    v, err = o:get(0.1)
+    t.assert_equals(v, 'late', tostring(err))
+end
+
 ---VmRSS of the process, KiB; nil where there is no /proc.
 ---@return integer?
 local function rss_kib()

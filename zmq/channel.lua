@@ -30,6 +30,7 @@ local codec = require('zmq.codec')
 local lib = require('zmq.lib')
 
 local EAGAIN, EPIPE, ENOTSOCK = errno.EAGAIN, errno.EPIPE, errno.ENOTSOCK
+local ETIMEDOUT = errno.ETIMEDOUT
 
 -- lib.chan_state(): the flags of a channel.
 local CLOSED, DRAINED = 1, 2
@@ -660,6 +661,15 @@ end
 local function get_latest(att, timeout)
     local op = 'channel:get'
     local deadline = deadline_of(timeout)
+    if not att.subscribed then
+        -- A value in the channel is got without waiting for the
+        -- subscription (the broker may be behind).
+        local data, version = lib.chan_latest(att.ud, att.seen)
+        if data ~= nil then
+            att.seen = version --[[@as integer]]
+            return decode(att, data)
+        end
+    end
     if not att.subscribed and not is_drained(att) then
         local s, code = att.rsock, nil
         if s == nil then
@@ -671,6 +681,14 @@ local function get_latest(att, timeout)
         if s ~= nil then
             local ok, err = pump(att, deadline, nil, true, op)
             if not ok and err ~= nil and err.code ~= EPIPE then
+                -- A value put while it subscribed, which no tick told.
+                if err.code == ETIMEDOUT then
+                    local data, version = lib.chan_latest(att.ud, att.seen)
+                    if data ~= nil then
+                        att.seen = version --[[@as integer]]
+                        return decode(att, data)
+                    end
+                end
                 return nil, err --[[@as zmq.Error]]
             end
         end

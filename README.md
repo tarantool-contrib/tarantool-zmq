@@ -453,8 +453,10 @@ Modes:
   others). `put()` waits only while the broker thread is behind.
 * `latest`: a thread gets the newest value it has not got yet, and waits
   for a new one otherwise; values in between are skipped. A `get()` that
-  starts after a `put()` returned gets that value or a newer one. A thread
-  that subscribes gets the newest value at once. `put()` never waits and
+  starts after a `put()` returned gets that value or a newer one, also the
+  first `get()` of a thread, which does not wait for its subscription to
+  take a value in the channel. A thread that subscribes gets the newest
+  value at once. `put()` never waits and
   writes over the value before: the channel holds one value, whatever the
   producers do; `size` is ignored. The broker thread only wakes the
   getters (the value is not in a conflating zmq pipe: see Known issues).
