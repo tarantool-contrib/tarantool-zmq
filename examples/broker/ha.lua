@@ -387,9 +387,21 @@ local function release(request, reply)
     return reply
 end
 
+---The check of a push (flow.lua), right before its hand-over: whether
+---this instance is the serving leader, as the last check of release(); if
+---not, it stops serving. Nothing yields.
+---@return boolean
+local function serves()
+    if not (serving and M.is_leader()) then
+        serving = false
+        return false
+    end
+    return true
+end
+
 ---The fencing of the broker's serving fibers under the role.
 ---@type broker.Fence
-local fence = { admit = admit, release = release }
+local fence = { admit = admit, release = release, serves = serves }
 
 ---A request handled as the serving fibers do under the role, between the
 ---two checks (for tests): its reply, nil if it gets none.

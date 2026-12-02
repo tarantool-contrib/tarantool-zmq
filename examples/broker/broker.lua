@@ -647,10 +647,13 @@ end
 ---without): the serving fibers ask `admit(request)` before they handle a
 ---request, a reply that refuses it or nil, and `release(request, reply)`
 ---after, the reply to send in place of `reply`, which they send at once:
----nothing yields from the last check of release() to the send.
+---nothing yields from the last check of release() to the send. Pushes
+---(flow.lua) ask `serves()` right before each hand-over, which does not
+---yield: they go only while it is true.
 ---@class broker.Fence
 ---@field admit fun(request: any): broker.Reply?
 ---@field release fun(request: any, reply: broker.Reply): broker.Reply
+---@field serves? fun(): boolean
 
 ---@type broker.Fence?
 M.fence = nil

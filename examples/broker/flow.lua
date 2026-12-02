@@ -436,6 +436,17 @@ local function owns(sub)
     return s ~= nil and s.epoch == sub.epoch
 end
 
+---Whether this instance may push now: always without the role ha (no
+---fence of the broker); under it, only while it is the serving leader
+---(README-ha.md), so a demoted leader pushes nothing. It does not yield,
+---and is asked right before each hand-over.
+---@return boolean
+local function may_push()
+    local broker = package.loaded['broker']
+    local fence = broker ~= nil and broker.fence or nil
+    return fence == nil or fence.serves == nil or fence.serves()
+end
+
 ---Give back a delivery that a subscription claimed and will not push: the
 ---message is ready again at once, as a NACK with no delay makes it, in a
 ---transaction of its own, and the attempt it never delivered is taken
@@ -477,14 +488,18 @@ end
 ---Hand `value` over to libzmq for the session of `sub`, without waiting
 ---for anything: flow:send() with a timeout of 0 waits neither for a
 ---credit nor for room in the HWM of the peer, so nothing yields between
----the checks of the caller and the hand-over. 'sent'; 'gone' (the session
----is gone: the subscription ends); or 'retry' (no credit, or the HWM is
----full: the caller waits outside, with handoff_wait(), and checks
----everything again before the next try).
+---the checks of the caller and the hand-over, the last of them that of
+---the fence of the role ha. 'sent'; 'gone' (the session is gone: the
+---subscription ends); or 'retry' (no credit, the HWM is full, or this
+---instance is not the serving leader: the caller waits outside, with
+---handoff_wait(), and checks everything again before the next try).
 ---@param sub flow.Sub
 ---@param value table
 ---@return 'sent'|'gone'|'retry'
 local function handoff(sub, value)
+    if not may_push() then
+        return 'retry'
+    end
     local ok, sent, err = pcall(sub.flow.send, sub.flow, sub.peer, mp.encode(value), 0)
     if ok and sent then
         sub.pushed = sub.pushed + 1
@@ -616,6 +631,13 @@ local function queue_turn(sub)
     end
     local claim = sub.claim
     if claim == nil then
+        if not may_push() then
+            -- Not the serving leader: nothing to claim for a push. Waits
+            -- as a hand-over to be tried again does: `dirty` stays, for
+            -- when it serves again.
+            handoff_wait(sub)
+            return
+        end
         sub.dirty = false
         local reply = queue.handle({ 0, 'TAKE', sub.queue }, sub.meta)
         if reply == nil then

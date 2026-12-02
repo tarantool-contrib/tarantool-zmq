@@ -149,6 +149,15 @@ and ends the subscription when that reply comes.
   once: ready again, in a transaction of its own, with the attempt it
   never delivered taken back, as long as its token is still the delivery
   and its deadline has not passed (past it, expiry releases it).
+* **Only the serving leader pushes (stage 3).** Under the role `ha`
+  ([README-ha.md](README-ha.md)), SUBSCRIBE and CONSUME are fenced as any
+  request, and every push asks the fence again, last of the checks above
+  and with no yield before the hand-over: an instance that is not the
+  serving leader (demoted, or its HA setup not done) pushes nothing and
+  claims nothing; its subscriptions wait, as at a full HWM, and push again
+  if it serves again. What they read is read-confirmed, and a queue claim
+  is pushed only once it is confirmed. A consumer of a demoted leader
+  gets nothing until it subscribes on the new one.
 * **At least once, as before.** A stream subscription starts at the
   group's cursor and pushes in offset order, skipping the offsets the group
   has acknowledged above it; the consumer COMMITs as with FETCH, and what it

@@ -228,6 +228,8 @@ g.after_each(function(cg)
         end
         rawset(_G --[[@as table]], 'flow_fail', nil)
         rawset(_G --[[@as table]], 'flow_hold', false)
+        rawset(_G --[[@as table]], 'flow_serves', nil)
+        broker.fence = nil
         broker.apply(bcfg)
         queue.apply(qcfg)
     end, { BROKER_CFG, QUEUE_CFG })
@@ -334,6 +336,48 @@ g.test_slow_and_fast_stream = function(cg)
     -- New messages are pushed as they are published.
     assert(c:publish(topic, 0, unique('p'), 0, 'late'))
     t.assert_covers(receive(fast, 1, 5)[1], { offset = N, payload = 'late' })
+end
+
+-- Under the fence of the role ha, an instance that is not the serving
+-- leader pushes nothing: a stream and a queue subscription stop when it
+-- is demoted, and go on when it serves again. The fence here is a stub
+-- of the one of ha.lua, which serves while `_G.flow_serves` is not false.
+g.test_demoted_stops_pushing = function(cg)
+    local topic, queue = unique('t'), unique('q')
+    local c = new_client(cg)
+    local stream = new_consumer(cg)
+    assert(stream:subscribe(unique('g'), topic, 0))
+    local q = new_consumer(cg)
+    assert(q:consume(queue))
+    cg.server:exec(function()
+        rawset(_G --[[@as table]], 'flow_serves', true)
+        require('broker').fence = {
+            admit = function() return nil end,
+            release = function(_, reply) return reply end,
+            serves = function() return rawget(_G --[[@as table]], 'flow_serves') end,
+        }
+    end)
+    assert(c:publish(topic, 0, unique('p'), 0, 'a'))
+    assert(c:request('PUT', queue, unique('p'), 0, 'x'))
+    t.assert_covers(receive(stream, 1, 5)[1], { payload = 'a' })
+    t.assert_covers(receive(q, 1, 5)[1], { payload = 'x' })
+    -- Demoted: nothing is pushed, nothing is claimed.
+    cg.server:exec(function() rawset(_G --[[@as table]], 'flow_serves', false) end)
+    assert(c:publish(topic, 0, unique('p'), 0, 'b'))
+    assert(c:request('PUT', queue, unique('p'), 0, 'y'))
+    local m, err = stream:recv(0.5)
+    t.assert_equals(m, nil, 'a demoted instance pushed')
+    t.assert_covers(err, { code = 'TIMEOUT' })
+    m, err = q:recv(0.1)
+    t.assert_equals(m, nil, 'a demoted instance pushed')
+    t.assert_covers(err, { code = 'TIMEOUT' })
+    t.assert_equals(cg.server:exec(function(name)
+        return box.space.broker_queue.index.take:count({ name, 'ready' })
+    end, { queue }), 1, 'a demoted instance claimed')
+    -- Serving again: the pushes go on.
+    cg.server:exec(function() rawset(_G --[[@as table]], 'flow_serves', true) end)
+    t.assert_covers(receive(stream, 1, 5)[1], { payload = 'b' })
+    t.assert_covers(receive(q, 1, 5)[1], { payload = 'y' })
 end
 
 -- A slow WAL: with the bound of a producer at K, its K+1-th concurrent
