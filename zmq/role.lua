@@ -1191,8 +1191,12 @@ end
 ---@return string?
 local function app_handler_error(name, spec)
     local h = state.app_handlers[name]
-    if h == nil or spec.handler ~= nil or not SERVABLE[spec.type] then
+    if h == nil or spec.handler ~= nil then
         return nil
+    end
+    if not SERVABLE[spec.type] then
+        return 'the handler of zmq.role.serve() cannot serve it: ' ..
+            'a rep, router, pull, sub or dealer socket, not ' .. spec.type
     end
     if spec.type == 'rep' and (h.opts.workers or 1) ~= 1 then
         return 'the handler of zmq.role.serve() cannot serve it: ' ..

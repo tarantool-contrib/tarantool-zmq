@@ -1254,6 +1254,39 @@ g.test_validate_counts_sockets_per_mode = function(cg)
     t.assert_str_contains(errs.p or '', 'Too many open files')
 end
 
+g.test_app_handler_and_a_type_it_cannot_serve = function(cg)
+    local function config(stype)
+        return make_config(cg, { p = { sockets = {
+            jobs = { type = stype, bind = tcp(cg.ports.a) } } } })
+    end
+    reload_ok(cg, config('pull'))
+    local before = cg.cluster.p:exec(function()
+        local role = require('zmq.role')
+        local got = {}
+        rawset(_G --[[@as table]], 'test_got', got)
+        role.serve('jobs', function(msg) got[#got + 1] = msg end)
+        return tostring(role.socket('jobs'))
+    end)
+    -- A pub socket cannot be served: the reload fails for it.
+    local errs = reload(cg, config('pub'))
+    t.assert_str_contains(errs.p or '', 'sockets.jobs: the handler of zmq.role.serve() ' ..
+        'cannot serve it: a rep, router, pull, sub or dealer socket, not pub')
+    t.assert_equals(cg.cluster.p:exec(function()
+        local role = require('zmq.role')
+        return { tostring(role.socket('jobs')), role.status().jobs.state }
+    end), { before, 'open' })
+    local push = assert(cg.ctx:socket('push', { connect = tcp(cg.ports.a) }))
+    assert(push:send('one'))
+    t.helpers.retrying({ timeout = 5 }, function()
+        t.assert_equals(cg.cluster.p:exec(function()
+            return rawget(_G --[[@as table]], 'test_got')
+        end), { 'one' })
+    end)
+    -- Once the app stops its handler, the change goes through.
+    cg.cluster.p:exec(function() require('zmq.role').serve('jobs', nil) end)
+    reload_ok(cg, config('pub'))
+end
+
 -- What libzmq of the module (4.3.5) does with endpoints bound twice: a
 -- path a listener has can be bound again, by another socket or by the same
 -- one, and the close of the old listener leaves the file of the new one.
