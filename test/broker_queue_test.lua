@@ -370,6 +370,43 @@ g.test_dlq = function(cg)
     t.assert_equals({ c:put(q, p, 2, 'expired') }, { by_timeout, true })
 end
 
+-- The longest base name, 251 bytes, has a DLQ of 255 bytes: its messages
+-- move there and are taken and acknowledged from there. Longer names are a
+-- DLQ's or nothing.
+g.test_dlq_longest_name = function(cg)
+    local p = unique('p')
+    local q = unique('q')
+    q = q .. ('x'):rep(251 - #q)
+    local dlq = q .. '.dlq'
+    t.assert_equals({ #q, #dlq }, { 251, 255 })
+    set_policies(cg, { [q] = { max_attempts = 1 } })
+    local c = new_client(cg)
+    local id = assert(c:put(q, p, 1, 'a'))
+    local m = assert(c:take(q))
+    t.assert_equals({ c:nack(m.token) }, { true, true })
+    local d, err = c:take(dlq)
+    t.assert_equals(err, nil)
+    t.assert_covers(d, { msg_id = id, payload = 'a', attempt = 1 })
+    t.assert_equals({ c:ack(assert(d).token) }, { true, false })
+    -- Deduplication by the PUT's queue, after the move.
+    t.assert_equals({ c:put(q, p, 1, 'a') }, { id, true })
+    local _
+    _, err = c:put(dlq, p, 1, 'a')
+    t.assert_covers(err, { code = 'SEQ_CONFLICT', seq = 1 })
+    -- A DLQ's name may be put to directly, up to 255 bytes; any other name
+    -- is 251 bytes at most.
+    t.assert_equals({ c:take(dlq) }, {})
+    _, err = c:put(q .. 'y', p, 2, 'a')
+    t.assert_covers(err, { code = 'BAD_REQUEST' })
+    _, err = c:take(q .. 'y')
+    t.assert_covers(err, { code = 'BAD_REQUEST' })
+    _, err = c:take(dlq .. 'y')
+    t.assert_covers(err, { code = 'BAD_REQUEST' })
+    _, err = c:take(('x'):rep(252) .. '.dlq')
+    t.assert_covers(err, { code = 'BAD_REQUEST' })
+    t.assert(c:put(('z'):rep(251) .. '.dlq', p, 3, 'a'))
+end
+
 -- A consumer dies holding messages: they come back after the visibility
 -- timeout, to another consumer, and the dead one's tokens are stale.
 g.test_consumer_dies = function(cg)

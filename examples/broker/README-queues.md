@@ -43,8 +43,9 @@ map with the same `id` and `ok`.
 | `[id, 'ACK', token]` | `msg_id`, `duplicate` |
 | `[id, 'NACK', token, delay?]` | `msg_id`, `dlq`: the message is ready again `delay` seconds (0 by default) from now, or, after its last attempt, moved to the DLQ |
 
-`queue` is a string of 1 to 251 bytes with no NUL (so that `<queue>.dlq`
-fits in 255), `producer_id` one of 1 to 255; `seq` an integer from 0 to
+`queue` is a string with no NUL of 1 to 251 bytes, or up to 255 if it ends
+with `.dlq` (so that the DLQ of any queue can be named, in requests and in
+the config alike); `producer_id` one of 1 to 255 bytes; `seq` an integer from 0 to
 2^53 - 1 (a msgpack uint64 in that range too); `token` the 32 hex digits
 TAKE gave; `delay` a finite number of seconds, 0 or more. Queues need no
 declaration. The codes added to stage 1's:

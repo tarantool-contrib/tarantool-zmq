@@ -20,7 +20,7 @@ local PRINCIPAL = 'anonymous'
 
 local DLQ_SUFFIX = '.dlq'
 local MAX_NAME = 255                 -- bytes of a producer id
-local MAX_QUEUE = MAX_NAME - #DLQ_SUFFIX -- bytes of a queue, so that its DLQ's name fits
+local MAX_QUEUE = MAX_NAME - #DLQ_SUFFIX -- bytes of a base queue, so that its DLQ's name fits
 local BATCH = 1000                   -- messages the expiry fiber handles per read
 local MAX_TRIES = 32                 -- runs of a transaction that conflicts
 local MAX_INT = 2 ^ 53               -- integers above are not exact in a Lua number
@@ -431,9 +431,14 @@ end
 ---@type table<string, fun(v: any): any, string?>
 local ARGS = {}
 
+-- A queue name: a base queue of up to MAX_QUEUE bytes, or a DLQ (a name
+-- ending with DLQ_SUFFIX) of up to MAX_NAME, so that the DLQ of every base
+-- queue can be named. The same rule in requests and in the config.
 ARGS.queue = function(v)
-    if type(v) ~= 'string' or #v == 0 or #v > MAX_QUEUE or v:find('\0', 1, true) then
-        return nil, ('a string of 1 to %d bytes with no NUL'):format(MAX_QUEUE)
+    if type(v) ~= 'string' or #v == 0 or v:find('\0', 1, true) or
+        #v > (is_dlq(v) and MAX_NAME or MAX_QUEUE) then
+        return nil, ('a string with no NUL of 1 to %d bytes, or to %d if it ends with %s')
+            :format(MAX_QUEUE, MAX_NAME, DLQ_SUFFIX)
     end
     return v
 end
@@ -606,8 +611,7 @@ local function parse(cfg)
         error('queue: queues must be a map of queue names to policies', 0)
     end
     for name, p in pairs(cfg.queues or {}) do
-        -- A DLQ may be named, so its name may be longer than a queue's.
-        if ARGS.queue(name) == nil and (ARGS.producer_id(name) == nil or not is_dlq(name)) then
+        if ARGS.queue(name) == nil then
             error(('queue: queues: %s is not a queue name'):format(tostring(name)), 0)
         end
         queues[name] = check_policy(p, 'queues.' .. name, default)
