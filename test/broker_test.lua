@@ -1024,8 +1024,8 @@ local function reply_ids(sock, timeout)
     end
 end
 
--- A client that sets its own routing id gets no reply: a route of an id
--- that a peer chose could be taken by the next peer of that id.
+-- A client that sets its own routing id gets no reply (hardening: the
+-- next client of that id would get its replies). README.md, Threat model.
 g.test_own_routing_id = function(cg)
     local topic = unique('t')
     local sock = raw_dealer(cg, 'mine')
@@ -1036,7 +1036,8 @@ g.test_own_routing_id = function(cg)
 end
 
 -- The reply to a request whose client went away is not delivered to the
--- next client, whether it sets the routing id of the first or not.
+-- next client in two cases: it sets the readable routing id of the first,
+-- or neither sets one. Not a guarantee: README.md, Threat model.
 g.test_reply_to_gone_client = function(cg)
     local topic = unique('t')
     t.assert_equals({ new_client(cg):publish(topic, 0, unique('p'), 1, 'secret') },

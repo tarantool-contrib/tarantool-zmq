@@ -288,23 +288,13 @@ What this guarantees:
   request of it is `UNAUTHENTICATED`, also if its peer sent a `User-Id` of
   its own. The tests serve an endpoint without CURVE to check it, and
   forge a handshake with a `User-Id` on it;
-* a reply goes only to the connection that sent its request, or nowhere
-  (its client retries): the broker serves only peers whose routing id the
-  ROUTER made, `0x00` and a counter of the socket that starts at a random
-  value and never repeats, and keeps `router_handover` off (an apply
-  fails if `zmq.role` sets it), so no other peer takes the route of a
-  request in progress, even after its client went away. Clients must not
-  set `routing_id`: a request from a peer that chose its own id is
-  dropped, unanswered (logged at verbose level). libzmq does not refuse a
-  chosen id that starts with `0x00`, which its docs reserve: such a peer
-  could take the route of a gone client only by guessing the counter's
-  value for it, 32 random bits. A reopen makes a new ROUTER, and the
-  replies of the old one are dropped;
 * the traffic of a CURVE endpoint is encrypted and authenticated per
   message.
 
 What it does not:
 
+* the confidentiality of a reply against another authenticated peer
+  (Threat model, below);
 * a connection is not cut when its key is deleted or changed: a new key of
   a principal does not end the connections of the old one, which keep the
   principal's name and so its rights. To lock a key out at once, delete
@@ -325,6 +315,22 @@ What it does not:
   groups; the rights say who may use which. There are no tenants;
 * the broker's secret key is in the process and its config: whoever reads
   the environment or the file of the instance has it.
+
+**Threat model.** The example is for clients that are authenticated by
+CURVE and trusted by one another not to impersonate routes: they must not
+set `routing_id`. The rights to topics and queues authorise requests, but
+they do not keep a reply (the messages of a FETCH, those of a TAKE and
+its token) confidential against another authenticated peer: libzmq 4.3.5
+routes a reply that comes later than its request by the routing id, at
+the time of the send, and a peer can take over an id whose peer went
+away (#40). Isolating principals that do not trust one another needs a
+guarantee of the transport, or replies sealed to the key of the
+requester: future work. Two hardenings narrow accidents, and guarantee
+nothing: a request whose routing id does not start with `0x00`, as the
+ids the ROUTER makes do (a client that set one), is dropped unanswered
+(logged at verbose level), and `router_handover` stays off (an apply fails
+if `zmq.role` sets it), so a new peer cannot take a route in use. A
+reopen makes a new ROUTER, and the replies of the old one are dropped.
 
 ## Why the broker serves its sockets
 

@@ -749,7 +749,7 @@ local function receive(s)
         local sock = s.get_socket()
         if sock ~= nil and not sock:is_closed() then
             if s.handover_off ~= sock then
-                -- Off by default; a route must never pass to another peer
+                -- Off by default; hardening, not a guarantee
                 -- (is_own_route()).
                 sock.opts.router_handover = false
                 s.handover_off = sock
@@ -760,25 +760,26 @@ local function receive(s)
     end
 end
 
----Whether `routing_id` is one that the ROUTER made for its peer: a reply
----to it reaches the connection that sent the request, or none. In the
+---Whether `routing_id` starts with 0x00, as the ids that the ROUTER
+---makes do. Hardening that narrows accidents (a client that sets a
+---readable `routing_id`, which the next client of that id would inherit
+---the replies of), not a guarantee of who gets a reply: the check is of a
+---prefix, not of who assigned the id, and is made on the request, while
+---libzmq picks the reply's peer from its routing table at send time.
+---README.md, Threat model, states what the example assumes. In the
 ---vendored libzmq 4.3.5:
 ---
 --- * router.cpp:452-458 (identify_peer): a peer that sends no routing id
----   gets 0x00 and the next value of a 32-bit counter of the socket,
----   which starts at a random value (router.cpp:21) and never goes back;
+---   gets 0x00 and the next value of a counter of the socket, whose start
+---   is random (router.cpp:21);
 --- * router.cpp:466-473: a peer whose id has a route already is ignored
 ---   unless router_handover is on (router.cpp:110-112), which the broker
----   keeps off (receive(), check_role_cfg());
+---   keeps off (receive(), check_role_cfg()); that protects a route in
+---   use, not one whose peer went away;
 --- * options.cpp:324-330 and mechanism.cpp:240-241: a peer may send any id
----   of 1 to 255 bytes, which the ROUTER takes as it is.
----
----So an id a peer chose, which another peer may choose once the first is
----gone, starts with any byte; refusing those that do not start with 0x00
----refuses every readable id. libzmq's docs reserve the ids that start
----with 0x00 (doc/zmq_setsockopt.txt:917-918) but its code does not refuse
----one: a peer that chose one could take the route of a peer gone before
----its reply only by guessing the counter's value for it, 32 random bits.
+---   of 1 to 255 bytes, which the ROUTER takes as it is, one that starts
+---   with 0x00 too, though the docs reserve those
+---   (doc/zmq_setsockopt.txt:917-918).
 ---@param routing_id string
 ---@return boolean
 local function is_own_route(routing_id)
@@ -1099,7 +1100,8 @@ local function start_zap(cfg)
 end
 
 ---Raise if zmq.role's config sets router_handover on a socket of
----`sockets`: a new peer could take the route of a request in progress.
+---`sockets`: a new peer could take a route in use. Hardening, as
+---is_own_route().
 ---@param role_cfg table
 ---@param sockets string[]
 local function check_handover(role_cfg, sockets)
