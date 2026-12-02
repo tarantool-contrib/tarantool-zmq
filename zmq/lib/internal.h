@@ -100,6 +100,7 @@
 #define CTX_MT "zmq.context"
 #define SOCK_MT "zmq.socket"
 #define PROXY_MT "zmq.proxy"
+#define CHAN_MT "zmq.channel"
 
 /** The longest linger, seconds: its ms fit an int (lctx_new checks). */
 #define LINGER_MAX (INT_MAX / 1000)
@@ -302,7 +303,10 @@ notify_slow(struct zsock *z);
 
 ZMQ_HIDDEN int
 sock_wait(struct zsock *z, double deadline, int interest, double *backoff,
-	  bool checked);
+	  bool checked, const int *abort, int abort_mask);
+
+ZMQ_HIDDEN void
+sock_wake_all(struct zsock *z);
 
 ZMQ_HIDDEN void *
 sock_detach(struct zsock *z);
@@ -445,6 +449,18 @@ tntzmq_rrelease(struct zsock *z);
 
 /* proxy.c */
 
+ZMQ_HIDDEN int
+events_of(void *s);
+
+ZMQ_HIDDEN void
+drain_fd(int fd);
+
+ZMQ_HIDDEN void
+write_byte(int fd);
+
+ZMQ_HIDDEN int
+make_pipe(int fds[2]);
+
 ZMQ_HIDDEN bool
 proxy_done(struct zproxy *p);
 
@@ -474,6 +490,50 @@ lproxy_test_delay(lua_State *L);
 
 ZMQ_HIDDEN int
 lproxy_test_stats_at_stop(lua_State *L);
+
+/* channel.c */
+
+ZMQ_HIDDEN int
+lchan_open(lua_State *L);
+
+ZMQ_HIDDEN int
+lchan_gc(lua_State *L);
+
+ZMQ_HIDDEN int
+lchan_release(lua_State *L);
+
+ZMQ_HIDDEN int
+lchan_close(lua_State *L);
+
+ZMQ_HIDDEN int
+lchan_state(lua_State *L);
+
+ZMQ_HIDDEN int
+lchan_wait(lua_State *L);
+
+ZMQ_HIDDEN int
+lchan_connect(lua_State *L);
+
+ZMQ_HIDDEN int
+lchan_wake(lua_State *L);
+
+ZMQ_HIDDEN int
+lchan_context(lua_State *L);
+
+ZMQ_HIDDEN int
+lchan_info(lua_State *L);
+
+ZMQ_HIDDEN int
+lchan_latest(lua_State *L);
+
+ZMQ_HIDDEN int
+lchan_test_delay(lua_State *L);
+
+ZMQ_HIDDEN int
+lchan_tostring(lua_State *L);
+
+ZMQ_HIDDEN int
+tntzmq_chan_put(void *local, struct zsock *z, const char *data, size_t len);
 
 /* crypto.c */
 

@@ -122,7 +122,7 @@ lsock_wait(lua_State *L)
 	bool checked = lua_toboolean(L, 5);
 	if (interest != ZMQ_POLLIN && interest != ZMQ_POLLOUT)
 		return luaL_error(L, "zmq: bad wait interest %d", interest);
-	if (sock_wait(z, deadline, interest, &backoff, checked) != 0)
+	if (sock_wait(z, deadline, interest, &backoff, checked, NULL, 0) != 0)
 		return push_errno(L, errno);
 	lua_pushboolean(L, 1);
 	lua_pushnumber(L, backoff);

@@ -86,10 +86,16 @@ notify_slow(struct zsock *z)
  * ROUTER with ROUTER_MANDATORY is any peer, not the one addressed), each
  * next try sleeps *backoff first (a timer: no fd), doubling it up to
  * BACKOFF_MAX.
+ *
+ * With @a abort, the wait does not start when (*abort & @a abort_mask) is
+ * set once the commands of the socket are processed (0: try again): a
+ * channel sets its flags (closed, drained) before the command that wakes
+ * the sockets of the other states, so a command this wait processed comes
+ * with the flag already visible.
  */
 int
 sock_wait(struct zsock *z, double deadline, int interest, double *backoff,
-	  bool checked)
+	  bool checked, const int *abort, int abort_mask)
 {
 	if (z->s == NULL) {
 		errno = ENOTSOCK;
@@ -108,6 +114,9 @@ sock_wait(struct zsock *z, double deadline, int interest, double *backoff,
 			return -1;
 		wake_ready(z, events);
 	}
+	if (abort != NULL &&
+	    (__atomic_load_n(abort, __ATOMIC_SEQ_CST) & abort_mask) != 0)
+		return 0;
 	bool ready = (events & interest) != 0;
 	if (ready && *backoff == 0) {
 		*backoff = BACKOFF_MIN;
@@ -173,6 +182,13 @@ sock_wait(struct zsock *z, double deadline, int interest, double *backoff,
 		return -1;
 	}
 	return 0;
+}
+
+/** Wake every fiber waiting on the socket: each tries again. */
+void
+sock_wake_all(struct zsock *z)
+{
+	wake_waiters(z);
 }
 
 /** Take the socket out of its state: the zmq socket, for the caller. */

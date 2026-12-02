@@ -124,7 +124,7 @@ capture(struct zproxy *p, struct pcap *cap, struct pdir *d)
 }
 
 /** ZMQ_EVENTS of s: 0 or more of ZMQ_POLLIN, ZMQ_POLLOUT; -1 on a failure. */
-static int
+int
 events_of(void *s)
 {
 	int events = 0;
@@ -220,8 +220,9 @@ fail_events:
 	return -1;
 }
 
-static void
-drain(int fd)
+/** Read what the pipe has, not waiting. */
+void
+drain_fd(int fd)
 {
 	char buf[64];
 	while (read(fd, buf, sizeof(buf)) > 0 || errno == EINTR)
@@ -337,7 +338,7 @@ proxy_loop(struct zproxy *p, struct pdir *dirs, const char **op)
 			return -1;
 		}
 		if (items[0].revents & ZMQ_POLLIN)
-			drain(p->wake_pipe[0]);
+			drain_fd(p->wake_pipe[0]);
 	}
 }
 
@@ -377,7 +378,8 @@ close_with_linger(void *s, int linger, int own)
 	zmq_close(s);
 }
 
-static void
+/** Write a byte to a pipe, not waiting: a wake-up. */
+void
 write_byte(int fd)
 {
 	ssize_t n;
@@ -548,7 +550,8 @@ proxy_unlink(struct zproxy *p)
 	p->owner = NULL;
 }
 
-static int
+/** A pipe, both ends non-blocking and close-on-exec: 0 or -1 and errno. */
+int
 make_pipe(int fds[2])
 {
 	if (pipe(fds) != 0)

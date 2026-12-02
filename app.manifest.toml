@@ -63,6 +63,7 @@ sources = [
     "lib/fastpath.c",
     "lib/options.c",
     "lib/proxy.c",
+    "lib/channel.c",
     "lib/crypto.c",
 ]
 link = ["libzmq"]
@@ -110,6 +111,7 @@ sources = [
     "lib/fastpath.c",
     "lib/options.c",
     "lib/proxy.c",
+    "lib/channel.c",
     "lib/crypto.c",
 ]
 pkg_config = ["libzmq >= 4.3"]

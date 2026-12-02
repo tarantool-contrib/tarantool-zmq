@@ -116,6 +116,8 @@ ltostring(lua_State *L)
 		struct zsock *z = lua_touserdata(L, 1);
 		lua_pushfstring(L, "zmq.socket: %p%s", z,
 				z->s == NULL ? " (closed)" : "");
+	} else if (luaL_testudata(L, 1, CHAN_MT)) {
+		return lchan_tostring(L);
 	} else if (luaL_testudata(L, 1, PROXY_MT)) {
 		struct zproxy *p = *(struct zproxy **)lua_touserdata(L, 1);
 		lua_pushfstring(L, "zmq.proxy: %p%s", p,
@@ -187,6 +189,17 @@ luaopen_zmq_lib(lua_State *L)
 		{ "proxy_is_running", lproxy_is_running },
 		{ "proxy_test_delay", lproxy_test_delay },
 		{ "proxy_test_stats_at_stop", lproxy_test_stats_at_stop },
+		{ "chan_open", lchan_open },
+		{ "chan_release", lchan_release },
+		{ "chan_close", lchan_close },
+		{ "chan_state", lchan_state },
+		{ "chan_wait", lchan_wait },
+		{ "chan_connect", lchan_connect },
+		{ "chan_wake", lchan_wake },
+		{ "chan_context", lchan_context },
+		{ "chan_info", lchan_info },
+		{ "chan_latest", lchan_latest },
+		{ "chan_test_delay", lchan_test_delay },
 		{ "unique", lunique },
 		{ "bind", lsock_bind },
 		{ "connect", lsock_connect },
@@ -213,6 +226,7 @@ luaopen_zmq_lib(lua_State *L)
 	register_type(L, CTX_MT, lctx_gc);
 	register_type(L, SOCK_MT, lsock_gc);
 	register_type(L, PROXY_MT, lproxy_gc);
+	register_type(L, CHAN_MT, lchan_gc);
 	lua_newtable(L);
 	luaL_register(L, NULL, funcs);
 	push_opt_table(L, socket_opts);
@@ -230,6 +244,7 @@ luaopen_zmq_lib(lua_State *L)
 	push_fn(L, "rdata", (void *)tntzmq_rdata);
 	push_fn(L, "rmore", (void *)tntzmq_rmore);
 	push_fn(L, "rrelease", (void *)tntzmq_rrelease);
+	push_fn(L, "chan_put", (void *)tntzmq_chan_put);
 	lua_setfield(L, -2, "ffi");
 	return 1;
 }
