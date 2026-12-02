@@ -1287,6 +1287,33 @@ g.test_app_handler_and_a_type_it_cannot_serve = function(cg)
     reload_ok(cg, config('pub'))
 end
 
+g.test_ipc_path_through_a_symlink = function(cg)
+    t.skip_if(not zmq.has('ipc'), 'no ipc')
+    local function jobs(options, binds)
+        return { p = { sockets = { jobs = { type = 'pull', bind = binds,
+            options = options } } } }
+    end
+    -- alias/.. is real/sub/.., that is real, for the kernel.
+    local dir = cg.cluster.p:exec(function()
+        local fio = require('fio')
+        fio.rmtree('role-test-real')
+        fio.unlink('role-test-alias')
+        assert(fio.mktree('role-test-real/sub'))
+        assert(fio.symlink('role-test-real/sub', 'role-test-alias'))
+        return fio.cwd()
+    end)
+    reload_ok(cg, make_config(cg, jobs({ rcvhwm = 100 }, { 'ipc://role-test-real/sock' })))
+    local errs = reload(cg, make_config(cg, jobs({ rcvhwm = 10 },
+        { 'ipc://role-test-alias/../sock', 'nosuch://fail' })))
+    t.assert_str_contains(errs.p or '', 'sockets.jobs: bind nosuch://fail')
+    local push = assert(cg.ctx:socket('push',
+        { connect = 'ipc://' .. dir .. '/role-test-real/sock' }))
+    assert(push:send('job'))
+    t.assert_equals(cg.cluster.p:exec(function()
+        return assert(require('zmq.role').socket('jobs')):recv(5)
+    end), 'job')
+end
+
 -- What libzmq of the module (4.3.5) does with endpoints bound twice: a
 -- path a listener has can be bound again, by another socket or by the same
 -- one, and the close of the old listener leaves the file of the new one.

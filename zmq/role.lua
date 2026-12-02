@@ -385,7 +385,8 @@ local libc = (ffi --[[@as table]]).C --[[@as zmq.role.Libc]]
 
 ---The file of an ipc address, to compare: '@name' (abstract) as it is,
 ---a path as the real path of its directory and its name; nil for '*' (a
----new path each time).
+---new path each time). The directory is resolved as given (against the
+---cwd, symlinks before '..', as the kernel does), not normalized first.
 ---@param address string
 ---@return string|false|nil key false when the directory cannot be resolved
 ---@return string? err
@@ -396,8 +397,7 @@ local function ipc_file(address)
     if address:sub(1, 1) == '@' then
         return address
     end
-    local path = fio.abspath(address)
-    local dir, base = fio.dirname(path), fio.basename(path)
+    local dir, base = fio.dirname(address), fio.basename(address)
     local real = libc.realpath(dir, nil)
     if real == nil then
         return false, errno.strerror(ffi.errno())

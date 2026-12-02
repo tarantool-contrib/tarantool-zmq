@@ -559,8 +559,9 @@ so. A new bind that overlaps an old one of the same socket is done the same
 way. So a reopen on the same ipc path has a short gap, as on tcp: libzmq
 4.3.5 would bind the path again (it replaces the file), but the old
 listener could not get it back if the new socket failed. ipc paths are
-compared as files: a relative path against the working directory of the
-instance, in the real path of its directory (`ipc://sock` and
+compared as files: the real path of the directory as written (against
+the working directory of the instance, symlinks resolved before `..`, as
+the kernel does) and the name (`ipc://sock` and
 `ipc://./sock` are one file); an abstract address (`ipc://@name`) by its
 name. validate refuses an ipc bind whose directory does not exist. Overlaps
 are found between the endpoints as bound (`tcp://127.0.0.1:*` has a port),
