@@ -190,7 +190,7 @@ local function partition_key(topic, partition)
     return ('partition\0%s\0%.0f'):format(topic, tonumber(partition))
 end
 
----@param principal string
+---@param principal string the incarnation of the principal (broker.Principal.id)
 ---@param producer_id string
 ---@return string
 local function producer_key(principal, producer_id)
@@ -519,7 +519,7 @@ local OPS = {
         args = { 'topic', 'partition', 'producer_id', 'seq', 'payload' },
         rights = PRODUCE,
         fn = function(p, topic, partition, producer_id, seq, payload)
-            local reply = publish(p.name, topic, partition, producer_id, seq, { payload })
+            local reply = publish(p.id, topic, partition, producer_id, seq, { payload })
             if reply.ok then
                 local offsets = reply.offsets --[[@as integer[] ]]
                 reply.offset, reply.offsets = offsets[1], nil
@@ -537,7 +537,7 @@ local OPS = {
             end
         end,
         rights = PRODUCE,
-        fn = function(p, ...) return publish(p.name, ...) end,
+        fn = function(p, ...) return publish(p.id, ...) end,
     },
     FETCH = {
         args = { 'topic', 'partition', 'offset', 'limit' },
@@ -1165,6 +1165,7 @@ function M.apply(cfg)
                 { name = 'partition', type = 'unsigned' },
                 { name = 'offset', type = 'unsigned' },
                 { name = 'created', type = 'number' },
+                -- The incarnation of the principal (broker.Principal.id).
                 { name = 'principal', type = 'string' },
                 { name = 'producer_id', type = 'string' },
                 { name = 'seq', type = 'unsigned' },

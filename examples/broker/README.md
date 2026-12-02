@@ -88,7 +88,7 @@ A failure is `{id, ok = false, code, message, ...}`. The codes are stable:
 | `code` | |
 |---|---|
 | `BAD_REQUEST` | not a request of the table above (no `id` when the frame is not msgpack, or not one frame) |
-| `UNAUTHENTICATED` | the connection has no principal (it was not admitted by ZAP: below), or its principal is no longer in the space |
+| `UNAUTHENTICATED` | the connection has no principal (it was not admitted by ZAP: below), or its principal is no longer in the space (deleted, also if created again under its name since) |
 | `FORBIDDEN` | the principal lacks a right the request needs (the last column above); nothing was done |
 | `SEQ_CONFLICT` | `seq` (in the reply) of this producer is kept with another topic, partition or payload |
 | `OFFSET_EXPIRED` | the offset, or the cursor of the group, is below `earliest` (in the reply), the first offset that retention kept |
@@ -125,7 +125,8 @@ attempt, also one that comes while a resend fails.
 
 **A retry returns the original offset.** The dedup key is
 `(principal, producer_id, seq)`, the principal being that of the connection
-(below): a PUBLISH whose key is already kept, with
+(below; a principal deleted and created again under its name is a new
+one, with no key kept): a PUBLISH whose key is already kept, with
 the same topic, partition and payload, writes nothing and returns the
 offset of the first one, with `duplicate = true`. The same key with another
 topic, partition or payload is `SEQ_CONFLICT`, with the `seq`. The dedup
@@ -230,7 +231,11 @@ Two steps, each with its own job:
    ran); it cannot send the secret, which it never sees. In this order: a
    frame that is not a request of a known op is `BAD_REQUEST`; no
    `User-Id` with the secret, or a principal no longer in the space, is
-   `UNAUTHENTICATED`; wrong arguments are `BAD_REQUEST`; a request whose
+   `UNAUTHENTICATED`, and so is a principal that is not the one ZAP
+   admitted the connection as: each principal has an incarnation, a uuid
+   that `authz.put` sets when it creates the name and keeps when it
+   replaces it, and ZAP gives it to the connection as `X-Principal-Inc`;
+   wrong arguments are `BAD_REQUEST`; a request whose
    principal lacks a right of the table of the Wire protocol is
    `FORBIDDEN`. The principal's row is read on each request, as written to
    the WAL (`read-confirmed`).
@@ -271,7 +276,10 @@ What this guarantees:
 * a request is done only for a principal that is in the space when it
   comes, and only within the rights its row has then: a right taken away,
   or a principal deleted, refuses the next request of every connection,
-  also of those admitted before;
+  also of those admitted before; a principal created again under the name
+  of a deleted one is a new one, whose rights and producers (their dedup
+  and latches are by incarnation) the connections of the old one never
+  get;
 * a connection without a principal can do nothing: whatever admitted it
   (a socket without CURVE, a handshake while no ZAP handler ran), every
   request of it is `UNAUTHENTICATED`, also if its peer sent a `User-Id` of
@@ -285,8 +293,11 @@ What it does not:
 * a connection is not cut when its key is deleted or changed: a new key of
   a principal does not end the connections of the old one, which keep the
   principal's name and so its rights. To lock a key out at once, delete
-  the principal (or rename it); clients of the new key then need a new
-  connection;
+  the principal (and create it again with the new key, if need be);
+  clients of the new key then need a new connection;
+* rights are checked when a request is dispatched: a right taken away, or
+  a principal deleted, while a request waits for its latch or is in its
+  transaction does not abort that request; the next one is refused;
 * `auth:stop()` leaves CURVE open: from then on every key is admitted, with
   no `User-Id`. Such connections can do nothing (above), but they stay
   connected and must reconnect once a handler runs again. The same holds

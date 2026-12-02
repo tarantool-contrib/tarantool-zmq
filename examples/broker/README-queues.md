@@ -176,7 +176,8 @@ moves out of a queue whose name ends with `.dlq`: its messages are
 delivered again without a limit.
 
 **PUT is idempotent by `(principal, producer_id, seq)`**, as PUBLISH, the
-principal being that of the connection: a PUT whose key is
+principal being that of the connection (its incarnation: README.md,
+Authentication and authorisation): a PUT whose key is
 kept, with the same queue (the queue it was put to, if it has moved to the
 DLQ since) and payload, writes nothing and returns the original `msg_id`
 with `duplicate = true`; the key with another queue or payload is

@@ -22,6 +22,7 @@
 -- so a right taken away, or a principal deleted, refuses the next request
 -- of a connection admitted before.
 local digest = require('digest')
+local uuid = require('uuid')
 local zmq = require('zmq')
 
 local M = {}
@@ -38,15 +39,20 @@ local NONCE = (digest.urandom(16):gsub('.', function(c)
     return ('%02x'):format(c:byte())
 end))
 local AUTH = 'X-Broker-Auth'
+-- The incarnation of the principal that ZAP admitted the connection as:
+-- a request is refused unless the principal of the name is still that
+-- one. A principal deleted and created again under its name is a new one.
+local INC = 'X-Principal-Inc'
 
 ---The properties to receive a request with (recv_multipart({meta =
 ---authz.PROPERTIES})): those ZAP gives besides User-Id.
-M.PROPERTIES = { AUTH }
+M.PROPERTIES = { AUTH, INC }
 
----A principal as principal() gives it: its name and rights. A right is
----true (every topic, group or queue) or a set of names.
+---A principal as principal() gives it: its name, its incarnation and its
+---rights. A right is true (every topic, group or queue) or a set of names.
 ---@class broker.Principal
 ---@field name string
+---@field id string the incarnation: the producers and their dedup are its own
 ---@field produce true|table<string, true> topics
 ---@field consume true|table<string, true> topics
 ---@field groups true|table<string, true>
@@ -108,6 +114,8 @@ function M.create_schema()
             { name = 'groups', type = 'any' },
             { name = 'queue_produce', type = 'any' },
             { name = 'queue_consume', type = 'any' },
+            -- A uuid set when the name is created; a put keeps it.
+            { name = 'incarnation', type = 'string' },
         },
     })
     s:create_index('primary', { parts = { 'name' }, if_not_exists = true })
@@ -150,7 +158,8 @@ end
 ---Add a principal, or replace the key and the rights of one: `name` is the
 ---User-Id of its connections, `public_key` its CURVE public key in Z85
 ---(40 characters). Raises on a wrong argument, and on a key that another
----principal has. On a writable instance.
+---principal has. On a writable instance. A new principal gets a new
+---incarnation; a replaced one keeps its own, and so its connections.
 ---@param name string at most 255 bytes of printable ASCII (RFC 27: a ZAP user id)
 ---@param public_key string
 ---@param rights? broker.Rights
@@ -189,23 +198,41 @@ function M.put(name, public_key, rights)
     for i, kind in ipairs(KINDS) do
         row[i + 2] = normalize(given[kind], kind)
     end
-    box.space.broker_principals:replace(row)
+    local s = box.space.broker_principals
+    -- No yield between the get and the replace: one incarnation a name.
+    local old = s:get({ name })
+    row[#KINDS + 3] = old ~= nil and old.incarnation or uuid.str()
+    s:replace(row)
 end
 
----Delete a principal: its requests are refused from the next one on, its
----key at the next handshake.
+---Delete a principal: its requests are refused from the next one on, also
+---if a principal of its name is created again, its key at the next
+---handshake.
 ---@param name string
 function M.delete(name)
     box.space.broker_principals:delete({ name })
 end
 
+---The properties that ZAP gives a connection of the principal of `row`
+---besides its User-Id.
+---@param row table
+---@return table<string, string>
+local function properties_of(row)
+    return { [AUTH] = NONCE, [INC] = row.incarnation }
+end
+
 ---The properties that ZAP gives a connection of the principal `name`
 ---besides its User-Id. For a ZAP handler of an application's own (the
----benches' NULL one) that admits connections as that principal.
----@param _name string
+---benches' NULL one) that admits connections as that principal. Raises
+---if there is no such principal.
+---@param name string
 ---@return table<string, string>
-function M.properties(_name)
-    return { [AUTH] = NONCE }
+function M.properties(name)
+    local row = get_confirmed(box.space.broker_principals.index.primary, { name })
+    if row == nil then
+        error(('authz: no principal %s'):format(name), 2)
+    end
+    return properties_of(row)
 end
 
 ---The metadata of a request of the principal `name` as the broker's
@@ -235,8 +262,7 @@ function M.zap_handler(req)
     if row == nil then
         return false, 'unknown key'
     end
-    local name = row.name --[[@as string]]
-    return true, name, M.properties(name)
+    return true, row.name --[[@as string]], properties_of(row)
 end
 
 ---The principal of a request whose message has the metadata `meta`, or
@@ -246,6 +272,8 @@ end
 ---peer that sent a User-Id of its own), or a principal that is no longer
 ---in the space. Reads what is written to the WAL only: a right whose write
 ---may yet roll back is not used. The handler reads the keys the same way.
+---A principal of the name that is not the one ZAP admitted the connection
+---as (deleted and created again since) is not known either.
 ---@param meta? table<string, string>
 ---@return broker.Principal?
 ---@return broker.Reply? err
@@ -259,11 +287,12 @@ function M.principal(meta)
         error('authz: there is no space broker_principals', 0)
     end
     local row = get_confirmed(s.index.primary, { user_id })
-    if row == nil then
+    if row == nil or row.incarnation ~= meta[INC] then
         return nil, failure('UNAUTHENTICATED', 'the principal is not known')
     end
     return {
         name = row.name,
+        id = row.incarnation,
         produce = row.produce,
         consume = row.consume,
         groups = row.groups,

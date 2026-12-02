@@ -853,6 +853,33 @@ g.test_forged_principal = function(cg)
     t.assert_equals({ new_client(cg):publish(topic, 0, unique('p'), 1, 'a') }, { 0, false })
 end
 
+-- A principal deleted and created again under its name, with a new key,
+-- is a new one: the connections of the old one are refused, and its
+-- producers start anew. A put of the name that is there keeps it.
+g.test_principal_recreated = function(cg)
+    local topic = unique('t')
+    local rights = { produce = { topic } }
+    local name, old_keys = new_principal(cg, rights)
+    local old = new_client(cg, { keys = old_keys })
+    t.assert_equals({ old:publish(topic, 0, 'p', 1, 'a') }, { 0, false })
+    local public, secret = keypair()
+    cg.server:exec(function(n, k, r)
+        local authz = require('authz')
+        authz.delete(n)
+        authz.put(n, k, r)
+    end, { name, public, rights })
+    local res, err = old:publish(topic, 0, 'p', 2, 'b')
+    t.assert_equals(res, nil)
+    t.assert_covers(err, { code = 'UNAUTHENTICATED' })
+    local new = new_client(cg, { keys = { public, secret } })
+    t.assert_equals({ new:publish(topic, 0, 'p', 1, 'c') }, { 1, false })
+    cg.server:exec(function(n, k, r)
+        require('authz').put(n, k, r)
+    end, { name, public, { produce = { topic }, consume = { topic } } })
+    t.assert_equals({ new:publish(topic, 0, 'p', 1, 'c') }, { 1, true })
+    t.assert_equals(new:fetch(topic, 0, 0, 10), { { 0, 'a' }, { 1, 'c' } })
+end
+
 -- A ZAP handler of new settings that fails to start leaves the old one
 -- running: new connections are still admitted with their principal, and
 -- a corrected apply then succeeds.

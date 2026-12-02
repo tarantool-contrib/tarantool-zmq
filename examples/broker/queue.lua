@@ -220,11 +220,12 @@ end
 ---@param p broker.Principal
 ---@return queue.Reply
 local function put(p, queue, producer_id, seq, payload)
-    -- Names hold no NUL: the key is that of one producer of one principal.
-    local key = p.name .. '\0' .. producer_id
+    -- A uuid and a name with no NUL: the key is that of one producer of
+    -- one incarnation of a principal.
+    local key = p.id .. '\0' .. producer_id
     return with_latch(key, transaction, 'PUT', function()
         local s = box.space.broker_queue
-        local old = s.index.dedup:get({ p.name, producer_id, seq }) --[[@as queue.Row?]]
+        local old = s.index.dedup:get({ p.id, producer_id, seq }) --[[@as queue.Row?]]
         if old ~= nil then
             if old.origin ~= queue or old.payload ~= payload then
                 return failure('SEQ_CONFLICT', 'the seq is taken by another message',
@@ -234,7 +235,7 @@ local function put(p, queue, producer_id, seq, payload)
         end
         local now = fiber.time()
         local t = s:insert({ box.NULL, queue, 'ready', now, box.NULL, 0, now, queue,
-            p.name, producer_id, seq, payload, box.NULL, box.NULL })
+            p.id, producer_id, seq, payload, box.NULL, box.NULL })
         return { ok = true, msg_id = t.id, duplicate = false }
     end)
 end
@@ -703,6 +704,7 @@ function M.apply(cfg)
             { name = 'attempt', type = 'unsigned' },
             { name = 'created', type = 'number' },
             { name = 'origin', type = 'string' }, -- the queue of the PUT
+            -- The incarnation of the principal (broker.Principal.id).
             { name = 'principal', type = 'string' },
             { name = 'producer_id', type = 'string' },
             { name = 'seq', type = 'unsigned' },
