@@ -105,18 +105,24 @@ end
 local log_new = rawget(log --[[@as table]], 'new') --[[@as fun(name: string): table]]
 local auth_log = log_new('zmq.auth')
 
----Capture the errors zmq/auth.lua logs while `fn` runs: the lines.
+---Capture the errors and warnings zmq/auth.lua logs while `fn` runs: the
+---lines.
 ---@param fn function
 ---@return string[]
 local function errors_logged(fn)
     local lines = {}
-    local orig = auth_log.error
-    rawset(auth_log, 'error', function(fmt, ...)
-        lines[#lines + 1] = select('#', ...) > 0 and fmt:format(...) or tostring(fmt)
-        return orig(fmt, ...)
-    end)
+    local orig = {}
+    for _, level in ipairs({ 'error', 'warn' }) do
+        orig[level] = auth_log[level]
+        rawset(auth_log, level, function(fmt, ...)
+            lines[#lines + 1] = select('#', ...) > 0 and fmt:format(...) or tostring(fmt)
+            return orig[level](fmt, ...)
+        end)
+    end
     local ok, err = pcall(fn)
-    rawset(auth_log, 'error', orig)
+    for level, fn0 in pairs(orig) do
+        rawset(auth_log, level, fn0)
+    end
     if not ok then
         error(err, 0)
     end
@@ -497,6 +503,53 @@ g.test_timeout_in_queue = function(cg)
     end)
     t.assert_equals(codes, { ['1'] = '500', ['2'] = '500' })
     t.assert_equals(calls, 1)
+end
+
+-- A handler that ignores its cancellation keeps its worker until it ends:
+-- no more handlers run at once than `workers`, and the timeout reply goes
+-- out at once all the same. stop() waits for such a handler, and says so.
+g.test_handler_keeps_its_worker = function(cg)
+    local live, max_live, calls = 0, 0, 0
+    local z = start(cg, function()
+        calls = calls + 1
+        live = live + 1
+        max_live = math.max(max_live, live)
+        local t0 = clock.monotonic()
+        while clock.monotonic() - t0 < 0.4 do
+            pcall(fiber.sleep, 0.01) -- a cancellation is caught
+        end
+        live = live - 1
+        return true, 'u'
+    end, { workers = 1, timeout = 0.1 })
+    local d = assert(cg.ctx:socket('dealer', { connect = zmq.auth.ENDPOINT, linger = 0 }))
+    local t0 = clock.monotonic()
+    errors_logged(function()
+        assert(d:send_multipart({ '', '1.0', '1', 'd', '', '', 'NULL' }, 1))
+        local r = assert(d:recv_multipart(2))
+        t.assert_equals({ r[3], r[4] }, { '1', '500' })
+        t.assert_lt(clock.monotonic() - t0, 0.3)
+        t.assert_equals(z:handlers(), 1)
+        -- The worker is still taken: this one waits past its deadline.
+        assert(d:send_multipart({ '', '1.0', '2', 'd', '', '', 'NULL' }, 1))
+        r = assert(d:recv_multipart(2))
+        t.assert_equals({ r[3], r[4] }, { '2', '500' })
+    end)
+    t.assert_equals(calls, 1)
+    t.assert_equals(max_live, 1)
+    t.assert_equals(z:handlers(), 0)
+
+    -- stop() cancels a handler and waits for it to end, up to its timeout.
+    assert(d:send_multipart({ '', '1.0', '3', 'd', '', '', 'NULL' }, 1))
+    fiber.sleep(0.02)
+    t.assert_equals(z:handlers(), 1)
+    local lines = errors_logged(function()
+        t.assert_equals({ z:stop(0.05) }, { false, 1 })
+    end)
+    t.assert_str_contains(table.concat(lines, '\n'), '1 handler fiber')
+    t.assert_equals(z:handlers(), 1)
+    t.assert_equals(z:stop(1), true)
+    t.assert_equals(z:handlers(), 0)
+    t.assert_equals(max_live, 1)
 end
 
 -- A handler that yields holds up only its own handshake.

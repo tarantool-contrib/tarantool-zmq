@@ -461,7 +461,7 @@ What it returns:
 | `false[, reason]` | 400: refused. A `reason` goes into the status text as printable ASCII (`?` for any other byte), at most 255 bytes; libzmq does not pass it to the client |
 | `nil[, reason]` | 300: a temporary failure (a backend is unavailable); PLAIN and CURVE disconnect the client without an ERROR command, and it reconnects |
 | an error, anything else | 500: refused, logged with the mechanism, domain and address, and the type and code of a `box.error`: never the error's text, which may hold the credentials |
-| nothing within `timeout` | 500, logged; the handler fiber is cancelled and a late result is dropped. CPU-bound Lua is not interrupted, but what it returns after the deadline is a timeout all the same; a request that waited for a worker past its deadline gets 500 without the handler |
+| nothing within `timeout` | 500 at once, logged; the handler fiber is cancelled and a late result is dropped. Its worker stays taken until the fiber ends, so no more handlers run at once than `workers`, also those that catch their cancellation. CPU-bound Lua is not interrupted, but what it returns after the deadline is a timeout all the same; a request that waited for a worker past its deadline gets 500 without the handler |
 
 A request of another version than 1.0, or a malformed one, gets 400 and is
 logged by its kind ("unsupported version", "unknown mechanism", ...), not
@@ -485,9 +485,13 @@ made:
 * stop: first stop the protected traffic (close or unbind the protected
   sockets), then `auth:stop()`.
 
-`auth:stop()` unbinds and closes the handler's socket at once (a new
-handler can start right after); requests in progress get no reply, and
-their handshakes fail by the `handshake_ivl` of their sockets. From then on
+`auth:stop([timeout])` unbinds and closes the handler's socket at once (a
+new handler can start right after); requests in progress get no reply, and
+their handshakes fail by the `handshake_ivl` of their sockets. It cancels
+the handler fibers and waits up to `timeout` seconds (the handler's
+`timeout` by default) for them to end: `true` once none is left, else
+`false, n`, the number still running, which is logged. `auth:handlers()` is
+the number of handler fibers that have not ended. From then on
 the context has no handler, and libzmq 4.3.5 falls back: PLAIN refuses
 every client, **CURVE admits every client key**, NULL with a `zap_domain`
 admits every client. `auth:is_running()` is false once stopped or once its

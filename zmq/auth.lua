@@ -182,7 +182,8 @@ end
 ---@field package closed boolean the receiver ended: the socket is gone
 ---@field package queue zmq.ZapJob[] the requests that wait for a worker
 ---@field package ready zmq.Cond the workers wait on it for a request
----@field package running table<zmq.ZapCall, true> the calls a worker waits for
+---@field package live table<zmq.ZapCall, true> the calls whose handler fiber has not ended
+---@field package exited zmq.Cond broadcast when a handler fiber ends
 local Zap = {}
 
 local zap_mt = {
@@ -343,12 +344,14 @@ local function send(self, envelope, frames)
 end
 
 ---Run the handler for a job in a fiber of its own, until the job's
----deadline: the reply frames. A result that comes after the deadline is a
----timeout as one that does not come, also when the handler never yielded.
+---deadline: the reply frames, and the call if its handler fiber has not
+---ended (a timeout). A result that comes after the deadline is a timeout
+---as one that does not come, also when the handler never yielded.
 ---@param self zmq.Zap
 ---@param handler zmq.ZapHandler
 ---@param job zmq.ZapJob
----@return string[]
+---@return string[] frames
+---@return zmq.ZapCall? call
 local function run(self, handler, job)
     local req, id, deadline = job.req, job.id, job.deadline
     if clock.monotonic() >= deadline then
@@ -363,11 +366,13 @@ local function run(self, handler, job)
         call.finished = clock.monotonic()
         call.res = res
         call.done = true
+        self.live[call] = nil
         call.cond:signal()
+        self.exited:broadcast()
     end)
     f:name('zmq.auth.handler', { truncate = true })
     call.fiber = f
-    self.running[call] = true
+    self.live[call] = true
     while not call.done and not self.stopped do
         local left = deadline - clock.monotonic()
         if left <= 0 then
@@ -375,7 +380,6 @@ local function run(self, handler, job)
         end
         call.cond:wait(left)
     end
-    self.running[call] = nil
     if not call.done or call.finished > deadline then
         if f:status() ~= 'dead' then
             f:cancel()
@@ -384,7 +388,7 @@ local function run(self, handler, job)
             log.error('zmq.auth: the handler took longer than %s s: %s', self.timeout,
                 describe(req))
         end
-        return reply(id, '500')
+        return reply(id, '500'), not call.done and call or nil
     end
     local res = call.res --[[@as table]]
     if not res[1] then
@@ -488,12 +492,20 @@ local function worker(self, handler)
             return
         end
         local job = table.remove(queue, 1) --[[@as zmq.ZapJob]]
-        local ok, frames = pcall(run, self, handler, job)
+        local ok, frames, call = pcall(run, self, handler, job)
         if not ok then
             log.error('zmq.auth: %s', tostring(frames))
             frames = reply(job.id, '500')
         end
         send(self, job.envelope, frames --[[@as string[] ]])
+        -- A handler fiber that did not end by the deadline keeps the
+        -- worker until it does (it is cancelled): no more handlers run at
+        -- once than there are workers.
+        while call ~= nil and not call.done do
+            if not pcall(call.cond.wait, call.cond) then
+                return -- cancelled
+            end
+        end
     end
 end
 
@@ -565,7 +577,8 @@ function M.zap(handler, opts)
         closed = false,
         queue = {},
         ready = serve.cond(),
-        running = {},
+        live = {},
+        exited = serve.cond(),
     }, zap_mt) --[[@as zmq.Zap]]
     fiber.new(receiver, self, domain):name('zmq.auth.zap', { truncate = true })
     for _ = 1, workers do
@@ -601,36 +614,84 @@ function Zap:allow()
     return true
 end
 
+---The handler fibers that have not ended, but the calling one.
+---@param self zmq.Zap
+---@return integer
+local function live_count(self)
+    local me, n = fiber.self(), 0
+    for call in pairs(self.live) do
+        if call.fiber ~= me then
+            n = n + 1
+        end
+    end
+    return n
+end
+
+---The handler fibers that have not ended: those of requests in progress,
+---and those that a timeout or stop() cancelled and that still run.
+---@return integer
+function Zap:handlers()
+    check_zap(self, 'zap:handlers()')
+    local n = 0
+    for _ in pairs(self.live) do
+        n = n + 1
+    end
+    return n
+end
+
+local STOP_USAGE = 'zap:stop([timeout])'
+
 ---Stop serving: unbind inproc://zeromq.zap.01 and close the socket; the
 ---requests in progress get no reply (their handshakes fail by the
 ---handshake_ivl of their sockets), their handler fibers are cancelled.
----From now on the context has no handler: PLAIN refuses every client, CURVE
----admits every client, NULL with a zap_domain admits every client. Stop
----the protected sockets first. The context may get a new handler then.
----@return true
-function Zap:stop()
-    check_zap(self, 'zap:stop()')
-    if self.stopped then
-        return true
+---Then wait up to `timeout` seconds (the handler's timeout by default) for
+---the handler fibers to end: true once none is left (but the calling
+---fiber, if a handler calls it), else false and how many still run, which
+---is logged. From now on the context has no handler: PLAIN refuses every
+---client, CURVE admits every client, NULL with a zap_domain admits every
+---client. Stop the protected sockets first. The context may get a new
+---handler then.
+---@param timeout? number
+---@return boolean ok
+---@return integer? running
+function Zap:stop(timeout)
+    check_zap(self, STOP_USAGE)
+    if timeout ~= nil and (type(timeout) ~= 'number' or not (timeout >= 0)) then
+        usage_error(2, 'Usage: %s: timeout must be a number >= 0', STOP_USAGE)
     end
-    self.stopped = true
-    local sock = self.socket
-    if not sock:is_closed() then
-        -- The unbind is at once: a new zap() may bind right after.
-        sock:unbind(ZAP_ENDPOINT)
-        sock:close(0)
+    if not self.stopped then
+        self.stopped = true
+        local sock = self.socket
+        if not sock:is_closed() then
+            -- The unbind is at once: a new zap() may bind right after.
+            sock:unbind(ZAP_ENDPOINT)
+            sock:close(0)
+        end
+        local queue = self.queue
+        for i = #queue, 1, -1 do
+            queue[i] = nil
+        end
+        self.ready:broadcast()
     end
-    local queue = self.queue
-    for i = #queue, 1, -1 do
-        queue[i] = nil
-    end
-    self.ready:broadcast()
-    for call in pairs(self.running) do
+    local me = fiber.self()
+    for call in pairs(self.live) do
         local f = call.fiber
-        if f ~= nil and f:status() ~= 'dead' then
+        if f ~= me and f:status() ~= 'dead' then
             f:cancel()
         end
         call.cond:signal()
+    end
+    local deadline = clock.monotonic() + (timeout or self.timeout)
+    while live_count(self) > 0 do
+        local left = deadline - clock.monotonic()
+        if left <= 0 or not pcall(self.exited.wait, self.exited, left) then
+            break
+        end
+    end
+    local n = live_count(self)
+    if n > 0 then
+        log.warn('zmq.auth: stop: %d handler fiber(s) still running after their cancel', n)
+        return false, n
     end
     return true
 end
