@@ -899,3 +899,32 @@ g.test_refused_removal_keeps_the_handler = function(cg)
     t.assert_not(bound())
     t.assert_equals(admitted(cg, cg.cluster.i1, port, cg.other), '')
 end
+
+g.test_reorder_with_removal_retires_the_handler = function(cg)
+    local a, b = tcp(cg.ports.sec), tcp(cg.ports.sec2)
+    local function cfg(zap, binds)
+        local rc = sec_cfg(cg, cg.ports.sec, zap)
+        rc.sockets.sec.bind = binds
+        return make_config({ i1 = rc })
+    end
+    reload_ok(cg, cfg(ZAP_FIRST, { a, b }))
+    -- zap removed, the binds only reordered: nothing to change on sec.
+    reload_ok(cg, cfg(nil, { b, a }))
+    t.assert_equals(cg.cluster.i1:exec(function()
+        local role = require('zmq.role')
+        return { role.status().sec.bind, (role.health_check()) }
+    end), { { b, a }, true })
+    -- The handler is gone: another one binds.
+    t.assert(cg.cluster.i1:exec(function()
+        local auth = require('zmq.auth')
+        local ok, z = pcall(auth.zap, function() return false end,
+            { context = require('zmq.role').context() })
+        if ok then
+            z:stop()
+        end
+        return ok
+    end))
+    -- Both listeners serve, and admit any key.
+    t.assert_equals(admitted(cg, cg.cluster.i1, cg.ports.sec, cg.other), '')
+    t.assert_equals(admitted(cg, cg.cluster.i1, cg.ports.sec2, cg.other), '')
+end

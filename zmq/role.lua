@@ -1748,6 +1748,51 @@ local function list_diff(old, new)
     return added, removed
 end
 
+-- The fields of a socket spec that are sets: libzmq has no order of the
+-- endpoints nor of the subscriptions, and a change in place compares them
+-- as sets (list_diff()).
+local SET_FIELDS = { 'bind', 'connect', 'subscribe' }
+local IS_SET_FIELD = { bind = true, connect = true, subscribe = true }
+
+---Whether two socket specs are the same: the sets (SET_FIELDS) as sets, the
+---rest exactly. Every comparison of what a socket has with what the config
+---wants goes by it, so that they agree with the change in place.
+---@param a zmq.role.SocketSpec
+---@param b zmq.role.SocketSpec
+---@return boolean
+local function same_spec(a, b)
+    for _, field in ipairs(SET_FIELDS) do
+        local added, removed = list_diff(a[field], b[field])
+        if #added > 0 or #removed > 0 then
+            return false
+        end
+    end
+    for k, v in pairs(a) do
+        if not IS_SET_FIELD[k] and not same(v, b[k]) then
+            return false
+        end
+    end
+    for k in pairs(b) do
+        if not IS_SET_FIELD[k] and a[k] == nil then
+            return false
+        end
+    end
+    return true
+end
+
+---Take the order of the config for the sets that what the socket has
+---matches: status() lists them as the config does.
+---@param e zmq.role.Entry
+---@param spec zmq.role.SocketSpec
+local function take_order(e, spec)
+    for _, field in ipairs(SET_FIELDS) do
+        local added, removed = list_diff(e.spec[field], spec[field])
+        if #added == 0 and #removed == 0 then
+            e.spec[field] = { unpack(spec[field]) }
+        end
+    end
+end
+
 ---@param list string[]
 ---@param value string
 local function list_remove(list, value)
@@ -1908,7 +1953,7 @@ end
 ---@return string?
 local function drift(e, spec)
     local parts = {}
-    for _, field in ipairs({ 'bind', 'connect', 'subscribe' }) do
+    for _, field in ipairs(SET_FIELDS) do
         local missing, extra = list_diff(e.spec[field], spec[field])
         for _, v in ipairs(missing) do
             parts[#parts + 1] = ('%s %s is not in effect'):format(field, v)
@@ -2130,7 +2175,7 @@ local function protected_settled()
             end
         elseif protected(want) or protected(e.spec) then
             if wanted(want) then
-                if e.sock == nil or e.error ~= nil or not same(e.spec, want) then
+                if e.sock == nil or e.error ~= nil or not same_spec(e.spec, want) then
                     return false
                 end
             elseif e.sock ~= nil then
@@ -2262,6 +2307,7 @@ local function update_entry(e, spec)
         return nil, msg
     end
     e.error = drift(e, spec)
+    take_order(e, spec)
     if err == nil and e.error ~= nil then
         err = e.error
     end
@@ -2403,12 +2449,13 @@ local function apply_entry(name, spec, ctx_changed)
     end
     -- What the config wants becomes e.want only once it is accepted: a
     -- refused change never opens later (a retry, a change of the mode).
-    if same(e.spec, spec) and not ctx_changed then
+    if same_spec(e.spec, spec) and not ctx_changed then
         e.want = want
         if e.sock ~= nil then
             -- What it has is what the config wants: no difference to
             -- report.
             e.error = nil
+            take_order(e, spec)
         end
         if e.sock == nil and wanted(spec) then
             if e.status ~= 'failed' or e.failed_apply then
@@ -2423,7 +2470,7 @@ local function apply_entry(name, spec, ctx_changed)
         end
         return true
     end
-    if same(e.spec, spec) then
+    if same_spec(e.spec, spec) then
         -- The context changed: the socket opens in the new one.
         e.want = want
         return ensure(e, false)
