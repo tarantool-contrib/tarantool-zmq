@@ -25,7 +25,8 @@
 --
 --   type, options (but linger), codec     the socket is reopened
 --   bind, connect, subscribe              changed on the open socket
---   linger (options or context)           set on the open socket
+--   linger (options or context)           set on the open socket (that
+--                                         of the context also on it)
 --   when                                  the socket is opened or closed
 --   handler, workers, decode, multipart,
 --   on_error                              the server is restarted
@@ -55,6 +56,8 @@ local log = require('log')
 local uri = require('uri')
 local zmq = require('zmq')
 local serve = require('zmq.serve')
+---@type zmq.lib
+local lib = require('zmq.lib')
 
 -- The longest linger, seconds: its ms fit an int (LINGER_MAX of zmq.lib).
 local LINGER_MAX = math.floor(0x7fffffff / 1000)
@@ -1860,6 +1863,11 @@ local function apply_desired(d)
     end
     if state.ctx == nil then
         state.ctx = new_context(d.context)
+    elseif old_ctx ~= nil and old_ctx.linger ~= d.context.linger then
+        -- The linger of the new sockets of the context: of role.context(),
+        -- and of every thread for a named one.
+        lib.ctx_set_linger(rawget(state.ctx --[[@as table]], 1) --[[@as userdata]],
+            d.context.linger)
     end
     state.ctx_spec = d.context
 

@@ -542,7 +542,7 @@ difference:
 |---|---|
 | `type`, `options` (but `linger`), `codec` | reopens the socket |
 | `bind`, `connect`, `subscribe` | binds, connects, subscribes the new ones on the open socket, then unbinds, disconnects, unsubscribes the old ones |
-| `linger` (of the socket or of the context) | sets it on the open socket |
+| `linger` (of the socket or of the context) | sets it on the open socket; that of the context also becomes the linger of the new sockets of `role.context()` (in every thread, for a named one) |
 | `when` | opens or closes the socket |
 | `handler`, `workers`, `decode`, `multipart`, `on_error` | restarts the server on the same socket |
 | `context` (but `linger`) | closes every socket, terminates the context and opens everything in a new one (logged) |

@@ -361,6 +361,25 @@ lctx_linger(lua_State *L)
 	return 1;
 }
 
+/**
+ * set_linger(ctx, seconds): the linger of its new sockets, for every
+ * handle of the context (and every thread, for a named one).
+ */
+int
+lctx_set_linger(lua_State *L)
+{
+	struct zctx *c = check_ctx(L, 1);
+	double linger = luaL_checknumber(L, 2);
+	/* NaN and the infinities fail both: they never reach an int. */
+	if (!(linger == -1 || (linger >= 0 && linger <= LINGER_MAX)))
+		return luaL_error(L, "zmq: linger must be -1 or a finite "
+				  "number >= 0");
+	pthread_mutex_lock(&registry_mutex);
+	c->sh->linger = linger;
+	pthread_mutex_unlock(&registry_mutex);
+	return 0;
+}
+
 int
 lctx_get(lua_State *L)
 {

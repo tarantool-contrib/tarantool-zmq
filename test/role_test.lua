@@ -936,6 +936,26 @@ g.test_monitor_follows_metrics_and_endpoints = function(cg)
     eventually({ 0, 0 })
 end
 
+g.test_context_linger_is_the_live_default = function(cg)
+    local function jobs(linger)
+        return { p = { context = { linger = linger }, sockets = {
+            jobs = { type = 'pull', bind = tcp(cg.ports.a) } } } }
+    end
+    reload_ok(cg, make_config(cg, jobs(1)))
+    local before = cg.cluster.p:exec(function()
+        return tostring(require('zmq.role').socket('jobs'))
+    end)
+    reload_ok(cg, make_config(cg, jobs(2)))
+    t.assert_equals(cg.cluster.p:exec(function()
+        local role = require('zmq.role')
+        local s = assert(assert(role.context()):socket('pull'))
+        local linger = s.opts.linger
+        s:close(0)
+        local sock = assert(role.socket('jobs'))
+        return { tostring(sock), sock.opts.linger, linger }
+    end), { before, 2, 2 })
+end
+
 -- What zmq.role builds on for ipc endpoints, in the libzmq of the module
 -- (4.3.5): a path a listener has can be bound again, by another socket or
 -- by the same one, and the close of the old listener leaves the file of the

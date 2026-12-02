@@ -184,6 +184,7 @@
 ---@field ctx_set fun(ctx: userdata, id: integer, value: integer|string): true|nil, integer?
 ---@field ctx_info fun(ctx: userdata): {name: string?, refs: integer, shut_down: boolean}?
 ---@field ctx_linger fun(ctx: userdata): number
+---@field ctx_set_linger fun(ctx: userdata, linger: number) the linger of the new sockets, seconds
 ---@field proxy fun(frontend: userdata, backend: userdata, capture: userdata?): userdata|nil, integer?
 ---@field proxy_command fun(p: userdata, command: "pause"|"resume"): true
 ---@field proxy_stats fun(p: userdata): number, number, number, number, number, number, number, number, number

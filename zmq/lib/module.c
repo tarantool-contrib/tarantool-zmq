@@ -182,6 +182,7 @@ luaopen_zmq_lib(lua_State *L)
 		{ "ctx_set", lctx_set },
 		{ "ctx_info", lctx_info },
 		{ "ctx_linger", lctx_linger },
+		{ "ctx_set_linger", lctx_set_linger },
 		{ "proxy", lproxy_new },
 		{ "proxy_command", lproxy_command },
 		{ "proxy_stats", lproxy_stats },

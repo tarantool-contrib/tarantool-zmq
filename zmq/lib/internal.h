@@ -375,6 +375,9 @@ ZMQ_HIDDEN int
 lctx_linger(lua_State *L);
 
 ZMQ_HIDDEN int
+lctx_set_linger(lua_State *L);
+
+ZMQ_HIDDEN int
 ctx_linger_ms(struct zctx *c);
 
 ZMQ_HIDDEN int
