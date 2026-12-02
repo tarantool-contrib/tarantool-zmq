@@ -633,6 +633,47 @@ g.test_deny = function(cg)
     t.assert_equals(srv:recv(2), 'allowed')
 end
 
+-- A request that waits in the queue when deny() comes is refused without
+-- the handler, also if allow() comes before a worker takes it.
+g.test_deny_queued = function(cg)
+    for _, then_allow in ipairs({ false, true }) do
+        local release = fiber.cond()
+        local calls = {}
+        local z = start(cg, function(req)
+            calls[#calls + 1] = req.domain
+            if req.domain == 'first' then
+                release:wait(2)
+            end
+            return true, 'u'
+        end, { workers = 1, timeout = 2 })
+        local d = assert(cg.ctx:socket('dealer', { connect = zmq.auth.ENDPOINT, linger = 0 }))
+        assert(d:send_multipart({ '', '1.0', '1', 'first', '', '', 'NULL' }, 1))
+        fiber.sleep(0.05) -- the first runs, the second waits for the worker
+        assert(d:send_multipart({ '', '1.0', '2', 'second', '', '', 'NULL' }, 1))
+        fiber.sleep(0.05)
+        z:deny()
+        if then_allow then
+            z:allow()
+        end
+        release:broadcast()
+        local codes = {}
+        for _ = 1, 2 do
+            local r = assert(d:recv_multipart(2))
+            codes[r[3]] = r[4]
+        end
+        t.assert_equals(codes, { ['1'] = '400', ['2'] = '400' }, tostring(then_allow))
+        t.assert_equals(calls, { 'first' }, tostring(then_allow))
+        if then_allow then
+            -- New requests are asked again.
+            assert(d:send_multipart({ '', '1.0', '3', 'third', '', '', 'NULL' }, 1))
+            local r = assert(d:recv_multipart(2))
+            t.assert_equals({ r[3], r[4] }, { '3', '200' })
+        end
+        z:stop()
+        d:close()
+    end
+end
+
 -- After stop() the context has no handler: what libzmq 4.3.5 does then.
 g.test_stop = function(cg)
     local calls = 0

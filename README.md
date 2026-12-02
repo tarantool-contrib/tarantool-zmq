@@ -516,8 +516,8 @@ must be closed before it. `auth:is_running()` is false once stopped or once its
 socket is closed (a `ctx:term()` in its thread).
 
 `auth:deny()` answers 400 to every new handshake without asking the
-handler, and to a request in progress whose handler then allows it, also
-if `allow()` came in between. It acts where requests are dispatched to the
+handler, to the requests waiting for a worker at once, and to a request in
+progress whose handler then allows it, also if `allow()` came in between. It acts where requests are dispatched to the
 handler and where its decision is taken, not at TCP accept: connections
 are still accepted, and their handshakes refused. It revokes nothing:
 sessions admitted before stay, and closing them is the application's job.

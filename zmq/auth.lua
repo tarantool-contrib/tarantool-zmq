@@ -322,6 +322,7 @@ end
 ---@field id string the request id
 ---@field req zmq.ZapRequest
 ---@field deadline number clock.monotonic() by which the reply is due
+---@field epoch integer the deny() calls when it was received
 
 ---A run of the handler for one request.
 ---@class zmq.ZapCall
@@ -364,13 +365,16 @@ end
 ---@return string[] frames
 ---@return zmq.ZapCall? call
 local function run(self, handler, job)
-    local req, id, deadline = job.req, job.id, job.deadline
+    local req, id, deadline, epoch = job.req, job.id, job.deadline, job.epoch
     if clock.monotonic() >= deadline then
         log.error('zmq.auth: a request waited for a worker longer than %s s: %s',
             self.timeout, describe(req))
         return reply(id, '500')
     end
-    local epoch = self.epoch
+    -- deny() came while it waited, also if allow() came after it.
+    if self.denied or self.epoch ~= epoch then
+        return reply(id, '400')
+    end
     local call = { done = false, cond = serve.cond() } ---@type zmq.ZapCall
     local f = fiber.new(function()
         local res = { pcall(handler, req) }
@@ -477,7 +481,7 @@ local function receiver(self, domain)
                     local queue = self.queue
                     queue[#queue + 1] = {
                         envelope = envelope, id = id, req = req,
-                        deadline = now + self.timeout,
+                        deadline = now + self.timeout, epoch = self.epoch,
                     }
                     self.ready:signal()
                 end
@@ -606,14 +610,21 @@ local function check_zap(self, usage)
     end
 end
 
----Refuse (400) every handshake from now on, without asking the handler,
----and an allow of a request in progress. Connections admitted before stay:
----closing them is the application's job.
+---Refuse (400) every handshake from now on, without asking the handler:
+---the requests waiting for a worker at once, and an allow of a request in
+---progress. Connections admitted before stay: closing them is the
+---application's job.
 ---@return true
 function Zap:deny()
     check_zap(self, 'zap:deny()')
     self.denied = true
     self.epoch = self.epoch + 1
+    local queue = self.queue
+    for i = 1, #queue do
+        local job = queue[i]
+        queue[i] = nil
+        send(self, job.envelope, reply(job.id, '400'))
+    end
     return true
 end
 
