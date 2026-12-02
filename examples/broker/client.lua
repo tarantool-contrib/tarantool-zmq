@@ -149,7 +149,9 @@ end
 ---their attempt did nothing (a NOT_LEADER without `unknown`). `ch` gets
 ---the replies to every attempt, in the order they come: a reply other
 ---than NOT_LEADER, to any attempt, is the reply of the request, also one
----that comes during a backoff or before a resend.
+---that comes during a backoff or before a resend, and one buffered or
+---still to come within the timeout of the last attempt when that attempt
+---is refused: it wins over a NOT_LEADER and a TIMEOUT.
 ---@param self broker.Client
 ---@param frame string
 ---@param ch broker.Channel
@@ -157,8 +159,10 @@ end
 ---@return integer sent
 ---@return integer refused
 local function attempts(self, frame, ch)
-    local sent, refused = 0, 0
+    local sent, refused, got = 0, 0, 0
     local last
+    ---@type number?
+    local deadline
     ---The next reply within `timeout`: true and the reply of the request,
     ---or false after a NOT_LEADER (counted), or nil (none came).
     ---@param timeout number
@@ -168,7 +172,9 @@ local function attempts(self, frame, ch)
         local reply = ch:get(timeout)
         if reply == nil then
             return nil
-        elseif reply.code ~= 'NOT_LEADER' then
+        end
+        got = got + 1
+        if reply.code ~= 'NOT_LEADER' then
             return true, reply
         end
         last = reply
@@ -176,6 +182,11 @@ local function attempts(self, frame, ch)
             refused = refused + 1
         end
         return false
+    end
+    ---Whether an attempt sent has no reply yet.
+    ---@return boolean
+    local function outstanding()
+        return got < sent
     end
     for attempt = 0, self.retries do
         -- The replies that came to earlier attempts meanwhile.
@@ -188,7 +199,7 @@ local function attempts(self, frame, ch)
         if self.socket:is_closed() or ch:is_closed() then
             break
         end
-        local deadline = fiber.clock() + self.timeout
+        deadline = fiber.clock() + self.timeout
         if self.socket:send(frame, self.timeout) then
             sent = sent + 1
         end
@@ -208,6 +219,21 @@ local function attempts(self, frame, ch)
                     return reply, sent, refused
                 end
             until done == nil
+        end
+    end
+    -- Before a final refusal or failure: the replies buffered for earlier
+    -- attempts, and, while an attempt sent has no reply, those that come
+    -- within the timeout of the last attempt.
+    while true do
+        local wait = 0.0
+        if outstanding() and not ch:is_closed() then
+            wait = math.max(0, (deadline or 0) - fiber.clock())
+        end
+        local final, final_reply = next_reply(wait)
+        if final then
+            return final_reply, sent, refused
+        elseif final == nil then
+            break
         end
     end
     return last, sent, refused

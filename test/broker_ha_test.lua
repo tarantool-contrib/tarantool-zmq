@@ -717,3 +717,36 @@ gc.test_late_reply_during_backoff = function(cg)
     fiber.sleep(0.2)
     t.assert_equals(frames, 2)
 end
+
+-- With one retry: attempt 1 gets no reply in time, attempt 2 a NOT_LEADER
+-- and, right after it, the late OK of attempt 1. The OK, buffered when
+-- the last attempt is refused, is the reply; two sends in all.
+gc.test_buffered_reply_wins_over_refusal = function(cg)
+    local router = cg.routers[1]
+    local frames = 0
+    fiber.create(function()
+        local first
+        while not router:is_closed() do
+            local parts = router:recv_multipart(0.05)
+            if parts ~= nil then
+                frames = frames + 1
+                local mp = require('msgpack')
+                local req = mp.decode(parts[2])
+                if frames == 1 then
+                    first = parts
+                else
+                    router:send_multipart({ parts[1], mp.encode({ id = req[1], ok = false,
+                        code = 'NOT_LEADER', message = 'this instance is not the writable leader' }) })
+                    router:send_multipart({ first[1], mp.encode({ id = req[1], ok = true,
+                        offset = 7, duplicate = true }) })
+                end
+            end
+        end
+    end)
+    cg.client = assert(client.new({ connect = cg.eps[1], context = cg.ctx,
+        timeout = 0.3, retries = 1, backoff = 0.05 }))
+    t.assert_equals({ cg.client:publish('t', 0, 'p', 1, 'm') }, { 7, true })
+    fiber.sleep(0.2)
+    t.assert_equals(frames, 2)
+    t.assert_equals(cg.client.pending, {})
+end
