@@ -342,6 +342,8 @@ g.test_bad_results = function(cg)
     local cases = {
         { true, 'u', { ['User-Id'] = 'root' } },     -- reserved
         { true, 'u', { ['routing-id'] = 'x' } },     -- reserved, any case
+        { true, 'u', { __fd = '3' } },               -- private to libzmq
+        { true, 'u', { ['X-Tenant'] = 'a', ['x-tenant'] = 'b' } }, -- one name twice
         { true, 'u', { ['a b'] = 'x' } },            -- not a property name
         { true, 'u', { [string.rep('n', 256)] = 'x' } },
         { true, 'u', { X = 1 } },                    -- not a string

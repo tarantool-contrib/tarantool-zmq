@@ -472,10 +472,24 @@ or a metadata value with a NUL in it is an error of the handler (500), not
 a value cut short.
 Metadata names are ZMTP property names (1 to 255 of `A-Za-z0-9-_.+`); the
 names libzmq sets (`User-Id`, `Socket-Type`, `Routing-Id`, `Peer-Address`,
-`Identity`) are refused, and so is metadata of more than 64 KiB: an error of
-the handler. A peer can send properties of its own (`ZMQ_METADATA` of
-libzmq, `X-` names): the handler's win over a peer's of the same name, so
-trust only the names the handler always sets.
+`Identity`, and its private `__fd`) are refused in any case, so are two
+names that differ in case only, and so is metadata of more than 64 KiB: an
+error of the handler.
+
+ZMTP names are case-insensitive, but libzmq looks a property up by its exact
+name, and a peer can send properties of its own (`ZMQ_METADATA` of libzmq,
+`X-` names) in any case. The handler's value wins over a peer's of exactly
+the same name only: a peer's `x-tenant` stays next to the handler's
+`X-Tenant`. So read only the exact names that the handler sets on **every**
+allow, and never fold or merge names after `recv`:
+
+```lua
+-- The handler always returns { ['X-Tenant'] = ... } with its allow.
+local data, meta = sock:recv({ meta = { 'X-Tenant' } })
+local tenant = meta['X-Tenant']          -- the handler's: it always sets it
+-- Not meta['x-tenant'], nor a name the handler sets only sometimes: a peer
+-- can send those.
+```
 
 **Order.** What counts is the moment of the handshake, not when a socket is
 made:

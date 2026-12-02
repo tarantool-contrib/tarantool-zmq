@@ -64,6 +64,9 @@ local RESERVED = {
     ['routing-id'] = true,
     ['peer-address'] = true,
     ['identity'] = true,
+    -- Set by libzmq before the ZAP properties: one of this name never
+    -- reaches the application.
+    ['__fd'] = true,
 }
 
 local STATUS_TEXT = {
@@ -105,15 +108,23 @@ local function encode_metadata(metadata)
     if type(metadata) ~= 'table' then
         error(('zmq.auth: metadata must be a table, got %s'):format(type(metadata)), 0)
     end
-    local names = {}
+    local names = {} ---@type string[]
+    local seen = {} ---@type table<string, true>
     for name, value in pairs(metadata) do
         if type(name) ~= 'string' or #name == 0 or #name > 255 or
                 name:find('[^%w%-_%.%+]') then
             error('zmq.auth: a metadata name is not a ZMTP property name', 0)
         end
-        if RESERVED[name:lower()] then
+        local lower = name:lower()
+        if RESERVED[lower] then
             error('zmq.auth: a metadata name is reserved', 0)
         end
+        -- ZMTP names are case-insensitive: two that differ in case only
+        -- are one name, whose value would depend on the lookup.
+        if seen[lower] then
+            error('zmq.auth: a metadata name is given twice, in different cases', 0)
+        end
+        seen[lower] = true
         if type(value) ~= 'string' then
             error(('zmq.auth: a metadata value must be a string, got %s'):format(
                 type(value)), 0)
