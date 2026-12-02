@@ -690,3 +690,68 @@ g.test_failed_removal_keeps_the_handler = function(cg)
     reload_ok(cg, make_config({ i1 = sec_cfg(cg, port) }))
     t.assert_equals(admitted(cg, cg.cluster.i1, port, cg.other), '')
 end
+
+---Make bind() of the sockets of the instance fail, until the returned
+---function of _G.test_unbreak_bind restores it (after_each does too).
+---@param server table
+local function break_bind(server)
+    server:exec(function()
+        local ctx = assert(require('zmq.role').context())
+        local s = assert(ctx:socket('pull'))
+        local methods = getmetatable(s).__index --[[@as table]]
+        s:close(0)
+        local bind0 = methods.bind
+        rawset(methods, 'bind', function()
+            return nil, { code = require('errno').EINVAL, message = 'test failure' }
+        end)
+        local restore = (rawget(_G --[[@as table]], 'test_restore') or {}) --[[@as function[] ]]
+        rawset(_G --[[@as table]], 'test_restore', restore)
+        local function unbreak()
+            rawset(methods, 'bind', bind0)
+        end
+        restore[#restore + 1] = unbreak
+        rawset(_G --[[@as table]], 'test_unbreak_bind', unbreak)
+    end)
+end
+
+---@param server table
+local function unbreak_bind(server)
+    server:exec(function()
+        local unbreak = rawget(_G --[[@as table]], 'test_unbreak_bind') --[[@as fun()]]
+        unbreak()
+    end)
+end
+
+g.test_retry_opens_what_the_config_says = function(cg)
+    local port = cg.ports.sec2
+    local function cfg(zap, bind)
+        return make_config({ i1 = { context = zap, sockets = {
+            jobs = { type = 'pull', bind = bind } } } })
+    end
+    reload_ok(cg, cfg(ZAP_FIRST, tcp(port)))
+    -- The handler fails to restart, and jobs loses its bind: the new one
+    -- overlaps it (the same port), and neither it nor the old one binds.
+    break_bind(cg.cluster.i1)
+    local errs = reload(cg, cfg(ZAP_SECOND_3, 'tcp://*:' .. port))
+    t.assert_str_contains(errs.i1 or '', 'context.zap: ')
+    t.assert_str_contains(errs.i1 or '', 'sockets.jobs: ')
+    local function jobs()
+        return cg.cluster.i1:exec(function()
+            local role = require('zmq.role')
+            local st = role.status().jobs
+            return { st.state, st.bind, (role.health_check()) }
+        end)
+    end
+    t.assert_equals(jobs(), { 'failed', {}, false })
+    unbreak_bind(cg.cluster.i1)
+    -- The retry opens jobs as the config says, not as it was left.
+    t.helpers.retrying({ timeout = 20 }, function()
+        t.assert_equals(jobs(), { 'open', { 'tcp://0.0.0.0:' .. port }, true })
+    end)
+    local push = assert(cg.ctx:socket('push', { connect = tcp(port), linger = 0 }))
+    assert(push:send('fresh', 1))
+    t.assert_equals(cg.cluster.i1:exec(function()
+        return assert(require('zmq.role').socket('jobs')):recv(5)
+    end), 'fresh')
+    push:close(0)
+end

@@ -156,6 +156,7 @@ local ZAP_OPTION_KEYS = { workers = true, timeout = true, queue = true, domain =
 ---@class zmq.role.Entry
 ---@field name string
 ---@field spec zmq.role.SocketSpec what is in effect (binds, connects and subscriptions as done)
+---@field want? zmq.role.SocketSpec what the config wants: a socket that opens anew opens as it says
 ---@field sock? zmq.Socket nil when closed
 ---@field bound table<string, string> a bind of the config -> its last_endpoint
 ---@field pin? table<string, string> a bind of the config -> the address to bind it to, kept across a close by the next open
@@ -1410,6 +1411,9 @@ local function open_socket(name, spec, rebind, pin)
     if zerr ~= nil then
         return nil, zerr
     end
+    if #spec.bind == 0 and #spec.connect == 0 then
+        return nil, 'no endpoint to bind or connect'
+    end
     local ctx = state.ctx --[[@as zmq.Context]]
     local ok, sock, err = pcall(ctx.socket, ctx, spec.type, socket_opts(spec))
     if not ok then
@@ -1548,7 +1552,22 @@ local function set_failed(e, err, runtime)
     end
 end
 
----Open or close the socket as its `when` says.
+---A copy of `spec` to take as what is in effect: its lists of its own (a
+---change in place edits them).
+---@param spec zmq.role.SocketSpec
+---@return zmq.role.SocketSpec
+local function copy_spec(spec)
+    local c = {}
+    for k, v in pairs(spec) do
+        c[k] = v
+    end
+    c.bind, c.connect, c.subscribe = { unpack(spec.bind) }, { unpack(spec.connect) },
+        { unpack(spec.subscribe) }
+    return c --[[@as zmq.role.SocketSpec]]
+end
+
+---Open or close the socket as its `when` says. A socket that opens opens
+---as the config wants it, not as a change that failed left it.
 ---@param e zmq.role.Entry
 ---@param runtime boolean outside apply
 ---@return boolean|nil ok
@@ -1557,6 +1576,9 @@ local function ensure(e, runtime)
     if wanted(e.spec) then
         if e.sock ~= nil then
             return true
+        end
+        if e.want ~= nil then
+            e.spec = copy_spec(e.want)
         end
         local ok, err = open_entry(e)
         if not ok then
@@ -1612,6 +1634,9 @@ local function retry_failed()
         local e = state.sockets[name]
         -- Failed, or closed for a ZAP handler that started meanwhile.
         if e.sock == nil and wanted(e.spec) then
+            if e.want ~= nil then
+                e.spec = copy_spec(e.want)
+            end
             local ok, err = open_entry(e)
             if ok then
                 log.info('zmq.role: sockets.%s: open', name)
@@ -2297,12 +2322,16 @@ end
 ---@return boolean|nil ok
 ---@return string? err
 local function apply_entry(name, spec, ctx_changed)
+    local want = spec
+    spec = copy_spec(want)
     local e = state.sockets[name]
     if e == nil then
         e = new_entry(name, spec)
+        e.want = want
         state.sockets[name] = e
         return ensure(e, false)
     end
+    e.want = want
     if same(e.spec, spec) and not ctx_changed then
         if e.sock ~= nil then
             -- What it has is what the config wants: no difference to
