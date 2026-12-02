@@ -109,18 +109,17 @@ local function encode_metadata(metadata)
     for name, value in pairs(metadata) do
         if type(name) ~= 'string' or #name == 0 or #name > 255 or
                 name:find('[^%w%-_%.%+]') then
-            error(('zmq.auth: metadata name %q is not a ZMTP property name'):format(
-                tostring(name)), 0)
+            error('zmq.auth: a metadata name is not a ZMTP property name', 0)
         end
         if RESERVED[name:lower()] then
-            error(('zmq.auth: metadata name %q is reserved'):format(name), 0)
+            error('zmq.auth: a metadata name is reserved', 0)
         end
         if type(value) ~= 'string' then
-            error(('zmq.auth: metadata %q must be a string, got %s'):format(name,
+            error(('zmq.auth: a metadata value must be a string, got %s'):format(
                 type(value)), 0)
         end
         if value:find('\0', 1, true) then
-            error(('zmq.auth: metadata %q holds a NUL'):format(name), 0)
+            error('zmq.auth: a metadata value holds a NUL', 0)
         end
         names[#names + 1] = name
     end
@@ -203,11 +202,36 @@ local function reply(id, code, text, user_id, metadata)
         user_id or '', metadata or '' }
 end
 
----What the log says of a request: never its credentials.
+-- The longest field of a request or an error that the log shows.
+local LOG_FIELD_MAX = 64
+
+---A field for the log: printable ASCII, at most LOG_FIELD_MAX bytes.
+---@param s string
+---@return string
+local function log_field(s)
+    return (s:sub(1, LOG_FIELD_MAX):gsub('[^\32-\126]', '?'))
+end
+
+---What the log says of a request: the mechanism, the address and the
+---domain, never the credentials.
 ---@param req zmq.ZapRequest
 ---@return string
 local function describe(req)
-    return ('%s from %q, domain %q'):format(req.mechanism, req.address, req.domain)
+    return ('%s from %q, domain %q'):format(req.mechanism, log_field(req.address),
+        log_field(req.domain))
+end
+
+---What the log says of an error of the handler: its type and code if it
+---is a box.error, never its text, which may hold the credentials.
+---@param err any
+---@return string
+local function describe_error(err)
+    if box.error.is(err) then
+        local e = err --[[@as {type: any, code: any}]]
+        return ('a box.error of type %s, code %s'):format(
+            log_field(tostring(e.type)), tostring(e.code))
+    end
+    return ('a Lua error (a %s)'):format(type(err))
 end
 
 ---The request of the frames of a ZAP request, or nil and why it is not one.
@@ -216,7 +240,7 @@ end
 ---@return string? err
 local function parse(body)
     if #body < 6 then
-        return nil, ('%d frames'):format(#body)
+        return nil, ('too few frames (%d)'):format(#body)
     end
     local req = {
         version = body[1],
@@ -226,7 +250,7 @@ local function parse(body)
         mechanism = body[6],
     }
     if req.version ~= ZAP_VERSION then
-        return nil, ('version %q'):format(req.version)
+        return nil, 'unsupported version'
     end
     local mechanism, n = req.mechanism, #body - 6
     if mechanism == 'NULL' then
@@ -235,7 +259,7 @@ local function parse(body)
         end
     elseif mechanism == 'PLAIN' then
         if n ~= 2 then
-            return nil, ('PLAIN with %d credential frames'):format(n)
+            return nil, ('PLAIN with %d credential frames, not 2'):format(n)
         end
         req.username, req.password = body[7], body[8]
     elseif mechanism == 'CURVE' then
@@ -244,7 +268,7 @@ local function parse(body)
         end
         req.public_key = lib.z85_encode(body[7] --[[@as string]])
     else
-        return nil, ('mechanism %q'):format(mechanism)
+        return nil, 'unknown mechanism'
     end
     return req
 end
@@ -364,7 +388,7 @@ local function run(self, handler, job)
     end
     local res = call.res --[[@as table]]
     if not res[1] then
-        log.error('zmq.auth: the handler failed: %s (on %s)', tostring(res[2]),
+        log.error('zmq.auth: the handler failed with %s (on %s)', describe_error(res[2]),
             describe(req))
         return reply(id, '500')
     end

@@ -399,26 +399,39 @@ g.test_nul_and_lengths = function(cg)
     t.assert_equals(r[4], 'no?pe??' .. string.rep('x', 248))
 end
 
+-- The log of a handler error has the safe fields of the request and of the
+-- error, never the error's text: it may hold the credentials.
 g.test_handler_error = function(cg)
     local calls = 0
+    local raise
     start(cg, function(req)
         calls = calls + 1
-        assert(req.password == 'secret-pw')
-        error('backend exploded')
+        raise(req)
     end)
     local srv, ep, mon = server(cg.ctx, { plain_server = true })
     local lines = errors_logged(function()
+        raise = function(req)
+            error('cannot log in to db://' .. req.username .. ':' .. req.password)
+        end
         local c = client(cg.ctx, ep, { plain_username = 'alice', plain_password = 'secret-pw' })
         t.assert_equals({ handshake(mon) }, { 'handshake_failed_auth', 500 })
         c:send('hello', 0)
         t.assert_equals(srv:recv(0.2), nil)
+        raise = function(req)
+            box.error({ type = 'BackendError', reason = 'password ' .. req.password })
+        end
+        client(cg.ctx, ep, { plain_username = 'alice', plain_password = 'secret-pw' })
+        t.assert_equals({ handshake(mon) }, { 'handshake_failed_auth', 500 })
     end)
-    t.assert_equals(calls, 1)
+    t.assert_equals(calls, 2)
+    t.assert_equals(#lines, 2)
+    t.assert_str_contains(lines[1], 'the handler failed')
+    t.assert_str_contains(lines[1], 'PLAIN from "127.0.0.1"')
+    t.assert_str_contains(lines[2], 'BackendError')
     local text = table.concat(lines, '\n')
-    t.assert_str_contains(text, 'backend exploded')
-    t.assert_str_contains(text, 'PLAIN from "127.0.0.1"')
     t.assert_not_str_contains(text, 'secret-pw')
     t.assert_not_str_contains(text, 'alice')
+    t.assert_not_str_contains(text, 'db://')
 end
 
 g.test_timeout = function(cg)
@@ -649,7 +662,12 @@ g.test_protocol = function(cg)
             { '1.0', '12', '400', 'Access denied', '', '' })
     end)
     t.assert_equals(seen, 1)
-    t.assert_str_contains(table.concat(lines, '\n'), 'version "2.0"')
+    local text = table.concat(lines, '\n')
+    t.assert_str_contains(text, 'unsupported version')
+    t.assert_str_contains(text, 'unknown mechanism')
+    -- Classified, not the fields themselves.
+    t.assert_not_str_contains(text, '2.0')
+    t.assert_not_str_contains(text, 'GSSAPI')
 end
 
 g.test_usage = function(cg)

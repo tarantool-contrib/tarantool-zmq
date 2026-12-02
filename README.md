@@ -460,11 +460,12 @@ What it returns:
 | `true, user_id[, metadata]` | 200: admitted. `user_id` is required for PLAIN and CURVE, at most 255 bytes without NUL; `metadata` is a table of byte strings without NUL |
 | `false[, reason]` | 400: refused. A `reason` goes into the status text as printable ASCII (`?` for any other byte), at most 255 bytes; libzmq does not pass it to the client |
 | `nil[, reason]` | 300: a temporary failure (a backend is unavailable); PLAIN and CURVE disconnect the client without an ERROR command, and it reconnects |
-| an error, anything else | 500: refused, logged with the mechanism, domain and address only, never the credentials |
+| an error, anything else | 500: refused, logged with the mechanism, domain and address, and the type and code of a `box.error`: never the error's text, which may hold the credentials |
 | nothing within `timeout` | 500, logged; the handler fiber is cancelled and a late result is dropped. CPU-bound Lua is not interrupted, but what it returns after the deadline is a timeout all the same; a request that waited for a worker past its deadline gets 500 without the handler |
 
 A request of another version than 1.0, or a malformed one, gets 400 and is
-logged. The connection gets `user_id` and the metadata as properties of its
+logged by its kind ("unsupported version", "unknown mechanism", ...), not
+its fields. The connection gets `user_id` and the metadata as properties of its
 messages: `sock:recv({meta = {'X-Tenant'}})` returns them with `User-Id`.
 libzmq hands a property to the application as a C string, so a `user_id`
 or a metadata value with a NUL in it is an error of the handler (500), not
