@@ -51,7 +51,9 @@ if arg[1] == 'serve' then
     require('authz').put('bench', public --[[@as string]],
         { queues = { produce = true, consume = true } })
     local ctx = zmq.context({ name = 'bench-null' })
-    zmq.auth.zap(function() return true, 'bench' end, { context = ctx })
+    zmq.auth.zap(function()
+        return true, 'bench', require('authz').properties('bench')
+    end, { context = ctx })
     local sock = assert(ctx:socket('router', { zap_domain = 'bench', bind = 'tcp://127.0.0.1:*' }))
     broker.serve(function() return sock end, 256)
     print(sock.opts.last_endpoint)

@@ -215,15 +215,21 @@ Two steps, each with its own job:
    file: `config.yaml`). At each handshake libzmq asks the ZAP handler of
    the socket's context, `authz.zap_handler`: a client key that is in the
    space `broker_principals` is admitted, with the name of its principal as
-   the `User-Id` of the connection; any other key gets 400, and the
-   handshake fails. The handshake proves that the client holds the secret
+   the `User-Id` of the connection, and with `X-Broker-Auth`, a random
+   secret of the process, as a property of it; any other key gets 400,
+   and the handshake fails. The handshake proves that the client holds the secret
    key of the public key it presents. ZAP does nothing more: it does not
    know what the connection will ask for.
 2. **The broker authorises each request.** Its fibers receive every request
-   with its metadata (`recv_multipart({meta = true})`) and take the
-   principal from `User-Id`, on every request; a connection has it for its
-   life. In this order: a frame that is not a request of a known op is
-   `BAD_REQUEST`; no `User-Id`, or a principal no longer in the space, is
+   with its metadata (`recv_multipart({meta = authz.PROPERTIES})`) and take
+   the principal from `User-Id`, on every request; a connection has it for
+   its life. A `User-Id` counts only with the `X-Broker-Auth` of this
+   process: a peer can send properties of its own in its handshake, a
+   `User-Id` too, and libzmq hands them over as if ZAP had set them where
+   ZAP set none (a socket without CURVE, a handshake while no handler
+   ran); it cannot send the secret, which it never sees. In this order: a
+   frame that is not a request of a known op is `BAD_REQUEST`; no
+   `User-Id` with the secret, or a principal no longer in the space, is
    `UNAUTHENTICATED`; wrong arguments are `BAD_REQUEST`; a request whose
    principal lacks a right of the table of the Wire protocol is
    `FORBIDDEN`. The principal's row is read on each request, as written to
@@ -250,7 +256,8 @@ handler, libzmq 4.3.5 admits every CURVE key. So:
 * start: the role `broker` starts `zmq.auth.zap()` on the context of
   `zmq.role` (`context.name`, which the broker opens by that name), then
   `zmq.role` opens the sockets. `broker` comes before `zmq.role` in `roles`
-  for that, and refuses to start if `zmq.role` applied first;
+  for that, and refuses to start if `zmq.role` applied first, or if the
+  broker's `context` is not `zmq.role`'s `context.name`;
 * stop: Tarantool stops roles in the reverse order: `zmq.role` closes the
   sockets, then `broker` stops its fibers and the ZAP handler.
 
@@ -267,8 +274,9 @@ What this guarantees:
   also of those admitted before;
 * a connection without a principal can do nothing: whatever admitted it
   (a socket without CURVE, a handshake while no ZAP handler ran), every
-  request of it is `UNAUTHENTICATED`. The tests serve an endpoint without
-  CURVE to check it;
+  request of it is `UNAUTHENTICATED`, also if its peer sent a `User-Id` of
+  its own. The tests serve an endpoint without CURVE to check it, and
+  forge a handshake with a `User-Id` on it;
 * the traffic of a CURVE endpoint is encrypted and authenticated per
   message.
 
@@ -295,7 +303,8 @@ What it does not:
 `zmq.role` opens the ROUTER from `config.yaml`, with no `handler`: the
 broker serves it with fibers of its own (`broker.serve()`, `workers` of
 them per socket), since `sock:serve()` gives a handler the message, not its
-metadata, and the broker needs the `User-Id` of every request. They do what
+metadata, and the broker needs the `User-Id` and `X-Broker-Auth` of
+every request. They do what
 `serve()` did in stage 1: each request is handled in a fiber of its own, so
 publishes to different partitions commit at the same time (and the WAL may
 write them together) while those of one partition wait for its latch; one
@@ -312,7 +321,7 @@ reopen of it, and wait while it is closed. What `zmq.role` counts of
 requests and replies (`tnt_zmq_messages_total`) it counts only for the
 sockets it serves itself, so not for these; its peers gauge stays. The
 queue ops (PUT, TAKE, ACK, NACK) are routed to `queue.handle(request,
-user_id)` while the role `queue` runs (`broker.route()`, which its apply
+meta)` while the role `queue` runs (`broker.route()`, which its apply
 calls and its stop undoes); every other op is the broker's own.
 
 `zmq.rpc` is not used: its errors are Tarantool errors (MP_ERROR) raised in

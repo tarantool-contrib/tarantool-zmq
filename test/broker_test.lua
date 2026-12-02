@@ -10,6 +10,8 @@ local cbuilder = require('luatest.cbuilder')
 local cluster = require('luatest.cluster')
 local fiber = require('fiber')
 local fio = require('fio')
+local msgpack = require('msgpack')
+local socket = require('socket')
 local zmq = require('zmq')
 
 local root = fio.dirname(fio.dirname(fio.abspath(debug.getinfo(1, 'S').source:sub(2))))
@@ -89,6 +91,59 @@ local function new_principal(cg, rights)
         require('authz').put(n, k, r)
     end, { name, public, rights })
     return name, { public, secret }
+end
+
+---A 32-bit big-endian length.
+---@param n integer
+---@return string
+local function u32be(n)
+    return string.char(math.floor(n / 16777216) % 256, math.floor(n / 65536) % 256,
+        math.floor(n / 256) % 256, n % 256)
+end
+
+---The reply to `request` from the ROUTER at the tcp `endpoint`, sent as a
+---DEALER whose handshake (ZMTP 3.0, NULL) is written here: its READY has
+---the properties `props`, {name, value} each, which a peer may set as it
+---likes (zmq_setsockopt ZMQ_METADATA).
+---@param endpoint string
+---@param props string[][]
+---@param request table
+---@return table
+local function zmtp_request(endpoint, props, request)
+    local host, port = endpoint:match('^tcp://([^:]+):(%d+)$')
+    local s = assert(socket.tcp_connect(host, tonumber(port), 5))
+    local ready = '\5READY' .. '\11Socket-Type' .. u32be(6) .. 'DEALER'
+    for _, p in ipairs(props) do
+        ready = ready .. string.char(#p[1]) .. p[1] .. u32be(#p[2]) .. p[2]
+    end
+    local body = msgpack.encode(request)
+    assert(#ready < 256 and #body < 256)
+    local greeting = '\255' .. ('\0'):rep(8) .. '\127\3\0' .. 'NULL' .. ('\0'):rep(16) ..
+        '\0' .. ('\0'):rep(31)
+    -- The greeting alone, and the ROUTER's, before the READY: libzmq
+    -- dropped the connection when they came in one write.
+    s:write(greeting)
+    assert(#assert(s:read(64, 5)) == 64, 'the greeting of the ROUTER')
+    s:write('\4' .. string.char(#ready) .. ready .. '\0' .. string.char(#body) .. body)
+    while true do
+        local head = assert(s:read(1, 5))
+        local flags = head:byte()
+        local size
+        if bit.band(flags, 2) ~= 0 then
+            size = 0
+            for _, b in ipairs({ assert(s:read(8, 5)):byte(1, 8) }) do
+                size = size * 256 + b
+            end
+        else
+            size = assert(s:read(1, 5)):byte()
+        end
+        local frame = size > 0 and assert(s:read(size, 5)) or ''
+        -- A command (the READY of the ROUTER) or the one frame of a reply.
+        if bit.band(flags, 4) == 0 then
+            s:close()
+            return msgpack.decode(frame)
+        end
+    end
 end
 
 -- The config of the role broker, which after_each applies again.
@@ -386,7 +441,6 @@ g.test_partition_negative_zero = function(cg)
     fiber.sleep(0.05)
     -- [id, 'PUBLISH', topic, -0.0, producer_id, seq, payload], the partition
     -- an MP_FLOAT64 of -0.0.
-    local msgpack = require('msgpack')
     local raw = '\x97' .. msgpack.encode(1) .. msgpack.encode('PUBLISH') ..
         msgpack.encode(topic) .. '\xcb\x80\0\0\0\0\0\0\0' ..
         msgpack.encode(unique('p')) .. msgpack.encode(1) .. msgpack.encode('b')
@@ -771,6 +825,31 @@ g.test_no_principal = function(cg)
     err = select(2, c:cursor(unique('g'), topic, 0))
     t.assert_covers(err, { code = 'UNAUTHENTICATED' })
     t.assert_equals(new_client(cg):fetch(topic, 0, 0, 10), {})
+end
+
+-- A peer that claims a principal: a handshake of its own, which gives
+-- the connection the ZMTP properties it likes. The binding does not set
+-- ZMQ_METADATA, so the test speaks ZMTP 3.0 itself.
+g.test_forged_principal = function(cg)
+    local topic = unique('t')
+    for _, props in ipairs({
+        { { 'User-Id', 'stage1' } },
+        { { 'User-Id', 'stage1' }, { 'X-Broker-Auth', 'guess' } },
+    }) do
+        local reply = zmtp_request(cg.plain_endpoint, props,
+            { 1, 'PUBLISH', topic, 0, unique('p'), 1, 'forged' })
+        t.assert_covers(reply, { id = 1, ok = false, code = 'UNAUTHENTICATED' })
+    end
+    t.assert_equals(new_client(cg):fetch(topic, 0, 0, 10), {})
+    -- The sockets must be in the context of the broker's ZAP handler: an
+    -- apply with another one fails, and changes nothing.
+    local err = cg.server:exec(function(cfg)
+        cfg.context = 'not-zmq-role'
+        local ok, e = pcall(function() require('broker').apply(cfg) end)
+        return not ok and tostring(e) or 'applied'
+    end, { BROKER_CFG })
+    t.assert_str_contains(err, 'they must be one')
+    t.assert_equals({ new_client(cg):publish(topic, 0, unique('p'), 1, 'a') }, { 0, false })
 end
 
 -- authz.put refuses what is not a principal, and a key that another

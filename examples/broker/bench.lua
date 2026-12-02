@@ -60,7 +60,9 @@ if arg[1] == 'serve' then
         -- every connection the principal, so the broker does the same work
         -- per request but CURVE's.
         local ctx = zmq.context({ name = 'bench-null' })
-        zmq.auth.zap(function() return true, 'bench' end, { context = ctx })
+        zmq.auth.zap(function()
+            return true, 'bench', require('authz').properties('bench')
+        end, { context = ctx })
         sock = assert(ctx:socket('router', { zap_domain = 'bench', bind = 'tcp://127.0.0.1:*' }))
     end
     broker.serve(function() return sock end, 256)

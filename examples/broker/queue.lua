@@ -4,7 +4,7 @@
 --
 -- It is a Tarantool 3 role (validate, apply, stop: the schema, the policies
 -- of the queues and the expiry fiber). While it runs, the broker routes the
--- queue operations to `handle(request, user_id)` (broker.route()), so
+-- queue operations to `handle(request, meta)` (broker.route()), so
 -- streams and queues share the broker's endpoints, its fibers and its
 -- principals: every request is checked against the rights of the
 -- principal of its connection (authz.lua). As in broker.lua, every
@@ -534,16 +534,16 @@ local function bad_request(id, message)
     return reply
 end
 
----The reply to a request of a queue op, of the principal `user_id`: first
----who asks, then what is asked, then whether the principal may.
+---The reply to a request of a queue op, of the message metadata `meta`:
+---first who asks, then what is asked, then whether the principal may.
 ---@param id any
 ---@param name string
 ---@param request table
----@param user_id? string
+---@param meta? table<string, string>
 ---@return queue.Reply
-local function run_op(id, name, request, user_id)
+local function run_op(id, name, request, meta)
     local op = OPS[name]
-    local p, err = authz.principal(user_id)
+    local p, err = authz.principal(meta)
     if p == nil then
         return err --[[@as queue.Reply]]
     end
@@ -572,15 +572,15 @@ local function run_op(id, name, request, user_id)
     return op.fn(p, unpack(args, 1, nargs))
 end
 
----A request `[id, op, args...]` of a queue op (decoded), of the principal
----`user_id`, the User-Id of its connection, to its reply: a map with the
----same `id`. The broker routes the queue ops here; any other op is a
+---A request `[id, op, args...]` of a queue op (decoded), whose message has
+---the metadata `meta` (as broker.handle() takes it), to its reply: a map
+---with the same `id`. The broker routes the queue ops here; any other op is a
 ---BAD_REQUEST. Without a known principal, UNAUTHENTICATED; without the
 ---right to the queue, FORBIDDEN. It never raises.
 ---@param request any
----@param user_id? string
+---@param meta? table<string, string>
 ---@return queue.Reply?
-function M.handle(request, user_id)
+function M.handle(request, meta)
     if type(request) ~= 'table' then
         return bad_request(nil, 'a request is an array [id, op, args...]')
     end
@@ -588,7 +588,7 @@ function M.handle(request, user_id)
     if OPS[name] == nil then
         return bad_request(id, 'unknown op ' .. tostring(name))
     end
-    local ok, reply = pcall(run_op, id, name, request, user_id)
+    local ok, reply = pcall(run_op, id, name, request, meta)
     if not ok then
         log.error('queue: %s: %s', name, tostring(reply))
         reply = failure('INTERNAL', tostring(reply))

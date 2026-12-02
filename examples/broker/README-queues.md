@@ -20,7 +20,7 @@ every request is authorised as the streams' are (stage 4: below, and
 
 `config.yaml` runs the role `queue` with `broker`. The broker serves the
 socket; while the role `queue` runs, the broker routes the requests below
-to `queue.handle(request, user_id)` (`broker.route()`) and answers any
+to `queue.handle(request, meta)` (`broker.route()`) and answers any
 other one itself, so streams and queues share the endpoint, its fibers and
 its principals.
 

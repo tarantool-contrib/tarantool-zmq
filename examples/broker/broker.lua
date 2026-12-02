@@ -5,7 +5,7 @@
 -- retention fiber, the ZAP handler and the fibers that serve) that serves
 -- ROUTER sockets which zmq.role opens (config.yaml). Its fibers receive
 -- each request with its metadata, whose User-Id is the principal that ZAP
--- gave the connection; `handle(request, user_id)` checks the principal and
+-- gave the connection; `handle(request, meta)` checks the principal and
 -- its rights (authz.lua) and returns the reply, which is sent once it
 -- returns, so no transaction is ever open across a send or a recv.
 -- README.md states the protocol and every guarantee; this file is the
@@ -570,16 +570,16 @@ local function bad_request(id, message)
     return reply
 end
 
----The reply to a request of an op, of the principal `user_id`: first who
----asks, then what is asked, then whether the principal may.
+---The reply to a request of an op, of the message metadata `meta`: first
+---who asks, then what is asked, then whether the principal may.
 ---@param id any
 ---@param name string
 ---@param op broker.Op
 ---@param request table
----@param user_id string?
+---@param meta? table<string, string>
 ---@return broker.Reply
-local function run_op(id, name, op, request, user_id)
-    local p, err = authz.principal(user_id)
+local function run_op(id, name, op, request, meta)
+    local p, err = authz.principal(meta)
     if p == nil then
         return err --[[@as broker.Reply]]
     end
@@ -610,14 +610,14 @@ end
 ---The handlers of the ops of other modules, by op: queue.lua routes its
 ---ops here while its role runs, so streams and queues share the
 ---broker's endpoints and its fibers.
----@type table<string, fun(request: table, user_id?: string): broker.Reply?>
+---@type table<string, fun(request: table, meta?: table<string, string>): broker.Reply?>
 local routes = {}
 
----Hand the requests of the ops `names` to `handler(request, user_id)`,
+---Hand the requests of the ops `names` to `handler(request, meta)`,
 ---which checks the principal and its rights itself and never raises; nil
 ---takes them back. An op of the broker's own cannot be routed.
 ---@param names string[]
----@param handler? fun(request: table, user_id?: string): broker.Reply?
+---@param handler? fun(request: table, meta?: table<string, string>): broker.Reply?
 function M.route(names, handler)
     for _, name in ipairs(names) do
         if OPS[name] ~= nil then
@@ -627,14 +627,15 @@ function M.route(names, handler)
     end
 end
 
----A request `[id, op, args...]` (decoded) of the principal `user_id`, the
----User-Id of the connection it came on, to its reply: a map with the same
----`id`. Without a known principal, UNAUTHENTICATED; without the rights of
----the op, FORBIDDEN. It never raises.
+---A request `[id, op, args...]` (decoded), whose message has the metadata
+---`meta` (recv_multipart({meta = authz.PROPERTIES}); authz.metadata() in
+---the process), to its reply: a map with the same `id`. Without a principal
+---that the broker's ZAP handler admitted, UNAUTHENTICATED; without the
+---rights of the op, FORBIDDEN. It never raises.
 ---@param request any
----@param user_id? string
+---@param meta? table<string, string>
 ---@return broker.Reply?
-function M.handle(request, user_id)
+function M.handle(request, meta)
     if type(request) ~= 'table' then
         return bad_request(nil, 'a request is an array [id, op, args...]')
     end
@@ -643,11 +644,11 @@ function M.handle(request, user_id)
     if op == nil then
         local route = routes[name]
         if route ~= nil then
-            return route(request, user_id)
+            return route(request, meta)
         end
         return bad_request(id, 'unknown op ' .. tostring(name))
     end
-    local ok, reply = pcall(run_op, id, name, op, request, user_id)
+    local ok, reply = pcall(run_op, id, name, op, request, meta)
     if not ok then
         log.error('broker: %s: %s', name, tostring(reply))
         reply = failure('INTERNAL', tostring(reply))
@@ -682,9 +683,9 @@ local SOCKET_POLL = 0.05
 ---is not one msgpack value, or a request of more than one frame, gets a
 ---BAD_REQUEST with no id.
 ---@param frames string[]
----@param user_id? string
+---@param meta table<string, string>
 ---@return broker.Reply?
-local function on_message(frames, user_id)
+local function on_message(frames, meta)
     if #frames ~= 1 then
         return bad_request(nil, ('a request is one frame, not %d'):format(#frames))
     end
@@ -695,7 +696,7 @@ local function on_message(frames, user_id)
     elseif pos ~= #frame + 1 then
         return bad_request(nil, 'msgpack decode: bytes after the value')
     end
-    return M.handle(request, user_id)
+    return M.handle(request, meta)
 end
 
 ---Send `reply` back after the envelope of its request.
@@ -736,7 +737,7 @@ local function receive(s)
     while true do
         local sock = s.get_socket()
         if sock ~= nil and not sock:is_closed() then
-            return sock, sock:recv_multipart({ meta = true })
+            return sock, sock:recv_multipart({ meta = authz.PROPERTIES })
         end
         fiber.sleep(SOCKET_POLL)
     end
@@ -786,7 +787,7 @@ local function serve_loop(s)
                         frames[i - n] = parts[i]
                     end
                 end
-                local reply = on_message(frames, meta['User-Id'])
+                local reply = on_message(frames, meta)
                 if reply ~= nil then
                     send_reply(sock, envelope, reply)
                 end
@@ -1020,6 +1021,38 @@ local function start_zap(cfg)
     zap_state = { ctx = ctx, zap = res --[[@as zmq.Zap]], key = key }
 end
 
+---Raise unless the sockets to serve are in the context that start_zap()
+---starts the handler on: zmq.role's `context.name` as configured (its
+---context if it runs outside the config) must be the broker's `context`.
+---A socket of another context has no handler of the broker's: its
+---requests would all be UNAUTHENTICATED.
+---@param cfg broker.Config
+local function check_context(cfg)
+    local sockets = cfg.sockets or { 'broker' }
+    if #sockets == 0 then
+        return
+    end
+    local name = cfg.context or 'broker'
+    local ok, roles_cfg = pcall(function() return require('config'):get('roles_cfg') end)
+    local role_cfg = ok and type(roles_cfg) == 'table' and roles_cfg['zmq.role'] or nil
+    local theirs
+    if type(role_cfg) == 'table' then
+        theirs = type(role_cfg.context) == 'table' and role_cfg.context.name or nil
+    else
+        local zrole = package.loaded['zmq.role']
+        local ctx = zrole ~= nil and zrole.context() or nil
+        if ctx == nil then
+            return -- no zmq.role yet: nothing to compare with
+        end
+        theirs = ctx.name
+    end
+    if theirs ~= name then
+        error(('broker: the ZAP handler is in the context %q (context), the sockets ' ..
+            'of zmq.role in %s (its context.name): they must be one'):format(name,
+            theirs == nil and 'one with no name' or ('%q'):format(theirs)), 0)
+    end
+end
+
 local function stop_serving()
     local s = serving
     serving = nil
@@ -1119,6 +1152,7 @@ function M.apply(cfg)
         authz.create_schema()
     end
     cfg = cfg or {}
+    check_context(cfg)
     start_zap(cfg)
     start_serving(cfg)
     local r = cfg.retention or {}

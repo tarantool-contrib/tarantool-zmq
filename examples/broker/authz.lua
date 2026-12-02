@@ -9,9 +9,10 @@
 --       produce = { 'orders' }, consume = true, groups = { 'billing' },
 --       queues = { produce = { 'jobs' }, consume = { 'jobs' } },
 --   })
---   -- In a handler: the principal of a message, from its User-Id, then
---   -- its right; err is the reply of a refusal.
---   local p, err = authz.principal(meta['User-Id'])
+--   -- In a handler: the principal of a message, from its metadata
+--   -- (recv_multipart({meta = authz.PROPERTIES})), then its right; err is
+--   -- the reply of a refusal.
+--   local p, err = authz.principal(meta)
 --   if p ~= nil then
 --       err = authz.check(p, 'produce', topic)
 --   end
@@ -20,11 +21,27 @@
 -- checked here against the row of its principal as it is at that moment,
 -- so a right taken away, or a principal deleted, refuses the next request
 -- of a connection admitted before.
+local digest = require('digest')
 local zmq = require('zmq')
 
 local M = {}
 
 local MAX_NAME = 255 -- bytes of a principal, a topic, a group
+
+-- The proof that this process's ZAP handler admitted a connection: a
+-- secret of the process, which the handler gives every connection it
+-- admits as the property AUTH. A User-Id alone proves nothing: a peer may
+-- send one in its own handshake (a socket with no ZAP, a handshake while
+-- no handler runs), and libzmq hands it over as if ZAP had set it. It
+-- cannot send this value, which it never sees; ZAP's wins where both are.
+local NONCE = (digest.urandom(16):gsub('.', function(c)
+    return ('%02x'):format(c:byte())
+end))
+local AUTH = 'X-Broker-Auth'
+
+---The properties to receive a request with (recv_multipart({meta =
+---authz.PROPERTIES})): those ZAP gives besides User-Id.
+M.PROPERTIES = { AUTH }
 
 ---A principal as principal() gives it: its name and rights. A right is
 ---true (every topic, group or queue) or a set of names.
@@ -182,12 +199,33 @@ function M.delete(name)
     box.space.broker_principals:delete({ name })
 end
 
+---The properties that ZAP gives a connection of the principal `name`
+---besides its User-Id. For a ZAP handler of an application's own (the
+---benches' NULL one) that admits connections as that principal.
+---@param _name string
+---@return table<string, string>
+function M.properties(_name)
+    return { [AUTH] = NONCE }
+end
+
+---The metadata of a request of the principal `name` as the broker's
+---fibers receive it: for a call of handle() in the process.
+---@param name string
+---@return table<string, string>
+function M.metadata(name)
+    local meta = M.properties(name)
+    meta['User-Id'] = name
+    return meta
+end
+
 ---The ZAP handler (zmq.auth.zap): admit a CURVE key of the space, with
----its principal's name as the User-Id of the connection; refuse (400)
----every other key, and every other mechanism.
+---its principal's name as the User-Id of the connection and properties()
+---as its metadata; refuse (400) every other key, and every other
+---mechanism.
 ---@param req zmq.ZapRequest
 ---@return boolean
 ---@return string?
+---@return table<string, string>?
 function M.zap_handler(req)
     if req.mechanism ~= 'CURVE' then
         return false, 'CURVE only'
@@ -197,20 +235,23 @@ function M.zap_handler(req)
     if row == nil then
         return false, 'unknown key'
     end
-    return true, row.name --[[@as string]]
+    local name = row.name --[[@as string]]
+    return true, name, M.properties(name)
 end
 
----The principal of a request whose connection has `user_id` (the User-Id
----of its metadata), or nil and an UNAUTHENTICATED reply: no User-Id (the
----connection was not admitted by ZAP: a socket without CURVE, a handshake
----while no handler ran), or a principal that is no longer in the space.
----Reads what is written to the WAL only: a right whose write may yet roll
----back is not used. The handler reads the keys the same way.
----@param user_id string?
+---The principal of a request whose message has the metadata `meta`, or
+---nil and an UNAUTHENTICATED reply: a connection that the broker's ZAP
+---handler did not admit (no User-Id, or not the AUTH property of this
+---process: a socket without CURVE, a handshake while no handler ran, a
+---peer that sent a User-Id of its own), or a principal that is no longer
+---in the space. Reads what is written to the WAL only: a right whose write
+---may yet roll back is not used. The handler reads the keys the same way.
+---@param meta? table<string, string>
 ---@return broker.Principal?
 ---@return broker.Reply? err
-function M.principal(user_id)
-    if user_id == nil or user_id == '' then
+function M.principal(meta)
+    local user_id = meta and meta['User-Id']
+    if meta == nil or user_id == nil or user_id == '' or meta[AUTH] ~= NONCE then
         return nil, failure('UNAUTHENTICATED', 'the connection has no principal')
     end
     local s = box.space.broker_principals

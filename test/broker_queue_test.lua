@@ -678,6 +678,7 @@ g.test_config_and_integers = function(cg)
             t.assert_error(function() queue.apply(cfg) end)
         end
         queue.validate({ default = { max_attempts = 3ULL }, expiry_interval = 0.5 })
+        admin = require('authz').metadata(admin)
         -- The policy set before is still in force.
         local reply = assert(queue.handle({ 1, 'PUT', name, producer, 1ULL, 'x' }, admin))
         t.assert_covers(reply, { id = 1, ok = true, duplicate = false })
