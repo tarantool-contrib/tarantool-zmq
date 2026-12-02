@@ -63,7 +63,17 @@ connects to the `broker` socket of every instance of `r`.
 
 ## What the config requires
 
-The role `ha` refuses to start without these (each is in `config-ha.yaml`):
+The role `ha` refuses to start without these (each is in `config-ha.yaml`).
+It checks them at every apply, and again before it grants serving and on
+every request. An apply whose config is refused closes the fence until an
+apply that is accepted: nothing started under an earlier config (a setup
+that runs again, the `box.status` watcher) can open it. A change at
+runtime that breaks one closes the fence at the next request or status
+event; put right, the next status event opens it again. The test refuses
+a reapply with a short `txn_synchro_timeout` while a failed setup waits to
+run again, and checks that neither a status event nor that run opens the
+fence, that a corrected apply does, and that the same change at runtime
+closes it again:
 
 * `database.use_mvcc_engine: true`: FETCH and the delivery of a TAKE read
   at `read-confirmed`.

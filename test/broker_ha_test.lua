@@ -534,7 +534,8 @@ end
 -- PENDING with `unknown`, never `ok` nor `duplicate`: the pending write
 -- may yet be rolled back. Once the quorum is back and confirms it, a
 -- retry gets the original outcome with `duplicate`. The requests go to
--- ha.handle() on the leader directly: they hold no handler of the socket.
+-- the leader's handlers directly: broker.handle() while the timeout is
+-- short (the fence of ha refuses every request then), ha.handle() after.
 g.test_pending_write_not_duplicate = function(cg)
     local c = new_client(cg)
     local q = new_queue_client(cg)
@@ -558,9 +559,17 @@ g.test_pending_write_not_duplicate = function(cg)
     local function handle_all(timeout)
         return cg.cluster.a:exec(function(reqs, to)
             box.cfg({ txn_synchro_timeout = to, txn_isolation = 'read-committed' })
+            if to >= 86400 then
+                -- The fence, closed by the short timeout, opens again on
+                -- the next status event.
+                require('ha').on_status()
+            end
             local replies = {}
             for i, r in ipairs(reqs) do
-                replies[i] = require('ha').handle({ i, unpack(r) }, require('authz').metadata('admin'))
+                -- Below the bound of txn_synchro_timeout the fence of ha
+                -- refuses every request: broker.handle(), below it.
+                local handle = to < 86400 and require('broker').handle or require('ha').handle
+                replies[i] = handle({ i, unpack(r) }, require('authz').metadata('admin'))
             end
             return replies
         end, { requests, timeout })
@@ -674,6 +683,69 @@ g.test_schema_ready = function(cg)
         return { box.space.broker_acks.is_sync,
             (require('ha').handle({ 1, 'CURSOR', 'g', 't', 0 }, require('authz').metadata('admin')) or {}).ok }
     end), { true, true })
+end
+
+-- A reapply of the role that its checks refuse (txn_synchro_timeout below
+-- the bound) closes the fence for good: neither a later box.status event
+-- nor a retry of a setup that failed before it reopens it. A corrected
+-- apply serves again. While serving, the same change at runtime closes the
+-- fence at the next status event, and at the next request.
+g.test_refused_config_fails_closed = function(cg)
+    local function state()
+        return cg.cluster.a:exec(function()
+            local ha = require('ha')
+            local reply = ha.handle({ 1, 'CURSOR', 'g', 't', 0 }, require('authz').metadata('admin'))
+            return { ha.serving(), (reply or {}).ok and 'ok' or (reply or {}).code }
+        end)
+    end
+    t.assert_equals(state(), { true, 'ok' })
+    -- A setup that fails, its retry pending; then a reapply refused.
+    local err = cg.cluster.a:exec(function()
+        local ha = require('ha')
+        rawset(_G --[[@as table]], 'ha_fail_setup', true)
+        ha.test_hooks.before_make_sync = function()
+            if rawget(_G --[[@as table]], 'ha_fail_setup') == true then
+                error('injected: the setup fails', 0)
+            end
+        end
+        ha.apply({})
+        box.cfg({ txn_synchro_timeout = 0.1 })
+        local _, e = pcall(ha.apply, {})
+        -- The setup would succeed now.
+        rawset(_G --[[@as table]], 'ha_fail_setup', false)
+        ha.on_status()
+        return tostring(e)
+    end)
+    t.assert_str_contains(err, 'txn_synchro_timeout')
+    -- Past the longest backoff of the retry.
+    fiber.sleep(1.5)
+    cg.cluster.a:exec(function()
+        require('ha').on_status()
+    end)
+    t.assert_equals(state(), { false, 'NOT_LEADER' })
+    -- Corrected: serves.
+    cg.cluster.a:exec(function()
+        box.cfg({ txn_synchro_timeout = 365 * 86400 })
+        require('ha').apply({})
+    end)
+    t.assert_equals(state(), { true, 'ok' })
+    -- The bound broken at runtime while serving: closed by the next status
+    -- event, and by the next request.
+    t.assert_equals(cg.cluster.a:exec(function()
+        box.cfg({ txn_synchro_timeout = 0.1 })
+        require('ha').on_status()
+        return require('ha').serving()
+    end), false)
+    t.assert_equals(state(), { false, 'NOT_LEADER' })
+    cg.cluster.a:exec(function()
+        box.cfg({ txn_synchro_timeout = 365 * 86400 })
+        require('ha').apply({})
+    end)
+    t.assert_equals(state(), { true, 'ok' })
+    cg.cluster.a:exec(function()
+        box.cfg({ txn_synchro_timeout = 0.1 })
+    end)
+    t.assert_equals(state(), { false, 'NOT_LEADER' })
 end
 
 -- The client against fake instances: two ROUTERs of the test process.

@@ -116,6 +116,7 @@ local MIN_SYNCHRO_TIMEOUT = 86400
 -- fiber), cleared when it stops being the leader and when a check fails.
 -- Requests are refused while it is false. It is not the fencing: every
 -- request checks the instance itself as well.
+---@type boolean
 local serving = false
 
 -- Whether the schema setup of this instance as the leader is done and
@@ -123,6 +124,15 @@ local serving = false
 -- back with no new setup. Cleared on `ro`, and when a setup fails.
 ---@type boolean
 local schema_ready = false
+
+-- The generation of the config of the role: apply() bumps it first, and
+-- `accepted` is the last one whose config passed its checks. Only a setup
+-- of the current accepted generation, or the watcher under it, may grant
+-- serving: one of an older generation grants nothing when it ends.
+---@type integer
+local generation = 0
+---@type integer?
+local accepted = nil
 
 ---@type ha.Watcher?
 local watcher
@@ -259,6 +269,55 @@ local function confirmed_take(reply)
     return reply
 end
 
+---What of the runtime the guarantees need is missing (README-ha.md, What
+---the config requires), or nil: checked by apply() and again before
+---serving is granted, and on every request: a change at runtime closes
+---the fence again.
+---@return string?
+local function prerequisites_missing()
+    if not box.cfg.memtx_use_mvcc_engine then
+        return 'ha: needs database.use_mvcc_engine = true'
+    end
+    if box.cfg.election_mode == 'off' then
+        return 'ha: needs replication.failover = election (election_mode is off)'
+    end
+    -- The old behaviour rolls a transaction back when it waits longer than
+    -- replication.synchro_timeout, which the new leader may yet confirm:
+    -- a NOT_COMMITTED would then be a lie.
+    if not require('compat').replication_synchro_timeout:is_new() then
+        return 'ha: needs compat.replication_synchro_timeout = new'
+    end
+    if box.cfg.txn_synchro_timeout < MIN_SYNCHRO_TIMEOUT then
+        return ('ha: needs database.txn_synchro_timeout >= %d: a commit must wait ' ..
+            'until its transaction is confirmed or rolled back'):format(MIN_SYNCHRO_TIMEOUT)
+    end
+    return nil
+end
+
+---Whether serving may be granted now under the generation `gen`: it is
+---the current one and accepted, the runtime has what the guarantees need,
+---and this instance is the leader.
+---@param gen integer
+---@return boolean
+local function may_serve(gen)
+    return gen == generation and accepted == gen and prerequisites_missing() == nil and
+        M.is_leader()
+end
+
+---Close the fence if the runtime no longer has what the guarantees need.
+---@return boolean closed
+local function recheck_prerequisites()
+    local missing = prerequisites_missing()
+    if missing ~= nil then
+        if serving then
+            log.error('ha: stops serving: %s', missing)
+        end
+        serving = false
+        return true
+    end
+    return false
+end
+
 ---The first check, before the request is handled: a request that comes
 ---while this instance is not the serving leader gets NOT_LEADER and is not
 ---handled; nil lets it through.
@@ -266,6 +325,9 @@ end
 ---@return table?
 local function admit(request)
     local id = type(request) == 'table' and request[1] or nil
+    if serving then
+        recheck_prerequisites()
+    end
     if not serving and M.is_leader() then
         return not_leader(id, false, 'this instance is the leader but does not serve ' ..
             'yet: its HA setup is not done')
@@ -383,40 +445,63 @@ function M.schema_missing()
     return nil
 end
 
----Set the schema up (on a writable instance) and verify it; serve if this
----instance is the leader. True if the schema is ready.
+-- The error of a setup that a newer apply() made stale.
+local STALE = 'ha: the setup is stale: the config of the role changed'
+
+---Set the schema up (on a writable instance) and verify it, under the
+---current generation; serve if that generation is still current and
+---accepted and may_serve(). True if the schema is ready. A setup that
+---another apply() made stale (checked after every yield) changes nothing
+---of the state and returns false.
 ---@return boolean
 local function try_setup()
+    local gen = generation
     -- The fence is closed while the setup runs: new requests get
     -- NOT_LEADER, and those in flight end before any space changes.
     serving, schema_ready = false, false
+    if accepted ~= gen then
+        return false
+    end
+    local function current()
+        if gen ~= generation then
+            error(STALE, 0)
+        end
+    end
     local ok, err = pcall(function()
         if not require('broker').drain(DRAIN_TIMEOUT) then
             error(('requests in flight did not end within %d s'):format(DRAIN_TIMEOUT), 0)
         end
+        current()
         ensure_schema()
+        current()
         local missing = M.schema_missing()
         if missing ~= nil then
             error('the schema lacks ' .. missing, 0)
         end
     end)
+    if gen ~= generation then
+        return false
+    end
     schema_ready = ok
     if not ok then
         log.error('ha: the schema of a new leader: %s', tostring(err))
         serving = false
         return false
     end
-    serving = M.is_leader()
+    serving = may_serve(gen)
     return true
 end
 
 ---Run the schema setup again until it is done, with a backoff, while the
----instance is writable.
+---instance is writable and the generation it started under is current and
+---accepted.
 local function setup_loop()
+    local gen = generation
     local delay = SETUP_BACKOFF_FIRST
     while true do
         fiber.sleep(delay)
-        if schema_ready or box.info.ro or try_setup() then
+        if gen ~= generation or accepted ~= gen or schema_ready or box.info.ro or
+            try_setup() then
             break
         end
         delay = math.min(delay * 2, SETUP_BACKOFF_MAX)
@@ -455,14 +540,19 @@ end
 
 ---The callback of the `box.status` watcher: the flag comes back when the
 ---instance is the leader again with no change of the mode that zmq.role
----saw (rw, ro and rw again between two of its events), only if its schema
----is ready and still complete; else the setup runs again (setup_loop).
+---saw (rw, ro and rw again between two of its events), only if the config
+---of the role is accepted, the runtime has what the guarantees need and
+---its schema is ready and still complete; else the setup runs again
+---(setup_loop). A runtime that no longer has what they need closes the
+---fence (and so does the next request).
 function M.on_status()
-    if serving or not M.is_leader() or require('zmq.role').mode() ~= 'rw' then
+    local gen = generation
+    if recheck_prerequisites() or serving or accepted ~= gen or
+        not M.is_leader() or require('zmq.role').mode() ~= 'rw' then
         return
     end
     if schema_ready and M.schema_missing() == nil then
-        serving = true
+        serving = may_serve(gen --[[@as integer]])
     else
         schema_ready = false
         retry_setup()
@@ -487,29 +577,22 @@ end
 ---schema up when it is writable, and serve if it is the leader.
 ---@param cfg? table
 function M.apply(cfg)
-    M.validate(cfg)
     -- Fail closed first, before anything that yields or changes the
-    -- schema: on a live activation, the broker already serves; from now on
-    -- every request gets NOT_LEADER until the setup below is done and
-    -- verified, and stays so if it fails (README-ha.md, Activation).
+    -- schema: a new generation, not accepted yet, so that no setup, retry
+    -- or watcher grants serving under the config before; on a live
+    -- activation, the broker already serves: from now on every request
+    -- gets NOT_LEADER until the setup below is done and verified, and stays
+    -- so if the config is refused or the setup fails (README-ha.md,
+    -- Activation).
+    generation = generation + 1
     serving, schema_ready = false, false
     require('broker').fence = fence
-    if not box.cfg.memtx_use_mvcc_engine then
-        error('ha: needs database.use_mvcc_engine = true', 0)
+    M.validate(cfg)
+    local missing = prerequisites_missing()
+    if missing ~= nil then
+        error(missing, 0)
     end
-    if box.cfg.election_mode == 'off' then
-        error('ha: needs replication.failover = election (election_mode is off)', 0)
-    end
-    -- The old behaviour rolls a transaction back when it waits longer than
-    -- replication.synchro_timeout, which the new leader may yet confirm:
-    -- a NOT_COMMITTED would then be a lie.
-    if not require('compat').replication_synchro_timeout:is_new() then
-        error('ha: needs compat.replication_synchro_timeout = new', 0)
-    end
-    if box.cfg.txn_synchro_timeout < MIN_SYNCHRO_TIMEOUT then
-        error(('ha: needs database.txn_synchro_timeout >= %d: a commit must wait ' ..
-            'until its transaction is confirmed or rolled back'):format(MIN_SYNCHRO_TIMEOUT), 0)
-    end
+    accepted = generation
     -- `broker` and `queue` are applied before: their spaces exist when the
     -- instance is writable.
     if box.info.ro then
@@ -526,6 +609,7 @@ end
 
 ---Role: stop serving.
 function M.stop()
+    generation = generation + 1
     serving, schema_ready = false, false
     local broker = package.loaded.broker
     if broker ~= nil and broker.fence == fence then
