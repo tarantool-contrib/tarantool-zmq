@@ -709,10 +709,20 @@ local function send_reply(sock, envelope, reply)
         out[i] = frame
     end
     out[#out + 1] = mp.encode(reply)
-    -- A ROUTER drops what it cannot route: the send does not wait. On a
-    -- closed socket the reply is lost; the client retries.
-    local ok, err = sock:send_multipart(out, 0)
-    if not ok and not ENDS[(err --[[@as zmq.Error]]).code] then
+    -- A ROUTER drops what it cannot route: the send does not wait. A send
+    -- on a socket closed while the request was handled (zmq.role reopened
+    -- it) raises: the reply is dropped, the client retries. It never ends
+    -- the fiber.
+    local ok, sent, err = pcall(sock.send_multipart, sock, out, 0)
+    if ok and sent then
+        return
+    end
+    if sock:is_closed() then
+        ---@diagnostic disable-next-line: undefined-field
+        log.verbose('broker: a reply dropped: its socket was closed')
+    elseif not ok then
+        log.error('broker: a reply not sent: %s', tostring(sent))
+    elseif not ENDS[(err or {}).code] then
         log.error('broker: a reply not sent: %s', tostring(err))
     end
 end
@@ -767,6 +777,12 @@ local function serve_loop(s)
                 if not ENDS[err.code] then
                     log.error('broker: recv: %s', tostring(err))
                     fiber.sleep(0.01)
+                end
+                -- The socket closed, or its context ends (ETERM, which a
+                -- socket still open gives again at once): wait for the
+                -- one that replaces it.
+                while s.get_socket() == sock and (sock:is_closed() or err.code == ETERM) do
+                    fiber.sleep(SOCKET_POLL)
                 end
             else
                 ---@cast meta table<string, string>
@@ -1087,14 +1103,32 @@ local function stop_serving()
     end
 end
 
----Serve the sockets of zmq.role named in the config, `workers` fibers each.
+---How many of `fibers` are dead.
+---@param fibers broker.Fiber[]
+---@return integer
+local function dead_count(fibers)
+    local n = 0
+    for _, f in ipairs(fibers) do
+        if f:status() == 'dead' then
+            n = n + 1
+        end
+    end
+    return n
+end
+
+---Serve the sockets of zmq.role named in the config, `workers` fibers each;
+---the same again starts them anew if one of them died.
 ---@param cfg broker.Config
 local function start_serving(cfg)
     local sockets = cfg.sockets or { 'broker' }
     local workers = cfg.workers or 64
     local key = table.concat(sockets, '\0') .. '\0' .. workers
     if serving ~= nil and serving.key == key then
-        return
+        local dead = dead_count(serving.fibers)
+        if dead == 0 then
+            return
+        end
+        log.warn('broker: %d fiber(s) that serve died: they all start again', dead)
     end
     stop_serving()
     local fibers = {}

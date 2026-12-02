@@ -173,20 +173,21 @@ g.before_all(function(cg)
     cg.plain_endpoint = 'tcp://127.0.0.1:' .. free_port()
     cg.server_public, cg.server_secret = keypair()
     cg.admin_keys = { keypair() }
+    cg.role_cfg = {
+        context = { name = 'broker' },
+        sockets = {
+            broker = { type = 'router', bind = cg.endpoint, options = {
+                curve_server = true, curve_secretkey = cg.server_secret,
+            } },
+            plain = { type = 'router', bind = cg.plain_endpoint },
+        },
+    }
     local config = cbuilder:new()
         :set_global_option('database.use_mvcc_engine', true)
         :set_global_option('roles', { 'broker', 'zmq.role' })
         :set_global_option('roles_cfg', {
             broker = BROKER_CFG,
-            ['zmq.role'] = {
-                context = { name = 'broker' },
-                sockets = {
-                    broker = { type = 'router', bind = cg.endpoint, options = {
-                        curve_server = true, curve_secretkey = cg.server_secret,
-                    } },
-                    plain = { type = 'router', bind = cg.plain_endpoint },
-                },
-            },
+            ['zmq.role'] = cg.role_cfg,
         })
         :use_group('g')
         :use_replicaset('r')
@@ -876,6 +877,67 @@ g.test_zap_restart_fails = function(cg)
         require('broker').apply(cfg)
     end, { BROKER_CFG })
     t.assert_equals({ new_client(cg):publish(topic, 0, unique('p'), 1, 'b') }, { 1, false })
+end
+
+-- A reopen of the socket while a request is in its commit: the reply has
+-- no socket to go to and is dropped, and the one fiber that serves the
+-- socket serves the new one.
+g.test_reopen_during_commit = function(cg)
+    local topic = unique('t')
+    local cfg = {}
+    for k, v in pairs(BROKER_CFG) do
+        cfg[k] = v
+    end
+    cfg.workers = 1
+    cg.server:exec(function(c)
+        require('broker').apply(c)
+        rawset(_G --[[@as table]], 'broker_release', false)
+        rawset(_G --[[@as table]], 'broker_parked', 0)
+        require('broker').test_hooks.before_commit = function()
+            rawset(_G --[[@as table]], 'broker_parked', rawget(_G --[[@as table]], 'broker_parked') + 1)
+            while not rawget(_G --[[@as table]], 'broker_release') do
+                package.loaded.fiber.sleep(0.01)
+            end
+        end
+    end, { cfg })
+    local done = false
+    fiber.create(function()
+        new_client(cg, { timeout = 0.5, retries = 0 }):publish(topic, 0, 'p', 1, 'a')
+        done = true
+    end)
+    t.helpers.retrying({ timeout = 5 }, function()
+        t.assert_equals(cg.server:exec(function()
+            return rawget(_G --[[@as table]], 'broker_parked')
+        end), 1)
+    end)
+    -- Another option: zmq.role reopens the socket; the bind is the same,
+    -- so the old one is closed first.
+    local role_cfg = { context = cg.role_cfg.context, sockets = {
+        broker = { type = 'router', bind = cg.endpoint, options = {
+            curve_server = true, curve_secretkey = cg.server_secret, sndhwm = 999,
+        } },
+        plain = cg.role_cfg.sockets.plain,
+    } }
+    cg.server:exec(function(c)
+        local zrole = require('zmq.role')
+        local sock = assert(zrole.socket('broker'))
+        zrole.apply(c)
+        assert(sock:is_closed() and zrole.socket('broker') ~= sock, 'reopened')
+        require('broker').test_hooks.before_commit = nil
+        rawset(_G --[[@as table]], 'broker_release', true)
+    end, { role_cfg })
+    t.helpers.retrying({ timeout = 5 }, function() t.assert(done) end)
+    local ok, res = pcall(function()
+        t.assert_equals(cg.server:exec(function(tp)
+            return box.space.broker_messages:select({ tp, 0 })[1].payload
+        end, { topic }), 'a', 'the publish is committed')
+        t.assert_equals({ new_client(cg, { timeout = 2, retries = 0 })
+            :publish(topic, 0, 'p', 2, 'b') }, { 1, false })
+    end)
+    cg.server:exec(function(c) require('zmq.role').apply(c) end, { cg.role_cfg })
+    if not ok then
+        error(res, 0)
+    end
 end
 
 -- authz.put refuses what is not a principal, and a key that another

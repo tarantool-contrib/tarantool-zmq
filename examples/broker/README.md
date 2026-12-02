@@ -319,7 +319,10 @@ tests use to lose a reply after the commit; a frame that is not msgpack
 gets `BAD_REQUEST`. `workers` bounds the requests in progress: a publish
 waiting for the WAL holds a fiber. The fibers take the socket anew from
 `require('zmq.role').socket(name)` for each message, so they follow a
-reopen of it, and wait while it is closed. What `zmq.role` counts of
+reopen of it, and wait while it is closed; the reply to a request whose
+socket closed while it was handled is dropped (its client retries on the
+new one), and the fiber goes on. A fiber that dies all the same is
+started again, with the others of the role, by the next apply. What `zmq.role` counts of
 requests and replies (`tnt_zmq_messages_total`) it counts only for the
 sockets it serves itself, so not for these; its peers gauge stays. The
 queue ops (PUT, TAKE, ACK, NACK) are routed to `queue.handle(request,
