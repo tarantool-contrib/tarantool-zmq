@@ -93,8 +93,14 @@ when the group's cursor is below what retention kept.
 **What is pushed.** Each push is one DATA frame of `zmq.credit`, a msgpack
 map: `{sub, topic, partition, offset, payload}` of a stream message,
 `{sub, queue, msg_id, token, payload, attempt}` of a queue delivery (as
-TAKE gives it), or `{sub, ended = true, code, message[, earliest]}`, the END
-of the subscription: the refusal that ended it.
+TAKE gives it), or `{sub, epoch, ended = true, code, message[, earliest]}`,
+the END of the subscription: the refusal that ended it. An END names its
+subscription by the epoch of its session and its id, and `consumer.lua`
+takes one only when both are its current ones: `zmq.credit` delivers the
+frames of a session before (buffered, or read after a reconnect), and a
+broker that restarted numbers its subscriptions from 1 again. An END of
+the current session that comes before the reply of its SUBSCRIBE is kept,
+and ends the subscription when that reply comes.
 
 **Guarantees.**
 

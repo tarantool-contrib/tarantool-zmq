@@ -80,6 +80,7 @@ local TRANSIENT = { NO_SESSION = true, TIMEOUT = true, CLOSED = true, INTERNAL =
 ---@field package sub? integer the subscription of that session
 ---@field package ended? table the refusal that ended the subscription
 ---@field package first? broker.Channel the reply of the first subscription, for subscribe()
+---@field package early? {epoch: string, ends: table<integer, table>} the ENDs of the current session that came before the reply of its subscription
 ---@field package fiber any
 local Consumer = {}
 Consumer.__index = Consumer
@@ -107,6 +108,12 @@ local function resubscribe(self)
     if reply ~= nil then
         self.epoch, self.sub = epoch, reply.sub
         result = { reply }
+        -- An END of this subscription that came before this reply.
+        local early = self.early
+        self.early = nil
+        if early ~= nil and early.epoch == epoch and early.ends[reply.sub] ~= nil then
+            self.ended = early.ends[reply.sub]
+        end
     elseif not TRANSIENT[err.code] then
         self.ended = err
         result = { nil, err }
@@ -210,6 +217,35 @@ function Consumer:consume(queue, timeout)
     return start(self, { op = 'CONSUME', args = { queue } }, timeout)
 end
 
+---Whether `value`, an END, ends the subscription: only if it is of the
+---current session (its epoch) and of the subscription of that session (its
+---id). An END of the current session whose subscription's reply has not
+---come yet is kept, and applied when that reply comes; any other is of a
+---session before (a buffered frame, or a broker that restarted and numbers
+---its subscriptions from 1 again), and is dropped.
+---@param self broker.Consumer
+---@param value table
+---@return boolean
+local function take_end(self, value)
+    local epoch, sub = value.epoch, value.sub
+    if type(epoch) ~= 'string' or sub == nil then
+        return false
+    end
+    if epoch == self.epoch and sub == self.sub then
+        self.ended = value
+        return true
+    end
+    if epoch ~= self.epoch and epoch == self.inbox:status().epoch then
+        local early = self.early
+        if early == nil or early.epoch ~= epoch then
+            early = { epoch = epoch, ends = {} }
+            self.early = early
+        end
+        early.ends[sub] = value
+    end
+    return false
+end
+
 ---The next message, or nil and an error: `{code = 'TIMEOUT'}`, `{code =
 ---'CLOSED'}`, or the refusal that ended the subscription (`ended =
 ---true`, its `code`: FORBIDDEN, UNAUTHENTICATED, OFFSET_EXPIRED with
@@ -223,24 +259,38 @@ function Consumer:recv(timeout)
         if self.ended ~= nil then
             return nil, self.ended
         end
-        local msg, err = self.inbox:recv(math.max(0, deadline - fiber.clock()))
+        local wait = math.max(0, deadline - fiber.clock())
+        if self.early ~= nil then
+            -- An END waits for the reply of its subscription: look again
+            -- soon.
+            wait = math.min(wait, 0.05)
+        end
+        local msg, err = self.inbox:recv(wait)
         if msg == nil then
             ---@cast err zmq.Error
-            return nil, { code = err.code == errno.EPIPE and 'CLOSED' or 'TIMEOUT' }
-        end
-        local ok, value = pcall(mp.decode, msg.data)
-        if not ok or type(value) ~= 'table' then
-            msg:done()
-        elseif value.ended then
-            msg:done()
-            -- The end of the subscription of now, or of the one whose
-            -- reply has not come yet (the broker numbers them in order);
-            -- one of a session before was replaced already.
-            if (tonumber(value.sub) or 0) >= (self.sub or 0) then
-                self.ended = value
-                return nil, value
+            if err.code == errno.EPIPE then
+                return nil, { code = 'CLOSED' }
+            elseif fiber.clock() >= deadline then
+                return nil, { code = 'TIMEOUT' }
             end
-        else
+        end
+        -- msg nil: a slice of the wait ended; the loop looks at `ended`
+        -- again.
+        local ok, value = false, nil
+        if msg ~= nil then
+            ok, value = pcall(mp.decode, msg.data)
+            if not ok or type(value) ~= 'table' then
+                msg:done()
+                msg = nil
+            elseif value.ended then
+                msg:done()
+                msg = nil
+                if take_end(self, value --[[@as table]]) then
+                    return nil, value
+                end
+            end
+        end
+        if msg ~= nil then
             local m = value --[[@as broker.Pushed]]
             m.credit, m.finished = msg, false
             return m

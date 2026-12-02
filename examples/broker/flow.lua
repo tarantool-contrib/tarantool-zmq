@@ -523,8 +523,8 @@ end
 ---@param sub flow.Sub
 ---@param reply broker.Reply
 local function finish(sub, reply)
-    sub.final = { sub = sub.id, ended = true, code = reply.code, message = reply.message,
-        earliest = reply.earliest }
+    sub.final = { sub = sub.id, epoch = sub.epoch, ended = true, code = reply.code,
+        message = reply.message, earliest = reply.earliest }
 end
 
 ---One try of the END of `sub`, a credit being there.
