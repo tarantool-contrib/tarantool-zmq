@@ -531,6 +531,9 @@ does (topics, methods, tenants): request handlers do that from the
 clear: use it only on a trusted network. The `zap_domain` socket option
 selects a policy: the handler gets it as `req.domain`.
 
+`zmq.role` starts and stops a handler of its context in this order: see
+Role, ZAP.
+
 **Threads.** A handler serves its own context only, and belongs to the
 thread (Lua state) that started it: its fibers run there. For a shared
 context, start it in one thread, the tx thread as a rule, before any
@@ -762,7 +765,7 @@ is removed or the instance stops.
 roles: [zmq.role]
 roles_cfg:
   zmq.role:
-    context: {name: bus, linger: 1}   # optional
+    context: {name: bus, linger: 1}   # optional; zap: see ZAP below
     on_change: app.hooks.on_change    # optional, see below
     sockets:
       events:                         # on the leader only
@@ -783,7 +786,7 @@ roles_cfg:
 
 | Field | |
 |---|---|
-| `context` | `name` (a context shared by name with the application threads; private by default), `linger` (seconds, 1 by default: the linger of the sockets that set none), and any writable context option (`io_threads`, `max_sockets`, ...) |
+| `context` | `name` (a context shared by name with the application threads; private by default), `linger` (seconds, 1 by default: the linger of the sockets that set none), `zap` and `zap_options` (the ZAP handler, below), and any writable context option (`io_threads`, `max_sockets`, ...) |
 | `on_change` | `'module.function'`, called `(old, new)` on a change of the mode, see below |
 | `metrics` | `true` by default, see below |
 | `stop_timeout` | seconds a close waits for the busy handlers of its server, 1 by default |
@@ -802,7 +805,8 @@ modules the config names, resolves the targets of `connect`, and makes each
 socket once with its options in a scratch context that has the context
 options of the config (a context of its own: the role's is not touched), so
 that what only libzmq refuses (`router_mandatory` on a PUB, `max_sockets: 0`)
-fails the config, not the apply. It does so for each mode on a scratch
+fails the config, not the apply (the socket of the ZAP handler counts in
+`max_sockets` too). It does so for each mode on a scratch
 context of its own: the sockets of `when: any` and `rw` at once, then those
 of `any` and `ro`, as the role opens them (`max_sockets` counts them so).
 Config variables work inside `roles_cfg`: keep keys out of the file with
@@ -819,7 +823,8 @@ difference:
 | `linger` (of the socket or of the context) | sets it on the open socket; that of the context also becomes the linger of the new sockets of `role.context()` (in every thread, for a named one) |
 | `when` | opens or closes the socket |
 | `handler`, `workers`, `decode`, `multipart`, `on_error` | restarts the server on the same socket |
-| `context` (but `linger`) | closes every socket, terminates the context and opens everything in a new one (logged) |
+| `context` (but `linger`, `zap`, `zap_options`) | closes every socket, terminates the context and opens everything in a new one (logged) |
+| `context.zap`, `context.zap_options` | closes the protected sockets, replaces the ZAP handler, opens them again on the addresses they had (see ZAP below); a `zap` removed stops the handler after the other changes |
 | a socket removed | stops its server, closes it |
 
 A reopen opens the new socket before it closes the old one, unless their
@@ -942,13 +947,72 @@ linger as well.
 its `inproc://` endpoints by opening the context of the role by its name
 (`context.name`): `zmq.context({name = 'bus'})`.
 
-**CURVE without ZAP.** The role has no ZAP setting yet. A socket with
-`curve_server = true` admits every client key unless its context has a ZAP
-handler (libzmq 4.3.5 accepts every key without one): CURVE encrypts the
-traffic but authenticates no one. The role logs a warning for each such
-socket on every apply. A `zmq.auth.zap()` started on the role's named
-context (`context.name`) serves its sockets, for the handshakes after it
-starts (see Authentication (ZAP)); the warning stays.
+**ZAP.** `context.zap: 'module.function'` names a ZAP handler of the
+role's context: a function of `zmq.auth.zap()` (see Authentication (ZAP)),
+which validate loads as it loads `handler`. `context.zap_options` takes the
+options of `zmq.auth.zap()` but `context`: `workers`, `timeout`, `queue`,
+`domain`.
+
+```yaml
+context:
+  name: bus
+  zap: app.auth.check                 # function(req) -> true, user_id | false
+  zap_options: {workers: 4, timeout: 1}
+sockets:
+  jobs:
+    type: pull
+    bind: 'tcp://*:5603'
+    options: {curve_server: true, curve_secretkey: '{{ context.zmq_secret }}'}
+```
+
+The protected sockets are those libzmq asks the handler about: options
+`curve_server` or `plain_server`, or a `zap_domain`. The role keeps this
+order:
+
+* start: the handler starts before any socket of the context binds or
+  connects; while the config has `zap` and the handler does not run, no
+  protected socket is open;
+* stop: when the role is removed or the instance stops, the handler stops
+  only after every socket is unbound and closed; when a reload removes
+  `zap`, after the other changes of that reload (protected sockets that
+  stay then admit every client: CURVE without ZAP, below);
+* `when`: on `ro -> rw`, the `when: rw` sockets open only once the
+  handler runs;
+* a change of the context (but `linger`, `zap`, `zap_options`) closes
+  every socket, stops the handler, and starts it in the new context before
+  the sockets open.
+
+**Changing the handler** (`zap` or `zap_options`) on reload has a gap: a
+context has one handler at most (`zmq.auth.zap()` refuses a second one,
+`EADDRINUSE`), so the new one cannot start next to the old one. The role
+closes the protected sockets of the context, stops the old handler,
+starts the new one, then opens the sockets again on the addresses they had
+(`tcp://host:*` keeps its port). Between the close and the open those
+endpoints do not listen: clients reconnect, and nothing is admitted
+without a handler. The other sockets are not touched.
+
+**A handler that fails to start** (the context has a handler already, of
+the application or of another thread on a named context; too many
+sockets) fails the apply (`context.zap: ...`). The protected sockets stay
+closed, `failed` in `role.status()` with the error `the ZAP handler is not
+running: ...`, and the health check fails (`context.zap: ...`) while the
+handler does not run. It is retried as a socket that failed outside of
+apply is (an alert of the config, `zmq.role: zap: ...; retrying`, after the
+first retry fails); once it runs, the protected sockets open, on the
+addresses they had if a change of the handler closed them.
+
+The connections that a handler admitted stay when it is removed; when it
+is replaced, those of the protected sockets close with them. Authentication
+(ZAP) describes what the handler returns and how a request times out.
+
+**CURVE without ZAP.** A socket with `curve_server = true` admits every
+client key unless its context has a ZAP handler (libzmq 4.3.5 accepts every
+key without one): CURVE encrypts the traffic but authenticates no one. The
+role logs a warning for each such socket on every apply while the config
+has no `context.zap`. A `zmq.auth.zap()` that the application starts on
+the role's named context (`context.name`) serves its sockets too, for the
+handshakes after it starts; the warning stays, and `context.zap` then
+fails to start (one handler per context).
 
 ## Changes from 0.1
 

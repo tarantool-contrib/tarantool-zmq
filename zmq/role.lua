@@ -4,7 +4,7 @@
 --   roles: [zmq.role]
 --   roles_cfg:
 --     zmq.role:
---       context: {name: bus, linger: 1, io_threads: 1}
+--       context: {name: bus, linger: 1, io_threads: 1, zap: 'app.auth.check'}
 --       on_change: 'app.hooks.on_change'
 --       metrics: true
 --       stop_timeout: 1
@@ -49,6 +49,16 @@
 -- ran: then it follows that change instead. Listening on rw only is not
 -- fencing: the node is already read-only when the role learns it.
 --
+-- `context.zap` names the ZAP handler of the context (zmq.auth.zap). It
+-- starts before any socket binds or connects, and stops only after every
+-- socket is closed (on stop, or once a reload removes it: after the
+-- sockets of that reload). While it is configured and does not run, no
+-- protected socket (curve_server, plain_server, a zap_domain) is open: a
+-- start that fails leaves them failed and retried. A changed handler
+-- cannot start next to the old one (one per context): the protected
+-- sockets are closed, the handler replaced, then they open again on the
+-- addresses they had.
+--
 -- apply, on_event, stop and the functions of the module that change the
 -- state run under one latch: Tarantool calls on_event in the middle of an
 -- apply that yields.
@@ -60,6 +70,7 @@ local errno = require('errno')
 local log = require('log')
 local uri = require('uri')
 local zmq = require('zmq')
+local auth = require('zmq.auth')
 local serve = require('zmq.serve')
 ---@type zmq.lib
 local lib = require('zmq.lib')
@@ -94,6 +105,7 @@ local SOCKET_KEYS = { type = true, bind = true, connect = true, subscribe = true
                       workers = true, decode = true, multipart = true,
                       on_error = true }
 local TARGET_KEYS = { instance = true, replicaset = true, socket = true, index = true }
+local ZAP_OPTION_KEYS = { workers = true, timeout = true, queue = true, domain = true }
 
 -- {{{ Types
 
@@ -102,11 +114,17 @@ local TARGET_KEYS = { instance = true, replicaset = true, socket = true, index =
 ---@field name string
 ---@field fn function
 
+---The ZAP handler of the config, normalized.
+---@class zmq.role.ZapSpec
+---@field handler zmq.role.FuncRef
+---@field options {workers?: integer, timeout?: number, queue?: integer, domain?: string}
+
 ---The context of the config, normalized.
 ---@class zmq.role.ContextSpec
 ---@field name? string
 ---@field linger number
----@field options table<string, any> context options but name and linger
+---@field options table<string, any> context options but name, linger, zap and zap_options
+---@field zap? zmq.role.ZapSpec
 
 ---A socket of the config, normalized: lists have no duplicates, the
 ---targets of `connect` are resolved to endpoints.
@@ -140,6 +158,7 @@ local TARGET_KEYS = { instance = true, replicaset = true, socket = true, index =
 ---@field sock? zmq.Socket nil when closed
 ---@field bound table<string, string> a bind of the config -> its last_endpoint
 ---@field pin? table<string, string> a bind of the config -> the address to bind it to, kept across a close by the next open
+---@field rebind? boolean the next open waits for its binds, closed just before in this context
 ---@field monitor? zmq.Monitor
 ---@field peers table<string, table<integer, true>> endpoint -> fds of the connections
 ---@field server? zmq.Server
@@ -177,6 +196,10 @@ local TARGET_KEYS = { instance = true, replicaset = true, socket = true, index =
 ---@field stop_timeout number
 ---@field retry_fiber? any the fiber that retries the sockets that failed
 ---@field alerts? any the alerts namespace of the config, when there is one
+---@field zap_spec? zmq.role.ZapSpec the ZAP handler of the config
+---@field zap? zmq.Zap the ZAP handler that runs
+---@field zap_key? zmq.role.ZapSpec what it runs
+---@field zap_error? string why it failed to start
 
 ---A handler of a socket, from the config or from app code.
 ---@class zmq.role.ServerOf
@@ -640,6 +663,29 @@ local function connect_list(value, path)
     return list
 end
 
+---The options of the ZAP handler: those of zmq.auth.zap() but context.
+---@param value any
+---@param path string
+---@return {workers?: integer, timeout?: number, queue?: integer, domain?: string}
+local function zap_options(value, path)
+    check_map(value, path, ZAP_OPTION_KEYS)
+    for _, key in ipairs({ 'workers', 'queue' }) do
+        if value[key] ~= nil and not serve.is_integer(value[key], 1) then
+            cfg_error(path .. '.' .. key, 'expected an integer >= 1')
+        end
+    end
+    local timeout = value.timeout
+    if timeout ~= nil and (type(timeout) ~= 'number' or not (timeout > 0) or
+            timeout == math.huge) then
+        cfg_error(path .. '.timeout', 'expected seconds, a finite number > 0')
+    end
+    if value.domain ~= nil and type(value.domain) ~= 'string' then
+        cfg_error(path .. '.domain', 'expected a string, got %s', type(value.domain))
+    end
+    return { workers = value.workers, timeout = timeout, queue = value.queue,
+             domain = value.domain }
+end
+
 ---@param value any
 ---@param path string
 ---@return zmq.role.ContextSpec
@@ -650,9 +696,18 @@ local function context_spec(value, path)
         return spec
     end
     check_map(value, path)
+    if value.zap_options ~= nil and value.zap == nil then
+        cfg_error(path .. '.zap_options', 'only with zap')
+    end
     for key, v in pairs(value) do
         local p = path .. '.' .. key
-        if key == 'name' then
+        if key == 'zap' then
+            spec.zap = {
+                handler = func_ref(v, p),
+                options = zap_options(value.zap_options or {}, path .. '.zap_options'),
+            }
+        elseif key == 'zap_options' then -- with zap
+        elseif key == 'name' then
             if type(v) ~= 'string' or v == '' or v:find('\0', 1, true) then
                 cfg_error(p, 'expected a non-empty string without NUL')
             end
@@ -852,10 +907,11 @@ local function message_of(err)
 end
 
 ---Make a scratch context with the options of `d` (anonymous: the context
----of the role is not touched), then the sockets of `d` that are open in
----`mode` (`when` any or that mode) with their options in it, all open at
----once, to find what only libzmq refuses (a context option out of range,
----too many sockets, an option the type does not take).
+---of the role is not touched), then the socket of its ZAP handler, if it
+---has one, and the sockets of `d` that are open in `mode` (`when` any or
+---that mode) with their options in it, all open at once, to find what
+---only libzmq refuses (a context option out of range, too many sockets, an
+---option the type does not take).
 ---@param d zmq.role.Desired
 ---@param mode 'rw'|'ro'
 local function dry_run_mode(d, mode)
@@ -869,6 +925,14 @@ local function dry_run_mode(d, mode)
     end
     local socks = {}
     local ok, err = pcall(function()
+        if d.context.zap ~= nil then
+            -- The ROUTER that zmq.auth.zap() makes: max_sockets counts it.
+            local s, serr = ctx:socket('router', { linger = 0 })
+            if s == nil then
+                cfg_error('context.zap', '%s', message_of(serr))
+            end
+            socks[#socks + 1] = s
+        end
         local names = {}
         for name in pairs(d.sockets) do
             names[#names + 1] = name
@@ -1060,6 +1124,19 @@ local function set_alert(e, message)
     end
 end
 
+---@param message? string the alert of the ZAP handler, nil to drop it
+local function set_zap_alert(message)
+    local ns = alerts()
+    if ns == nil then
+        return
+    end
+    if message == nil then
+        ns:unset('zap')
+    else
+        ns:set('zap', { message = message })
+    end
+end
+
 -- }}}
 
 -- {{{ Sockets
@@ -1088,6 +1165,35 @@ local function has_transport(spec)
         end
     end
     return false
+end
+
+---Whether libzmq asks the ZAP handler of the context about the handshakes
+---of a socket of `spec`: a PLAIN or CURVE server, or a zap_domain.
+---@param spec zmq.role.SocketSpec
+---@return boolean
+local function protected(spec)
+    local o = spec.options
+    return o.curve_server == true or o.plain_server == true or
+        (type(o.zap_domain) == 'string' and o.zap_domain ~= '')
+end
+
+---Whether the ZAP handler of the role runs.
+---@return boolean
+local function zap_running()
+    local z = state.zap
+    return z ~= nil and z:is_running()
+end
+
+---Why a socket of `spec` cannot open: it is protected, and the ZAP handler
+---of the config does not run. nil when it can.
+---@param spec zmq.role.SocketSpec
+---@return string?
+local function zap_gate(spec)
+    if state.zap_spec == nil or not protected(spec) or zap_running() then
+        return nil
+    end
+    return 'the ZAP handler is not running' ..
+        (state.zap_error ~= nil and ': ' .. state.zap_error or '')
 end
 
 ---Count the connections of a socket from the events of its monitor.
@@ -1296,6 +1402,10 @@ end
 ---@return zmq.role.Opened|nil
 ---@return string? err
 local function open_socket(name, spec, rebind, pin)
+    local zerr = zap_gate(spec)
+    if zerr ~= nil then
+        return nil, zerr
+    end
     local ctx = state.ctx --[[@as zmq.Context]]
     local ok, sock, err = pcall(ctx.socket, ctx, spec.type, socket_opts(spec))
     if not ok then
@@ -1390,15 +1500,21 @@ end
 
 ---Open the socket of the entry and start its server: open only once the
 ---server runs. Its binds go to the addresses of `pin`, else of `e.pin`
----(once: it is dropped).
+---(once: it is dropped, as `e.rebind`; kept while the ZAP handler it
+---needs does not run).
 ---@param e zmq.role.Entry
 ---@param rebind? boolean its binds may have been closed just before
 ---@param pin? table<string, string>
 ---@return boolean|nil ok
 ---@return string? err
 local function open_entry(e, rebind, pin)
+    local zerr = zap_gate(e.spec)
+    if zerr ~= nil then
+        return nil, zerr
+    end
     pin = pin or e.pin
-    e.pin = nil
+    rebind = rebind or e.rebind
+    e.pin, e.rebind = nil, nil
     local opened, err = open_socket(e.name, e.spec, rebind, pin)
     if opened == nil then
         return nil, err
@@ -1412,7 +1528,7 @@ local function open_entry(e, rebind, pin)
     return true
 end
 
-local schedule_retry
+local schedule_retry, ensure_zap
 
 ---Record that the socket failed to open. Outside apply (`runtime`), also
 ---raise an alert and retry it later.
@@ -1480,20 +1596,24 @@ local function retry_failed()
     if state.ctx == nil then
         return false
     end
+    local failing = false
+    if state.zap_spec ~= nil and not zap_running() then
+        failing = not ensure_zap(true)
+    end
     local specs = {}
     for name, e in pairs(state.sockets) do
         specs[name] = e.spec
     end
-    local failing = false
     for _, name in ipairs(open_order(state.sockets, specs)) do
         local e = state.sockets[name]
-        if e.status == 'failed' and wanted(e.spec) then
+        -- Failed, or closed for a ZAP handler that started meanwhile.
+        if e.sock == nil and wanted(e.spec) then
             local ok, err = open_entry(e)
             if ok then
                 log.info('zmq.role: sockets.%s: open', name)
                 set_alert(e, nil)
             else
-                e.error = err
+                e.status, e.error = 'failed', err
                 set_alert(e, ('zmq.role: sockets.%s: %s; retrying'):format(name, err))
                 failing = true
             end
@@ -1820,6 +1940,100 @@ local function crosses(e, spec)
     return false
 end
 
+---@param a zmq.role.ZapSpec?
+---@param b zmq.role.ZapSpec?
+---@return boolean
+local function same_zap(a, b)
+    if a == nil or b == nil then
+        return a == b
+    end
+    return a.handler.fn == b.handler.fn and same(a.options, b.options)
+end
+
+---Close the protected sockets that are open, to open again on the
+---addresses they had: the entries closed.
+---@return zmq.role.Entry[]
+local function close_protected()
+    local closed = {}
+    for _, e in pairs(state.sockets) do
+        if e.sock ~= nil and protected(e.spec) then
+            local had = copy_bound(e)
+            close_socket(e)
+            e.status, e.error, e.pin, e.rebind = 'closed', nil, had, true
+            closed[#closed + 1] = e
+            log.info('zmq.role: sockets.%s: closed until the ZAP handler starts', e.name)
+        end
+    end
+    return closed
+end
+
+---Stop the ZAP handler that runs, if any.
+local function stop_zap()
+    local z = state.zap
+    if z == nil then
+        return
+    end
+    state.zap, state.zap_key = nil, nil
+    local ok, err = pcall(z.stop, z, state.stop_timeout)
+    if not ok then
+        log.error('zmq.role: zap: stop: %s', message_of(err))
+    end
+end
+
+---Start the ZAP handler of the config unless it runs. A context has one
+---handler at most: the one that runs another config (or no longer runs)
+---is stopped first, and before it the protected sockets are closed, to
+---open again on the addresses they had once the new one runs (by the
+---caller: apply, a transition, the retry). A start that fails is retried;
+---outside apply (`runtime`) it also raises an alert and fails the
+---protected sockets it closed.
+---@param runtime boolean
+---@return boolean|nil ok
+---@return string? err
+ensure_zap = function(runtime)
+    local spec = state.zap_spec
+    if spec == nil then
+        state.zap_error = nil
+        set_zap_alert(nil)
+        return true
+    end
+    if zap_running() and same_zap(state.zap_key, spec) then
+        return true
+    end
+    if state.zap ~= nil then
+        log.warn('zmq.role: zap: the handler changed: the protected sockets are ' ..
+            'closed until %s runs', spec.handler.name)
+    end
+    local closed = close_protected()
+    stop_zap()
+    local o = spec.options
+    ---@type zmq.ZapHandler
+    local handler = spec.handler.fn
+    local ok, z = pcall(auth.zap, handler, {
+        context = state.ctx, workers = o.workers, timeout = o.timeout,
+        queue = o.queue, domain = o.domain,
+    })
+    if ok then
+        state.zap, state.zap_key, state.zap_error = z, spec, nil
+        set_zap_alert(nil)
+        log.info('zmq.role: zap: %s runs', spec.handler.name)
+        return true
+    end
+    local err = message_of(z)
+    state.zap_error = err
+    log.error('zmq.role: zap: %s: %s', spec.handler.name, err)
+    if runtime then
+        set_zap_alert(('zmq.role: zap: %s; retrying'):format(err))
+        for _, e in ipairs(closed) do
+            if wanted(e.spec) then
+                set_failed(e, zap_gate(e.spec) --[[@as string]], true)
+            end
+        end
+    end
+    schedule_retry()
+    return nil, err
+end
+
 ---Reopen the socket with `spec`: the new one first, unless their binds
 ---overlap or an address changes direction (crosses()); then the old one is
 ---closed first and reopened if the new one fails.
@@ -2014,6 +2228,8 @@ local function transition(new)
         call_hooks(old --[[@as 'rw'|'ro']], new)
         local now = current_mode()
         if now == new then
+            -- The protected sockets open only once the ZAP handler runs.
+            ensure_zap(true)
             local specs = {}
             for name, e in pairs(state.sockets) do
                 specs[name] = e.spec
@@ -2120,6 +2336,9 @@ local function apply_desired(d)
             close_socket(e)
             e.status, e.pin = 'closed', had
         end
+        -- Every socket is closed: its ZAP handler goes, and starts again in
+        -- the new context.
+        stop_zap()
         local ctx = state.ctx --[[@as zmq.Context]]
         state.ctx = nil
         ctx:term()
@@ -2147,9 +2366,16 @@ local function apply_desired(d)
     end
 
     local errors = {}
+    -- The ZAP handler before any bind or connect; one that the config no
+    -- longer has stops after the sockets.
+    state.zap_spec = d.context.zap
+    local zok, zerr = ensure_zap(false)
+    if not zok then
+        errors[1] = 'context.zap: ' .. zerr
+    end
     for _, name in ipairs(open_order(d.sockets, d.sockets)) do
         local spec = d.sockets[name]
-        if spec.options.curve_server == true then
+        if spec.options.curve_server == true and d.context.zap == nil then
             log.warn('zmq.role: sockets.%s: curve_server = true without a ZAP ' ..
                 'handler: libzmq admits every client key (see README, Role)', name)
         end
@@ -2164,7 +2390,15 @@ local function apply_desired(d)
     end
     for _, e in pairs(state.sockets) do
         sync_monitor(e)
-        e.pin = nil -- the addresses of a socket that did not open again
+        -- The addresses of a socket that did not open again, but one that
+        -- waits for the ZAP handler: it opens on them once it runs.
+        if e.sock ~= nil or zap_gate(e.spec) == nil then
+            e.pin, e.rebind = nil, nil
+        end
+    end
+    if state.zap_spec == nil then
+        stop_zap()
+        state.zap_error = nil
     end
     if #errors > 0 then
         local msg = errors[1]
@@ -2210,6 +2444,10 @@ function M.stop()
         for name in pairs(state.sockets) do
             remove_entry(name)
         end
+        -- Every socket is closed: the ZAP handler goes.
+        stop_zap()
+        state.zap_spec, state.zap_error = nil, nil
+        set_zap_alert(nil)
         metrics_enable(false)
         local ctx = state.ctx
         state.ctx, state.ctx_spec, state.mode, state.on_change = nil, nil, nil, nil
@@ -2238,6 +2476,9 @@ end
 ---@return string? reason
 function M.health_check()
     local failed = {}
+    if state.zap_spec ~= nil and not zap_running() then
+        failed[#failed + 1] = 'context.zap: ' .. (state.zap_error or 'not running')
+    end
     for name, e in pairs(state.sockets) do
         if wanted(e.spec) and e.sock == nil then
             failed[#failed + 1] = ('sockets.%s: %s'):format(name, e.error or 'not open')
