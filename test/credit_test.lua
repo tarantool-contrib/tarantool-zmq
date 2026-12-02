@@ -210,6 +210,39 @@ g.test_slow_peer_does_not_stall_fast = function(cg)
     slow_sender:cancel()
 end
 
+---The entries in the queue of the waiters of the session of `peer`
+---(internal).
+---@param flow zmq.credit.Flow
+---@param peer string
+---@return integer
+local function queued(flow, peer)
+    local s = (rawget(flow, 'state') --[[@as table]]).sessions[peer]
+    local n = 0
+    local w = s.first
+    while w ~= nil do
+        n = n + 1
+        w = w.next
+    end
+    return n
+end
+
+-- Waiters that time out leave the queue: one that waits on, and many
+-- that gave up, leave one entry.
+g.test_timed_out_waiters_leave_the_queue = function(cg)
+    local flow, ep = new_flow(cg)
+    new_inbox(cg, flow, ep, 'q', { window = 1 })
+    t.assert(flow:send('q', 'x', 0))
+    local long = fiber.create(function() flow:send('q', 'long', 30) end)
+    for _ = 1, 100 do
+        t.assert_equals(failure(flow:send('q', 'short', 0.001)).code, errno.ETIMEDOUT)
+    end
+    t.assert_equals(session_of(flow, 'q').waiters, 1)
+    t.assert_equals(queued(flow, 'q'), 1)
+    long:cancel()
+    fiber.yield()
+    t.assert_equals(queued(flow, 'q'), 0)
+end
+
 g.test_send_waits_and_times_out = function(cg)
     local flow, ep = new_flow(cg)
     local inbox = new_inbox(cg, flow, ep, 'a', { window = 2, batch = 2 })

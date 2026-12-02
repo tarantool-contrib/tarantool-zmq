@@ -223,11 +223,13 @@ end
 
 -- {{{ Router
 
----A fiber waiting in flow:send() for a credit.
+---A fiber waiting in flow:send() for a credit, in the queue of its
+---session (a doubly linked list: one that gives up leaves at once).
 ---@class zmq.credit.Waiter
 ---@field cond zmq.Cond
----@field granted boolean a credit is its
----@field gone boolean it left the queue
+---@field granted boolean a credit is its (it left the queue)
+---@field prev? zmq.credit.Waiter
+---@field next? zmq.credit.Waiter
 
 ---@class zmq.credit.Session
 ---@field peer string the routing id
@@ -237,9 +239,8 @@ end
 ---@field taken integer credits taken: sent, or being sent
 ---@field sent integer DATA sent
 ---@field seen number when the last frame of the peer came, clock.monotonic()
----@field queue table<integer, zmq.credit.Waiter> the waiters in order, from `head` to `tail`
----@field head integer
----@field tail integer
+---@field first? zmq.credit.Waiter the queue of the waiters, oldest first
+---@field last? zmq.credit.Waiter
 ---@field waiting integer the waiters in the queue
 ---@field ready boolean its acknowledgement is queued: its credits may be used
 ---@field ended? string why it ended
@@ -312,23 +313,50 @@ local function send_control(state, peer, frame)
     return state.sock:send_multipart({ peer, frame }, 0) == true
 end
 
+---@param s zmq.credit.Session
+---@param w zmq.credit.Waiter
+local function link(s, w)
+    local last = s.last
+    w.prev = last
+    if last ~= nil then
+        last.next = w
+    else
+        s.first = w
+    end
+    s.last = w
+    s.waiting = s.waiting + 1
+end
+
+---@param s zmq.credit.Session
+---@param w zmq.credit.Waiter
+local function unlink(s, w)
+    local prev, next = w.prev, w.next
+    if prev ~= nil then
+        prev.next = next
+    else
+        s.first = next
+    end
+    if next ~= nil then
+        next.prev = prev
+    else
+        s.last = prev
+    end
+    w.prev, w.next = nil, nil
+    s.waiting = s.waiting - 1
+end
+
 ---Give the credits there are to the waiters, oldest first.
 ---@param s zmq.credit.Session
 local function grant(s)
     if not s.ready then
         return
     end
-    local queue = s.queue
-    while s.waiting > 0 and s.limit - s.taken > 0 do
-        local w = queue[s.head]
-        queue[s.head] = nil
-        s.head = s.head + 1
-        if not w.gone then
-            s.waiting = s.waiting - 1
-            s.taken = s.taken + 1
-            w.granted = true
-            w.cond:signal()
-        end
+    while s.first ~= nil and s.limit - s.taken > 0 do
+        local w = s.first --[[@as zmq.credit.Waiter]]
+        unlink(s, w)
+        s.taken = s.taken + 1
+        w.granted = true
+        w.cond:signal()
     end
 end
 
@@ -358,12 +386,11 @@ local function end_session(state, s, why)
         state.sessions[s.peer] = nil
         state.count = state.count - 1
     end
-    local queue = s.queue
-    for i = s.head, s.tail do
-        local w = queue[i]
-        if not w.gone then
-            w.cond:signal()
-        end
+    -- Each leaves the queue itself when it runs.
+    local w = s.first
+    while w ~= nil do
+        w.cond:signal()
+        w = w.next
     end
     if why == 'expired' or why == 'closed' then
         send_control(state, s.peer, control(BYE, s.epoch, why))
@@ -412,9 +439,6 @@ local function on_hello(state, peer, epoch, window)
         taken = 0,
         sent = 0,
         seen = clock.monotonic(),
-        queue = {},
-        head = 1,
-        tail = 0,
         waiting = 0,
         ready = false,
     }
@@ -634,7 +658,7 @@ end
 ---@return true|nil
 ---@return zmq.credit.Error?
 local function acquire(s, deadline)
-    if s.ready and s.waiting == 0 and s.limit - s.taken > 0 then
+    if s.ready and s.first == nil and s.limit - s.taken > 0 then
         s.taken = s.taken + 1
         return true
     end
@@ -642,22 +666,15 @@ local function acquire(s, deadline)
         return nil, credit_error(ETIMEDOUT, 'zmq.credit: no credit: ' .. lib.strerror(ETIMEDOUT))
     end
     ---@type zmq.credit.Waiter
-    local w = { cond = take_cond(), granted = false, gone = false }
-    s.tail = s.tail + 1
-    s.queue[s.tail] = w
-    s.waiting = s.waiting + 1
+    local w = { cond = take_cond(), granted = false }
+    link(s, w)
     local ok, err = pcall(function()
         while not w.granted and s.ended == nil and clock.monotonic() < deadline do
             wait_until(w.cond, deadline)
         end
     end)
     if not w.granted then
-        w.gone = true
-        s.waiting = s.waiting - 1
-    end
-    if s.waiting == 0 and s.ended == nil then
-        -- Only the gone are left: drop them.
-        s.queue, s.head, s.tail = {}, 1, 0
+        unlink(s, w)
     end
     free_conds[#free_conds + 1] = w.cond
     if not ok then
