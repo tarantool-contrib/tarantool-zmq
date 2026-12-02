@@ -253,14 +253,15 @@ local function is_drained(att)
     return bit.band(lib.chan_state(att.ud), DRAINED) ~= 0
 end
 
----Whether a drained channel still has values for this state to get.
+---Whether a handle of this state can still get something of a channel,
+---socket or not: latest, a value newer than the one got last (by its
+---version: the value itself may be big to copy out); queue and broadcast,
+---values taken ahead into the socket of this state.
 ---@param att zmq.ChannelLocal
 ---@return boolean
-local function has_rest(att)
+local function readable(att)
     if att.latest then
-        -- A value this state has not got, if it gets at all; by its
-        -- version: the value itself may be big to copy out.
-        return att.rsock ~= nil and lib.chan_version(att.ud) > att.seen
+        return lib.chan_version(att.ud) > att.seen
     end
     if att.phead <= att.ptail then
         return true
@@ -294,35 +295,33 @@ local function release(att)
     lib.chan_release(att.ud)
 end
 
----Take a drained channel out of the names of this state: zmq.channel() of
----the name opens a new one. It is let go at once with no handle left;
----else a live handle may still get from it (the newest value of latest,
----with no socket), and it goes with the last handle or once a get of it
----sees the end.
+---What this state keeps of a drained channel; every path that lets one go
+---comes here. Its name, for zmq.channel() to get the rest: while it is
+---readable() and this state gets from it (has its socket: what it took
+---ahead, or the newest value it subscribed to); else zmq.channel() of the
+---name opens a new one. The channel itself: while it keeps its name, or
+---while it is readable() and a handle lives (the newest value of latest,
+---which get() takes with no socket). Then it is let go.
 ---@param att zmq.ChannelLocal
-local function evict(att)
-    if locals[att.name] == att then
-        locals[att.name] = nil
+local function retire(att)
+    local rest = readable(att)
+    if not (rest and att.rsock ~= nil) then
+        if locals[att.name] == att then
+            locals[att.name] = nil
+        end
+        orphans[att] = nil
     end
-    orphans[att] = nil
-    if att.handles == 0 then
+    if not rest or (att.handles == 0 and locals[att.name] ~= att) then
         release(att)
     end
 end
 
----Evict a channel if it is drained and has nothing more to get here.
----@param att zmq.ChannelLocal
-local function evict_if_done(att)
-    if is_drained(att) and not has_rest(att) then
-        evict(att)
-    end
-end
-
----Evict the channels of this state that are drained and have nothing more
----to get here.
+---Retire the channels of this state that are drained.
 local function sweep()
     for _, att in pairs(locals) do
-        evict_if_done(att)
+        if is_drained(att) then
+            retire(att)
+        end
     end
 end
 
@@ -342,7 +341,9 @@ local function watch()
     ffi.gc(ffi.new('char[1]'), function()
         watching = false
         for att in pairs(orphans) do
-            evict_if_done(att)
+            if is_drained(att) then
+                retire(att)
+            end
         end
         if next(orphans) ~= nil then
             watch()
@@ -361,21 +362,19 @@ local function handle_gone(att)
         orphans[att] = true
         watch()
     else
-        -- Evicted: nothing gets from it any more.
+        -- Neither a handle nor its name: nothing can get from it.
         release(att)
     end
 end
 
----The end of a closed and drained channel, seen by a get: this state lets
----it go if it has nothing more to get.
+---The end of a closed and drained channel, seen by a get or a subscribe
+---(which may leave a value for get: see retire()).
 ---@param att zmq.ChannelLocal
 ---@param op string
 ---@return nil
 ---@return zmq.Error err
 local function ended(att, op)
-    if not has_rest(att) then
-        release(att)
-    end
+    retire(att)
     return drained_error(op)
 end
 
@@ -885,9 +884,11 @@ local function channel(name, opts)
     opts = opts or {}
     check_options(opts)
     local att = locals[name]
-    if att ~= nil and is_drained(att) and not has_rest(att) then
-        evict(att)
-        att = nil
+    if att ~= nil and is_drained(att) then
+        retire(att)
+        if locals[name] ~= att then
+            att = nil
+        end
     end
     if att == nil then
         sweep()

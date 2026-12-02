@@ -203,7 +203,7 @@
 ---@field chan_latest fun(c: userdata, seen: integer): string?, integer? the newest value of a latest channel and its version, if above seen
 ---@field chan_version fun(c: userdata): integer the version of the newest value of a latest channel, 0 before the first; the value is not copied
 ---@field chan_test_delay fun(name: string, seconds: number): boolean the broker sleeps that long before its next turn (tests)
----@field chan_test_drain_on_connect fun(name: string): boolean the next connect to the out endpoint waits for the drain after it (tests)
+---@field chan_test_drain_on_connect fun(name: string, when?: "after"|"before"): boolean the next connect to out waits for the drain after it; with "before", the next connect to ctl waits for it before (tests)
 ---@field unique fun(): integer
 ---@field bind fun(s: userdata, endpoint: string): true|nil, integer?
 ---@field connect fun(s: userdata, endpoint: string): true|nil, integer?

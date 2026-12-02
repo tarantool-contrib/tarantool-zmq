@@ -419,6 +419,49 @@ g.test_live_handle_keeps_its_value = function(cg)
     end)
 end
 
+-- subscribe() on a drained latest channel reports the end, but lets go
+-- nothing a handle of the state can still get: the newest value it has
+-- not got, which get() takes without a socket. Also with a second handle,
+-- and when the channel ends while subscribe() connects.
+g.test_subscribe_at_the_end_keeps_the_value = function(cg)
+    local name = new_name(cg, 'sub-end')
+    local ch = assert(zmq.channel(name, { mode = 'latest' }))
+    assert(ch:put(42))
+    ch:close()
+    assert_freed(name)
+    t.assert_equals(code_of(ch:subscribe(0)), errno.EPIPE)
+    local v, err = ch:get(1)
+    t.assert_equals(v, 42, tostring(err))
+    t.assert_equals(code_of(ch:get(0)), errno.EPIPE)
+
+    name = new_name(cg, 'sub-end-two')
+    local one = assert(zmq.channel(name, { mode = 'latest' }))
+    local two = assert(zmq.channel(name))
+    assert(one:put(42))
+    one:close()
+    assert_freed(name)
+    t.assert_equals(code_of(one:subscribe(0)), errno.EPIPE)
+    v, err = two:get(1)
+    t.assert_equals(v, 42, tostring(err))
+    t.assert_equals(code_of(one:get(0)), errno.EPIPE)
+    t.assert_equals(code_of(two:get(0)), errno.EPIPE)
+
+    -- Drained while subscribe() connects its socket: EPIPE from the
+    -- connect.
+    name = new_name(cg, 'sub-end-connect')
+    ch = assert(zmq.channel(name, { mode = 'latest' }))
+    assert(ch:put(42))
+    t.assert(lib.chan_test_delay(name, 0.2))
+    fiber.sleep(0.01)
+    ch:close()
+    t.assert(lib.chan_test_drain_on_connect(name, 'before'))
+    t.assert_equals(code_of(ch:subscribe(1)), errno.EPIPE)
+    t.assert_equals(rawget(ch, 1).rsock, nil, 'the connect failed')
+    v, err = ch:get(1)
+    t.assert_equals(v, 42, tostring(err))
+    t.assert_equals(code_of(ch:get(0)), errno.EPIPE)
+end
+
 -- The fibers waiting in get when the channel ends all get EPIPE; those
 -- waiting in put raise; both at once, not at their timeout.
 g.test_close_wakes_waiters = function(cg)
