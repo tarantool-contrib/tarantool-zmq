@@ -232,7 +232,9 @@ g.test_options = function(cg)
         { mode = 'fanout' })
     t.assert_error_msg_contains('codec must be', zmq.channel, name,
         { codec = 'json' })
-    for _, bad in ipairs({ 0, -1, 1.5, 'x', 2 ^ 31 }) do
+    -- The HWMs of an inproc pair are added as ints in libzmq 4.3.5: the
+    -- bound is 2^30.
+    for _, bad in ipairs({ 0, -1, 1.5, 'x', 2 ^ 31, 2 ^ 31 - 1, 2 ^ 30 + 1 }) do
         t.assert_error_msg_contains('size must be an integer', zmq.channel,
             name, { size = bad })
         t.assert_error_msg_contains('prefetch must be an integer', zmq.channel,
@@ -257,6 +259,18 @@ g.test_options = function(cg)
     local info = assert(lib.chan_info(name))
     t.assert_equals(info.mode, 'broadcast')
     t.assert_equals(info.locals, 1)
+
+    -- The bound itself works, for the PUSH and the PULL of a queue.
+    local big = new_name(cg, 'big')
+    local bch = assert(zmq.channel(big, { size = 2 ^ 30, prefetch = 2 ^ 30 }))
+    t.assert_equals(bch.size, 2 ^ 30)
+    assert(bch:put('v'))
+    t.assert_equals(bch:get(1), 'v')
+    local bc = assert(zmq.channel(new_name(cg, 'big-bc'),
+        { mode = 'broadcast', size = 2 ^ 30 }))
+    assert(bc:subscribe(1))
+    assert(bc:put('v'))
+    t.assert_equals(bc:get(1), 'v')
 
     -- prefetch is of this state: set by its first open.
     local q = new_name(cg, 'prefetch')

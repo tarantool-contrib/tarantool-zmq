@@ -40,7 +40,10 @@ local KIND_DATA, KIND_WELCOME = string.byte('d'), string.byte('w')
 -- The data of a frame bigger than this is freed once copied out.
 local RELEASE_SIZE = 64 * 1024
 local FOREVER = 1 / 0
-local INT_MAX = 0x7fffffff
+-- The bound of size and prefetch: libzmq 4.3.5 makes the HWM of an inproc
+-- pipe the sum of the HWMs of both ends, as an int (the other end has 1
+-- here, or a size or a prefetch).
+local MAX_COUNT = 2 ^ 30
 
 local DEFAULT_MODE, DEFAULT_SIZE, DEFAULT_CODEC = 'queue', 1000, 'msgpack'
 local DEFAULT_PREFETCH = 100
@@ -66,9 +69,9 @@ local F = {
 ---The options of zmq.channel().
 ---@class zmq.ChannelOpts
 ---@field mode? zmq.ChannelMode "queue" (the default): each value to one consumer; "broadcast": to every subscribed consumer; "latest": a consumer gets the newest value
----@field size? integer the approximate capacity per producer thread (and per subscriber with broadcast); 1000 by default, ignored with latest
+---@field size? integer the approximate capacity per producer thread (and per subscriber with broadcast), 1 to 2^30; 1000 by default, ignored with latest
 ---@field codec? zmq.ChannelCodec "msgpack" (the default): any value msgpack encodes; "raw": strings
----@field prefetch? integer queue: the values a thread takes ahead of its get() calls; 100 by default, set by the first open in the thread
+---@field prefetch? integer queue: the values a thread takes ahead of its get() calls, 1 to 2^30; 100 by default, set by the first open in the thread
 
 -- {{{ Errors
 
@@ -779,9 +782,9 @@ local CHANNEL_USAGE = 'zmq.channel(name[, options])'
 ---@param name string
 local function check_count(value, name)
     if value ~= nil and (type(value) ~= 'number' or value ~= math.floor(value)
-            or value < 1 or value > INT_MAX) then
-        usage_error(4, 'Usage: %s: %s must be an integer >= 1', CHANNEL_USAGE,
-            name)
+            or value < 1 or value > MAX_COUNT) then
+        usage_error(4, 'Usage: %s: %s must be an integer from 1 to 2^30',
+            CHANNEL_USAGE, name)
     end
 end
 

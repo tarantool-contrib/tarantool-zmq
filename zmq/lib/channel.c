@@ -77,6 +77,12 @@ enum { CHAN_CLOSED = 1, CHAN_DRAINED = 2 };
 
 #define CODEC_MAX 16
 
+/**
+ * The bound of a size (and of a prefetch, zmq/channel.lua): libzmq 4.3.5
+ * adds the HWMs of both ends of an inproc pipe as ints.
+ */
+#define CHAN_MAX_SIZE (1 << 30)
+
 /** Messages the broker moves in a row before it looks round. */
 #define CHAN_BURST 1000
 
@@ -678,6 +684,8 @@ lchan_open(lua_State *L)
 	if ((codec != NULL && strlen(codec) >= CODEC_MAX) ||
 	    strlen(def_codec) >= CODEC_MAX)
 		return luaL_error(L, "zmq: bad channel codec");
+	if (size > CHAN_MAX_SIZE || def_size < 1 || def_size > CHAN_MAX_SIZE)
+		return luaL_error(L, "zmq: bad channel size");
 	struct zchan_local *l = lua_newuserdata(L, sizeof(*l));
 	memset(l, 0, sizeof(*l));
 	luaL_getmetatable(L, CHAN_MT);
