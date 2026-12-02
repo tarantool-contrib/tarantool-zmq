@@ -1477,9 +1477,27 @@ local function list_remove(list, value)
     end
 end
 
+---Unbind or disconnect `ep` of the open socket: nil once it is gone (also
+---when libzmq has no such endpoint), else why it is not.
+---@param e zmq.role.Entry
+---@param what 'unbind'|'disconnect'
+---@param ep string the endpoint of the config
+---@param native string the endpoint as libzmq has it
+---@return string? err
+local function drop_endpoint(e, what, ep, native)
+    local sock = e.sock --[[@as zmq.Socket]]
+    local ok, err = sock[what](sock, native)
+    if ok or (err ~= nil and err.code == errno.ENOENT) then
+        return nil
+    end
+    return ('%s %s: %s'):format(what, ep, message_of(err))
+end
+
 ---Change the binds of the open socket: bind the new endpoints, then unbind
----the old ones; an old one that overlaps a new one is unbound first, and
----bound again if the new one fails.
+---the old ones. A new endpoint that is what an old one bound (a pinned
+---`tcp://host:*`) takes its listener over; an old one that overlaps a new
+---one (compared as bound) is unbound first, and bound again if the new one
+---fails. An unbind that fails keeps the endpoint.
 ---@param e zmq.role.Entry
 ---@param binds string[]
 ---@return boolean|nil ok
@@ -1488,39 +1506,76 @@ local function change_binds(e, binds)
     local sock = e.sock --[[@as zmq.Socket]]
     local cur = e.spec.bind
     local added, removed = list_diff(cur, binds)
+    ---@param ep string
+    ---@return string? err nil once it is unbound
     local function unbind(ep)
-        local ok, err = sock:unbind(e.bound[ep] or ep)
-        if not ok then
-            log.warn('zmq.role: sockets.%s: unbind %s: %s', e.name, ep, message_of(err))
+        local err = drop_endpoint(e, 'unbind', ep, e.bound[ep] or ep)
+        if err == nil then
+            e.bound[ep] = nil
+            list_remove(cur, ep)
         end
-        e.bound[ep] = nil
-        list_remove(cur, ep)
+        return err
+    end
+    ---Bind `ep`, unbinding first the old endpoints it overlaps; those are
+    ---bound again if it fails.
+    ---@param ep string
+    ---@return string? err nil once it is bound
+    local function bind_new(ep)
+        local freed = {} ---@type {[1]: string, [2]: string}[]
+        local err ---@type string?
+        for _, old in ipairs(removed) do
+            local last = e.bound[old]
+            if last ~= nil and overlaps(ep, last) then
+                err = unbind(old)
+                if err ~= nil then
+                    break
+                end
+                freed[#freed + 1] = { old, last }
+            end
+        end
+        if err == nil then
+            local ok, berr = bind_endpoint(sock, ep, #freed > 0)
+            if ok then
+                e.bound[ep] = sock.opts.last_endpoint
+                cur[#cur + 1] = ep
+                return nil
+            end
+            err = ('bind %s: %s'):format(ep, message_of(berr))
+        end
+        for _, f in ipairs(freed) do
+            if bind_endpoint(sock, f[2], true) then
+                e.bound[f[1]] = sock.opts.last_endpoint
+                cur[#cur + 1] = f[1]
+            end
+        end
+        return err
     end
     for _, ep in ipairs(added) do
-        local freed = {}
+        local same_as ---@type string?
         for _, old in ipairs(removed) do
-            if e.bound[old] ~= nil and overlaps(ep, old) then
-                unbind(old)
-                freed[#freed + 1] = old
+            if e.bound[old] == ep then
+                same_as = old
             end
         end
-        local ok, err = bind_endpoint(sock, ep, #freed > 0)
-        if not ok then
-            for _, old in ipairs(freed) do
-                if bind_endpoint(sock, old, true) then
-                    e.bound[old] = sock.opts.last_endpoint
-                    cur[#cur + 1] = old
-                end
+        if same_as ~= nil then
+            e.bound[ep], e.bound[same_as] = e.bound[same_as], nil
+            list_remove(cur, same_as)
+            cur[#cur + 1] = ep
+        else
+            local err = bind_new(ep)
+            if err ~= nil then
+                return nil, err
             end
-            return nil, ('bind %s: %s'):format(ep, message_of(err))
         end
-        e.bound[ep] = sock.opts.last_endpoint
-        cur[#cur + 1] = ep
     end
+    local first_err ---@type string?
     for _, ep in ipairs(removed) do
         if e.bound[ep] ~= nil then
-            unbind(ep)
+            first_err = first_err or unbind(ep)
         end
+    end
+    if first_err ~= nil then
+        return nil, first_err
     end
     return true
 end
@@ -1540,13 +1595,17 @@ local function change_connects(e, connects)
         end
         cur[#cur + 1] = ep
     end
+    local first_err ---@type string?
     for _, ep in ipairs(removed) do
-        local ok, err = sock:disconnect(ep)
-        if not ok then
-            log.warn('zmq.role: sockets.%s: disconnect %s: %s', e.name, ep,
-                message_of(err))
+        local err = drop_endpoint(e, 'disconnect', ep, ep)
+        if err == nil then
+            list_remove(cur, ep)
+        else
+            first_err = first_err or err
         end
-        list_remove(cur, ep)
+    end
+    if first_err ~= nil then
+        return nil, first_err
     end
     return true
 end
@@ -1616,7 +1675,7 @@ local function reopen(e, spec)
     local overlap = false
     for _, a in ipairs(spec.bind) do
         for _, b in ipairs(e.spec.bind) do
-            if overlaps(a, b) then
+            if overlaps(a, e.bound[b] or b) then
                 overlap = true
             end
         end

@@ -956,6 +956,80 @@ g.test_context_linger_is_the_live_default = function(cg)
     end), { before, 2, 2 })
 end
 
+g.test_bind_pinned_to_the_port_it_has = function(cg)
+    local function jobs(bind, options)
+        return { p = { sockets = { jobs = { type = 'pull', bind = bind,
+            options = options } } } }
+    end
+    reload_ok(cg, make_config(cg, jobs('tcp://127.0.0.1:*')))
+    local bound, before = unpack(cg.cluster.p:exec(function()
+        local role = require('zmq.role')
+        return { role.status().jobs.bind[1], tostring(role.socket('jobs')) }
+    end))
+    -- In place: the listener it has.
+    reload_ok(cg, make_config(cg, jobs(bound)))
+    t.assert_equals(cg.cluster.p:exec(function()
+        local role = require('zmq.role')
+        return { tostring(role.socket('jobs')), role.status().jobs.bind }
+    end), { before, { bound } })
+    -- A reopen: the port of the old socket overlaps.
+    reload_ok(cg, make_config(cg, jobs('tcp://127.0.0.1:*')))
+    bound = cg.cluster.p:exec(function()
+        return require('zmq.role').status().jobs.bind[1]
+    end)
+    reload_ok(cg, make_config(cg, jobs(bound, { rcvhwm = 10 })))
+    local push = assert(cg.ctx:socket('push', { connect = bound }))
+    assert(push:send('job'))
+    t.assert_equals(cg.cluster.p:exec(function()
+        local role = require('zmq.role')
+        local s = assert(role.socket('jobs'))
+        return { s:recv(5), s.opts.rcvhwm, role.status().jobs.bind }
+    end), { 'job', 10, { bound } })
+end
+
+g.test_failed_unbind_and_disconnect_are_kept = function(cg)
+    local function jobs(bind, connect)
+        return { p = { sockets = { jobs = { type = 'pull', bind = bind,
+            connect = connect } } } }
+    end
+    reload_ok(cg, make_config(cg, jobs({ tcp(cg.ports.a), tcp(cg.ports.b) },
+        tcp(cg.ports.c))))
+    -- unbind and disconnect fail (not as "no such endpoint").
+    cg.cluster.p:exec(function()
+        local mt = getmetatable(assert(require('zmq.role').socket('jobs')))
+        local methods = mt.__index --[[@as table]]
+        rawset(_G --[[@as table]], 'test_methods',
+            { unbind = methods.unbind, disconnect = methods.disconnect })
+        local function fail()
+            return nil, { code = require('errno').EINVAL, message = 'test failure' }
+        end
+        methods.unbind, methods.disconnect = fail, fail
+    end)
+    local function endpoints()
+        return cg.cluster.p:exec(function()
+            local status = require('zmq.role').status()
+            return { status.jobs.bind, status.jobs.connect }
+        end)
+    end
+    local all = { { tcp(cg.ports.a), tcp(cg.ports.b) }, { tcp(cg.ports.c) } }
+    local errs = reload(cg, make_config(cg, jobs({ tcp(cg.ports.a), tcp(cg.ports.b) })))
+    t.assert_str_contains(errs.p or '', 'disconnect ' .. tcp(cg.ports.c) .. ': test failure')
+    t.assert_equals(endpoints(), all)
+    errs = reload(cg, make_config(cg, jobs(tcp(cg.ports.a))))
+    t.assert_str_contains(errs.p or '', 'unbind ' .. tcp(cg.ports.b) .. ': test failure')
+    t.assert_equals(endpoints(), all)
+    t.assert(listens(cg.ports.b))
+    cg.cluster.p:exec(function()
+        local mt = getmetatable(assert(require('zmq.role').socket('jobs')))
+        local saved = rawget(_G --[[@as table]], 'test_methods') --[[@as table]]
+        local methods = mt.__index --[[@as table]]
+        methods.unbind, methods.disconnect = saved.unbind, saved.disconnect
+    end)
+    reload_ok(cg, make_config(cg, jobs(tcp(cg.ports.a))))
+    t.assert_equals(endpoints(), { { tcp(cg.ports.a) }, {} })
+    t.assert_not(listens(cg.ports.b))
+end
+
 -- What zmq.role builds on for ipc endpoints, in the libzmq of the module
 -- (4.3.5): a path a listener has can be bound again, by another socket or
 -- by the same one, and the close of the old listener leaves the file of the
