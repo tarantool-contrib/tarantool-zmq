@@ -7,7 +7,13 @@
 -- while a resend fails, is the reply. A publish is retried with the same
 -- (producer_id, seq), so the broker gives the original offset back if an
 -- earlier attempt was committed: retries never publish a message twice
--- (README.md, Guarantees).
+-- (README.md, Guarantees). A RETRY_LATER of the broker (stage 5: too many
+-- unconfirmed publishes; nothing was written) is waited out: the same
+-- frame is sent again after its `retry_after` hint, doubled at each
+-- refusal and with jitter, for `retry_later_timeout` seconds at most
+-- (README-flow.md). A call stays registered until it returns, so the
+-- reply to an earlier attempt that comes during a backoff, or before a
+-- final refusal, is its reply.
 --
 -- Errors: a reply of the broker with `ok = false` is its answer, final
 -- (for a publish: nothing was published), UNAUTHENTICATED and FORBIDDEN
@@ -25,7 +31,9 @@
 -- after `backoff` seconds, as an attempt of its own; a late reply to an
 -- earlier attempt that comes meanwhile is the reply, and nothing more is
 -- sent. A failure that answers one attempt while another attempt got no
--- answer has `unknown = true`, as that one may have been done.
+-- answer (a RETRY_LATER that outlasts the backoff, or another code after
+-- an attempt that got no reply) has `unknown = true`, as that one may have
+-- been done.
 --
 --   local client = require('client')
 --   local c = assert(client.new({ connect = 'tcp://127.0.0.1:5590',
@@ -49,10 +57,11 @@ local mp = msgpack.new()
 ---@field server_key? string CURVE: the broker's public key, Z85; the three keys go together, or none is given
 ---@field public_key? string CURVE: the client's public key, Z85: that of its principal
 ---@field secret_key? string CURVE: the client's secret key, Z85
+---@field retry_later_timeout? number seconds a call backs off on RETRY_LATER in all, 5 by default; 0: RETRY_LATER is returned at once
 
 ---@class broker.Error
 ---@field code string the code of the broker (`FORBIDDEN`, ...), or the client's: `TIMEOUT` (no reply), `CLOSED`
----@field unknown? boolean TIMEOUT, CLOSED: the request was sent, so it may have been done; PENDING and others of the broker (README-ha.md): the outcome is not known yet
+---@field unknown? boolean TIMEOUT, CLOSED: the request was sent, so it may have been done; PENDING and others of the broker (README-ha.md): the outcome is not known yet; a refusal of the client's retries (RETRY_LATER, NOT_LEADER, another code after them): an attempt it does not account for got no reply, and may have been done
 ---@field message? string
 ---@field [string] any
 
@@ -77,6 +86,7 @@ local mp = msgpack.new()
 ---@field timeout number
 ---@field retries integer
 ---@field backoff number
+---@field retry_later_timeout number
 ---@field pending table<integer, broker.Channel> internal: the channels of the calls waiting, by id
 ---@field package last_id integer
 local Client = {}
@@ -125,6 +135,11 @@ function M.new(opts)
     elseif server_key ~= nil or public_key ~= nil or secret_key ~= nil then
         error('client: server_key, public_key and secret_key: all three, or none', 2)
     end
+    local retry_later_timeout = opts.retry_later_timeout or 5
+    if type(retry_later_timeout) ~= 'number' or
+        not (retry_later_timeout >= 0 and retry_later_timeout < math.huge) then
+        error('client: retry_later_timeout must be a finite number >= 0', 2)
+    end
     for k, v in pairs(opts.options or {}) do
         sopts[k] = v
     end
@@ -137,6 +152,7 @@ function M.new(opts)
         timeout = opts.timeout or 1,
         retries = opts.retries or 3,
         backoff = opts.backoff or 0.1,
+        retry_later_timeout = retry_later_timeout,
         pending = {},
         last_id = 0,
     }, Client)
@@ -144,14 +160,27 @@ function M.new(opts)
     return self
 end
 
----The attempts of a request: the reply (the last NOT_LEADER when every
----attempt got one), or nil; the attempts sent; and the replies that said
----their attempt did nothing (a NOT_LEADER without `unknown`). `ch` gets
----the replies to every attempt, in the order they come: a reply other
----than NOT_LEADER, to any attempt, is the reply of the request, also one
----that comes during a backoff or before a resend, and one buffered or
----still to come within the timeout of the last attempt when that attempt
----is refused: it wins over a NOT_LEADER and a TIMEOUT.
+---The codes that say the attempt did nothing and that the client retries
+---itself: NOT_LEADER (stage 3) after `backoff`, RETRY_LATER (stage 5)
+---after its own backoff.
+---@type table<string, true>
+local RETRIED = { NOT_LEADER = true, RETRY_LATER = true }
+
+---The attempts of a request: the reply (the last NOT_LEADER or
+---RETRY_LATER when the retries or the backoff ran out), or nil; the
+---attempts sent; and the replies that said their attempt did nothing (a
+---NOT_LEADER or RETRY_LATER without `unknown`). `ch` gets the replies to
+---every attempt, in the order they come: a reply of another code, to any
+---attempt, is the reply of the request, also one that comes during a
+---backoff or before a resend, and one buffered or still to come within the
+---timeout of the last attempt when the call ends: it wins over a
+---NOT_LEADER, a RETRY_LATER and a TIMEOUT.
+---
+---An attempt that times out and one refused with NOT_LEADER count against
+---`retries`; the next goes after `backoff` seconds for a NOT_LEADER. A
+---RETRY_LATER is waited out for its `retry_after`, doubled at each one, up
+---to 1 s, times a random factor from 0.5 to 1.5 (so that producers refused
+---together do not come back together), while `retry_later_timeout` lasts.
 ---@param self broker.Client
 ---@param frame string
 ---@param ch broker.Channel
@@ -159,12 +188,16 @@ end
 ---@return integer sent
 ---@return integer refused
 local function attempts(self, frame, ch)
-    local sent, refused, got = 0, 0, 0
+    local sent, refused, got, tries = 0, 0, 0, 0
     local last
     ---@type number?
     local deadline
+    local budget = fiber.clock() + self.retry_later_timeout
+    ---@type number
+    local backoff = 0
     ---The next reply within `timeout`: true and the reply of the request,
-    ---or false after a NOT_LEADER (counted), or nil (none came).
+    ---or false after a NOT_LEADER or RETRY_LATER (counted), or nil (none
+    ---came).
     ---@param timeout number
     ---@return boolean?
     ---@return table?
@@ -174,7 +207,7 @@ local function attempts(self, frame, ch)
             return nil
         end
         got = got + 1
-        if reply.code ~= 'NOT_LEADER' then
+        if not RETRIED[reply.code] then
             return true, reply
         end
         last = reply
@@ -183,12 +216,7 @@ local function attempts(self, frame, ch)
         end
         return false
     end
-    ---Whether an attempt sent has no reply yet.
-    ---@return boolean
-    local function outstanding()
-        return got < sent
-    end
-    for attempt = 0, self.retries do
+    while true do
         -- The replies that came to earlier attempts meanwhile.
         repeat
             local early, early_reply = next_reply(0)
@@ -208,11 +236,30 @@ local function attempts(self, frame, ch)
         local done, reply = next_reply(math.max(0, deadline - fiber.clock()))
         if done then
             return reply, sent, refused
-        elseif done == false and attempt < self.retries then
-            -- Not the leader: the next attempt goes to another instance,
-            -- or to this one when it is the leader again; a reply to an
-            -- earlier attempt that comes meanwhile ends the request.
-            local until_ = fiber.clock() + self.backoff
+        end
+        ---@type number?
+        local until_
+        if done == nil or last.code == 'NOT_LEADER' then
+            -- A timeout, or not the leader: the next attempt goes to
+            -- another instance, or to this one when it is the leader again.
+            tries = tries + 1
+            if tries > self.retries then
+                break
+            end
+            if done == false then
+                until_ = fiber.clock() + self.backoff
+            end
+        else
+            -- RETRY_LATER: nothing of that attempt was written.
+            backoff = math.min(1, math.max(tonumber(last.retry_after) or 0.01, backoff * 2))
+            until_ = fiber.clock() + backoff * (0.5 + math.random())
+            if until_ > budget then
+                break
+            end
+        end
+        if until_ ~= nil then
+            -- A reply to an earlier attempt that comes during the backoff
+            -- ends the request.
             repeat
                 done, reply = next_reply(math.max(0, until_ - fiber.clock()))
                 if done then
@@ -226,7 +273,7 @@ local function attempts(self, frame, ch)
     -- within the timeout of the last attempt.
     while true do
         local wait = 0.0
-        if outstanding() and not ch:is_closed() then
+        if got < sent and not ch:is_closed() then
             wait = math.max(0, (deadline or 0) - fiber.clock())
         end
         local final, final_reply = next_reply(wait)
@@ -252,7 +299,8 @@ function Client:request(op, ...)
     -- Encoded now, once: the caller may change its tables while it waits,
     -- a retry is still this request.
     local frame = mp.encode({ id, op, ... })
-    -- Room for a reply to every attempt: none is dropped.
+    -- Room for a reply to every attempt that is not taken at once: none is
+    -- dropped.
     local ch = fiber.channel(self.retries + 1) --[[@as broker.Channel]]
     self.pending[id] = ch
     local ok, reply, sent, refused = pcall(attempts, self, frame, ch)
@@ -266,10 +314,10 @@ function Client:request(op, ...)
     end
     if not reply.ok then
         -- The attempts that this reply and the refusals account for: any
-        -- other one got no reply, or a NOT_LEADER with `unknown`, and may
-        -- have been done.
+        -- other one got no reply, or a NOT_LEADER or RETRY_LATER with
+        -- `unknown`, and may have been done.
         local answered = refused
-        if reply.code ~= 'NOT_LEADER' then
+        if not RETRIED[reply.code] then
             answered = answered + 1
         end
         if sent > answered then

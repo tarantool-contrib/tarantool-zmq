@@ -19,6 +19,7 @@ local authz = require('authz')
 -- Stage 3 (README-ha.md): the codes of a failed commit, and whether the
 -- spaces are synchronous (the role `ha` is in the config).
 local ha = require('ha')
+local flow = require('flow')
 
 local DLQ_SUFFIX = '.dlq'
 local MAX_NAME = 255                 -- bytes of a producer id
@@ -251,7 +252,9 @@ local function put(p, queue, producer_id, seq, payload)
     -- A uuid and a name with no NUL: the key is that of one producer of
     -- one incarnation of a principal.
     local key = p.id .. '\0' .. producer_id
-    return with_latch(key, transaction, 'PUT', function()
+    -- Unconfirmed from here until the commit returns: past the bounds,
+    -- RETRY_LATER and nothing written (flow.lua).
+    return flow.bounded('queue', p.id, producer_id, with_latch, key, transaction, 'PUT', function()
         local s = box.space.broker_queue
         local old = s.index.dedup:get({ p.id, producer_id, seq }) --[[@as queue.Row?]]
         if old ~= nil then

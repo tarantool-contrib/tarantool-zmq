@@ -11,12 +11,14 @@ is no replica and no failover. HA is stage 3 (#12).
 Stage 2 (#11), queues with delivery tokens, a visibility timeout and a DLQ: [README-queues.md](README-queues.md).
 Stage 3 (#12), HA on a replicaset with leader election and synchronous
 replication: [README-ha.md](README-ha.md).
+Stage 5 (#14), push delivery with per-consumer credits and "retry later" to producers: [README-flow.md](README-flow.md).
 
 | File | |
 |---|---|
 | `broker.lua` | the broker: a Tarantool 3 role (schema, retention, the ZAP handler) and the fibers that serve its ROUTER sockets |
 | `authz.lua` | principals: their space, the ZAP handler that admits their keys, the checks of their rights |
 | `client.lua` | a client: a DEALER with a CURVE key, retries with the same request |
+| `flow.lua`, `consumer.lua` | stage 5: push delivery and the bounds of producers, and a push consumer ([README-flow.md](README-flow.md)) |
 | `config.yaml` | one instance: the roles `broker`, `queue` and `zmq.role` |
 | `bench.lua` | the bench |
 | `../../test/broker_test.lua` | the tests, run by `tt test` with the rest of the suite |
@@ -210,9 +212,8 @@ a SEEK to `earliest` or later. Messages are deleted some time after they
 expire: up to an interval later, and later still behind a large backlog.
 
 What the broker does not give: replication, failover, fencing of a stale
-leader (stage 3, [README-ha.md](README-ha.md)); push delivery (consumers
-poll FETCH) and flow control
-beyond the ZeroMQ high-water marks (stage 5). A reply to a client that is
+leader (stage 3, [README-ha.md](README-ha.md)). Push delivery and flow
+control are stage 5's ([README-flow.md](README-flow.md)). A reply to a client that is
 gone, or whose queue in the ROUTER is full, is dropped by ZeroMQ; the
 client times out and retries.
 
@@ -383,6 +384,7 @@ The config of the role `broker`:
 | `sockets` | the sockets of `zmq.role` the broker serves, `[broker]` by default |
 | `workers` | fibers per socket, 64 by default |
 | `zap` | `workers` (handshakes checked at once), `timeout` (seconds): of `zmq.auth.zap()` |
+| `flow` | the flow socket and the bounds of push delivery and of producers: [README-flow.md, Config](README-flow.md#config) |
 
 ## Storage
 

@@ -20,6 +20,7 @@ local authz = require('authz')
 -- Stage 3 (README-ha.md): the codes of a failed commit, and whether the
 -- spaces are synchronous (the role `ha` is in the config).
 local ha = require('ha')
+local flow = require('flow')
 
 local MAX_NAME = 255    -- bytes of a topic, a group, a producer id
 local MAX_FETCH = 1000  -- messages of one FETCH
@@ -49,6 +50,7 @@ local MAX_INT = 2 ^ 53  -- integers above are not exact in a Lua number
 ---@field sockets? string[] the sockets of zmq.role the broker serves, {"broker"} by default; none with {} (the bench serves a socket of its own with serve())
 ---@field workers? integer fibers that serve each socket, 64 by default
 ---@field zap? broker.ZapConfig
+---@field flow? flow.Config push delivery and the bounds of producers (flow.lua, stage 5)
 
 ---What is used of fiber.cond() and of a fiber: Tarantool ships no
 ---EmmyLua types of them.
@@ -296,9 +298,12 @@ local function publish(principal, topic, partition, producer_id, first_seq, payl
         end
         return reply
     end
-    return with_latch(producer_key(principal, producer_id), function()
-        return with_latch(partition_key(topic, partition), locked)
-    end)
+    -- Unconfirmed from here, before the latch, until the commit returns:
+    -- past the bounds, RETRY_LATER and nothing written (flow.lua).
+    return flow.bounded('stream', principal, producer_id, with_latch,
+        producer_key(principal, producer_id), function()
+            return with_latch(partition_key(topic, partition), locked)
+        end)
 end
 
 ---@return broker.Reply
@@ -476,6 +481,9 @@ local function check_uint(v)
     end
     return n
 end
+
+-- flow.lua checks its arguments with these too.
+M.check_name, M.check_uint = check_name, check_uint
 
 CHECKS.topic, CHECKS.group, CHECKS.producer_id = check_name, check_name, check_name
 CHECKS.partition, CHECKS.seq, CHECKS.offset = check_uint, check_uint, check_uint
@@ -1031,7 +1039,8 @@ local function check_keys(t, known, path)
     end
 end
 
-local CONFIG_KEYS = { retention = true, context = true, sockets = true, workers = true, zap = true }
+local CONFIG_KEYS = { retention = true, context = true, sockets = true, workers = true, zap = true,
+    flow = true }
 local RETENTION_KEYS = { ttl = true, max_messages = true, interval = true }
 local ZAP_KEYS = { workers = true, timeout = true }
 
@@ -1081,6 +1090,7 @@ function M.validate(cfg)
     check_keys(z, ZAP_KEYS, 'zap.')
     check_positive(z.workers, 'zap.workers', true)
     check_positive(z.timeout, 'zap.timeout', false)
+    flow.validate(cfg.flow)
 end
 
 ---The ZAP handler of the broker: on the context of zmq.role, which the
@@ -1349,6 +1359,7 @@ function M.apply(cfg)
     check_role_cfg(cfg)
     start_zap(cfg)
     start_serving(cfg)
+    flow.apply(cfg.flow)
     local r = cfg.retention or {}
     retention = { ttl = r.ttl, max_messages = r.max_messages, interval = r.interval or 1 }
     if retention_fiber == nil then
@@ -1362,6 +1373,7 @@ end
 ---`roles`, has closed its sockets by then), then retention. The data
 ---stays.
 function M.stop()
+    flow.stop()
     stop_serving()
     stop_zap()
     if retention_fiber ~= nil and retention_fiber:status() ~= 'dead' then
