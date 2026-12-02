@@ -67,6 +67,8 @@ local MAX_INT = 2 ^ 53               -- integers above are not exact in a Lua nu
 ---@field attempt integer
 ---@field origin string
 ---@field payload string
+---@field max_attempts? integer the policy of the queue at the TAKE of the delivery
+---@field acked_retention? number the policy of the queue at the TAKE of the delivery
 
 ---@class queue.Latch
 ---@field cond queue.Cond
@@ -230,12 +232,13 @@ local function put(queue, producer_id, seq, payload)
         end
         local now = fiber.time()
         local t = s:insert({ box.NULL, queue, 'ready', now, box.NULL, 0, now, queue,
-            PRINCIPAL, producer_id, seq, payload })
+            PRINCIPAL, producer_id, seq, payload, box.NULL, box.NULL })
         return { ok = true, msg_id = t.id, duplicate = false }
     end)
 end
 
----Claim the first message of `queue` that is ready (its `at` passed).
+---Claim the first message of `queue` that is ready (its `at` passed), under
+---the policy of the queue now, which the row keeps for this delivery.
 ---@return queue.Reply
 local function take(queue)
     local pol = policy(queue)
@@ -248,22 +251,25 @@ local function take(queue)
         end
         local token, attempt = new_token(), t.attempt + 1
         s:update(t.id, { { '=', 'state', 'taken' }, { '=', 'at', now + pol.visibility_timeout },
-            { '=', 'token', token }, { '=', 'attempt', attempt } })
+            { '=', 'token', token }, { '=', 'attempt', attempt },
+            { '=', 'max_attempts', pol.max_attempts },
+            { '=', 'acked_retention', pol.acked_retention } })
         return { ok = true, msg_id = t.id, token = token, payload = t.payload,
             attempt = attempt }
     end)
 end
 
 ---End the delivery of `t`, in the transaction of the caller: the message
----is ready again `delay` seconds from now, or, after the last attempt its
----policy allows, ready in the DLQ. True if it moved to the DLQ.
+---is ready again `delay` seconds from now, or, after the last attempt the
+---policy of its TAKE allows, ready in the DLQ. True if it moved to the DLQ.
 ---@param t queue.Row
 ---@param now number
 ---@param delay number
 ---@return boolean
 local function release(t, now, delay)
     local s = box.space.broker_queue
-    if t.attempt >= policy(t.queue).max_attempts and not is_dlq(t.queue) then
+    local max_attempts = t.max_attempts or policy(t.queue).max_attempts
+    if t.attempt >= max_attempts and not is_dlq(t.queue) then
         s:update(t.id, { { '=', 'queue', t.queue .. DLQ_SUFFIX }, { '=', 'state', 'ready' },
             { '=', 'at', now }, { '=', 'attempt', 0 } })
         return true
@@ -309,7 +315,7 @@ local function ack(token)
             return stale()
         end
         s:update(t.id, { { '=', 'state', 'acked' },
-            { '=', 'at', now + policy(t.queue).acked_retention } })
+            { '=', 'at', now + (t.acked_retention or policy(t.queue).acked_retention) } })
         return { ok = true, msg_id = t.id, duplicate = false }
     end)
 end
@@ -637,23 +643,32 @@ function M.apply(cfg)
         error('queue: needs a WAL: wal.mode = none would lose every claim and ACK', 0)
     end
     if not box.info.ro then
-        local s = box.schema.space.create('broker_queue', {
-            if_not_exists = true,
-            format = {
-                { name = 'id', type = 'unsigned' },
-                { name = 'queue', type = 'string' },
-                { name = 'state', type = 'string' }, -- ready, taken, acked
-                { name = 'at', type = 'number' },    -- ready from, taken until, acked: kept until
-                { name = 'token', type = 'string', is_nullable = true },
-                { name = 'attempt', type = 'unsigned' },
-                { name = 'created', type = 'number' },
-                { name = 'origin', type = 'string' }, -- the queue of the PUT
-                { name = 'principal', type = 'string' },
-                { name = 'producer_id', type = 'string' },
-                { name = 'seq', type = 'unsigned' },
-                { name = 'payload', type = 'string' },
-            },
-        })
+        local format = {
+            { name = 'id', type = 'unsigned' },
+            { name = 'queue', type = 'string' },
+            { name = 'state', type = 'string' }, -- ready, taken, acked
+            { name = 'at', type = 'number' },    -- ready from, taken until, acked: kept until
+            { name = 'token', type = 'string', is_nullable = true },
+            { name = 'attempt', type = 'unsigned' },
+            { name = 'created', type = 'number' },
+            { name = 'origin', type = 'string' }, -- the queue of the PUT
+            { name = 'principal', type = 'string' },
+            { name = 'producer_id', type = 'string' },
+            { name = 'seq', type = 'unsigned' },
+            { name = 'payload', type = 'string' },
+            -- The policy of the delivery, copied by TAKE, as `at`
+            -- holds its visibility timeout: a change of the policy
+            -- applies from the next TAKE on.
+            { name = 'max_attempts', type = 'unsigned', is_nullable = true },
+            { name = 'acked_retention', type = 'number', is_nullable = true },
+        }
+        local s = box.schema.space.create('broker_queue', { if_not_exists = true,
+            format = format })
+        -- A space made by an earlier version of this file: the fields it
+        -- lacks are nullable, at the end, so the format can grow.
+        if #s:format() < #format then
+            s:format(format)
+        end
         s:create_index('primary', { parts = { 'id' }, sequence = true, if_not_exists = true })
         s:create_index('take', { parts = { 'queue', 'state', 'at', 'id' }, if_not_exists = true })
         s:create_index('due', { parts = { 'state', 'at', 'id' }, if_not_exists = true })

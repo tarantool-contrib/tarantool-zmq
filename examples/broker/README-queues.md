@@ -87,8 +87,13 @@ roles_cfg:
 
 Every value must be a finite positive number (`max_attempts` an integer);
 the role checks the whole config before it changes any policy, so a config
-with one wrong value leaves the policies in force as they were. A policy
-change applies to the deliveries that start after it. The role refuses
+with one wrong value leaves the policies in force as they were. TAKE
+copies the policy of the queue into the row: the deadline (from
+`visibility_timeout`), `max_attempts` and `acked_retention` of a delivery
+are those of the moment it was taken, so a policy change applies to the
+deliveries that start after it, and a delivery out at the time ends, is
+moved to the DLQ or is kept after its ACK by the policy it was taken
+under. The role refuses
 `wal.mode: none` and, as `broker`, needs `database.use_mvcc_engine`.
 
 ## Guarantees
@@ -150,7 +155,8 @@ deadlines do not move with the clock: a jump of the wall clock forward ends
 deliveries early, a jump back postpones their end.
 
 **The DLQ.** The NACK or the expiry of a message's delivery number
-`max_attempts` (by the policy of its queue) moves it to the queue
+`max_attempts` (by the policy of its queue when that delivery was taken)
+moves it to the queue
 `<queue>.dlq`, ready at once, with its `msg_id` and payload; `attempt` counts
 the deliveries from the DLQ, from 1 again; a NACK's delay does not apply then. A DLQ is a queue
 like the others, taken from and acknowledged the same way, but nothing

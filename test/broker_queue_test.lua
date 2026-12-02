@@ -562,6 +562,34 @@ g.test_put_reply_lost = function(cg)
     t.assert_covers(err, { code = 'SEQ_CONFLICT', seq = 7 })
 end
 
+-- A delivery keeps the policy of its TAKE: a change of the policy while it
+-- is out applies from the next TAKE on, to max_attempts and
+-- acked_retention as to visibility_timeout.
+g.test_policy_snapshot = function(cg)
+    local q, p = unique('q'), unique('p')
+    set_policies(cg, { [q] = { max_attempts = 5, acked_retention = 60 } })
+    local c = new_client(cg)
+    local id1 = assert(c:put(q, p, 1, 'a'))
+    local id2 = assert(c:put(q, p, 2, 'b'))
+    local m1 = assert(c:take(q))
+    local m2 = assert(c:take(q))
+    t.assert_equals({ m1.msg_id, m2.msg_id }, { id1, id2 })
+    set_policies(cg, { [q] = { max_attempts = 1, acked_retention = 0.1 } })
+    -- Attempt 1 of 5, as when it was taken: not to the DLQ.
+    t.assert_equals({ c:nack(m1.token) }, { true, false })
+    -- Kept 60 s, as when it was taken.
+    t.assert_equals({ c:ack(m2.token) }, { true, false })
+    local r = row(cg, id2)
+    t.assert_equals(r.state, 'acked')
+    t.assert_gt(r.at, r.now + 30)
+    fiber.sleep(0.3)
+    t.assert_equals(row(cg, id2).state, 'acked')
+    -- Taken again: the new policy, attempt 2 of 1.
+    local again = assert(c:take(q))
+    t.assert_covers(again, { msg_id = id1, attempt = 2 })
+    t.assert_equals({ c:nack(again.token) }, { true, true })
+end
+
 -- Acknowledged messages are kept for acked_retention: until then a retry
 -- of the PUT or of the ACK finds them; after it, they are gone.
 g.test_acked_retention = function(cg)
