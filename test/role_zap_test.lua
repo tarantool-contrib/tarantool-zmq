@@ -812,3 +812,31 @@ g.test_saved_port_survives_bind_errors = function(cg)
     end)
     t.assert_equals(admitted(cg, cg.cluster.i1, port, cg.second), 'second')
 end
+
+g.test_repeated_failed_removal_keeps_the_handler = function(cg)
+    local port = cg.ports.sec
+    reload_ok(cg, make_config({ i1 = sec_cfg(cg, port, ZAP_FIRST) }))
+    -- zap removed, sec kept, and a protected socket added that cannot
+    -- open: the same reload twice.
+    local bad = sec_cfg(cg, port)
+    bad.sockets.bad = { type = 'pull', bind = 'nosuch://fail', options = {
+        curve_server = true, curve_secretkey = cg.server[2] } }
+    for _ = 1, 2 do
+        local errs = reload(cg, make_config({ i1 = bad }))
+        t.assert_str_contains(errs.i1 or '', 'sockets.bad: bind nosuch://fail')
+        t.assert_equals(admitted(cg, cg.cluster.i1, port, cg.other, 1), nil)
+        -- The handler is bound still: no other one binds.
+        t.assert_equals(cg.cluster.i1:exec(function()
+            local auth = require('zmq.auth')
+            local ok, z = pcall(auth.zap, function() return false end,
+                { context = require('zmq.role').context() })
+            if ok then
+                z:stop()
+            end
+            return ok
+        end), false)
+    end
+    -- The correction removes it: sec admits any key from then on.
+    reload_ok(cg, make_config({ i1 = sec_cfg(cg, port) }))
+    t.assert_equals(admitted(cg, cg.cluster.i1, port, cg.other), '')
+end

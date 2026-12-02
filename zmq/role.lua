@@ -168,6 +168,7 @@ local ZAP_OPTION_KEYS = { workers = true, timeout = true, queue = true, domain =
 ---@field server_key? table what the server runs
 ---@field status 'open'|'closed'|'failed'
 ---@field error? string why it failed
+---@field failed_apply? boolean an apply failed it (not a retry, nor a change of the mode)
 ---@field counters zmq.ServeCounters
 ---@field reported zmq.ServeCounters what the metrics have of the counters
 
@@ -1464,7 +1465,7 @@ end
 local function adopt(e, opened)
     e.sock, e.bound, e.monitor, e.peers = opened.sock, opened.bound,
         opened.monitor, opened.peers
-    e.status, e.error = 'open', nil
+    e.status, e.error, e.failed_apply = 'open', nil, nil
 end
 
 ---Close the socket: its server first (waiting for busy handlers), then the
@@ -1555,7 +1556,7 @@ local function open_entry(e, rebind, pin)
     return true
 end
 
-local schedule_retry, ensure_zap
+local schedule_retry, ensure_zap, retire_zap
 
 ---Record that the socket failed to open. Outside apply (`runtime`), also
 ---raise an alert and retry it later.
@@ -1564,6 +1565,9 @@ local schedule_retry, ensure_zap
 ---@param runtime boolean
 local function set_failed(e, err, runtime)
     e.status, e.error = 'failed', err
+    if runtime then
+        e.failed_apply = nil
+    end
     log.error('zmq.role: sockets.%s: %s', e.name, err)
     if runtime then
         set_alert(e, ('zmq.role: sockets.%s: %s; retrying'):format(e.name, err))
@@ -1667,6 +1671,9 @@ local function retry_failed()
             end
         end
     end
+    -- A handler that a reload removed, kept for a protected socket that
+    -- was not as the config wants it.
+    retire_zap(false)
     return failing
 end
 
@@ -2096,6 +2103,42 @@ ensure_zap = function(runtime)
     return nil, err
 end
 
+---Whether every protected socket of the role (protected in what is in
+---effect or in what the config wants) is as the config wants it: open with
+---what it wants while its `when` holds (no failure, no difference), closed
+---while it does not.
+---@return boolean
+local function protected_settled()
+    for _, e in pairs(state.sockets) do
+        local want = e.want or e.spec
+        if protected(want) or protected(e.spec) then
+            if wanted(want) then
+                if e.sock == nil or e.error ~= nil or not same(e.spec, want) then
+                    return false
+                end
+            elseif e.sock ~= nil then
+                return false
+            end
+        end
+    end
+    return true
+end
+
+---Stop the ZAP handler that the config no longer has, once every protected
+---socket is as the config wants it: until then it stays, with its function,
+---for what is in effect.
+---@param apply boolean
+retire_zap = function(apply)
+    if state.zap_spec ~= nil or state.zap == nil then
+        return
+    end
+    if protected_settled() then
+        stop_zap()
+    elseif apply then
+        log.warn('zmq.role: zap: kept: a protected socket is not as the config says')
+    end
+end
+
 ---Reopen the socket with `spec`: the new one first, unless their binds
 ---overlap or an address changes direction (crosses()); then the old one is
 ---closed first and reopened if the new one fails.
@@ -2344,7 +2387,8 @@ local function apply_entry(name, spec, ctx_changed)
             e.error = nil
         end
         if e.sock == nil and wanted(spec) then
-            if e.status ~= 'failed' then
+            if e.status ~= 'failed' or e.failed_apply then
+                -- An apply failed it: this one reports it again.
                 return ensure(e, false)
             elseif state.retry_fiber == nil then
                 -- Unchanged, it failed to open outside a change of the
@@ -2441,9 +2485,6 @@ local function apply_desired(d)
     if not zok then
         errors[1] = 'context.zap: ' .. zerr
     end
-    -- A protected socket whose change failed: it has what it had, with the
-    -- handler it had.
-    local protected_failed = false ---@type boolean
     for _, name in ipairs(open_order(d.sockets, d.sockets)) do
         local spec = d.sockets[name]
         if spec.options.curve_server == true and d.context.zap == nil then
@@ -2458,8 +2499,8 @@ local function apply_desired(d)
         if not ok then
             errors[#errors + 1] = ('sockets.%s: %s'):format(name, err)
             local e = state.sockets[name]
-            if protected(spec) or (e ~= nil and protected(e.spec)) then
-                protected_failed = true
+            if e ~= nil and e.sock == nil then
+                e.failed_apply = true
             end
         end
     end
@@ -2483,14 +2524,7 @@ local function apply_desired(d)
         end
     end
     if state.zap_spec == nil then
-        -- Removed: only once every protected socket has what the config
-        -- says. Else the handler stays for what is in effect, until a
-        -- reload that succeeds removes it.
-        if state.zap ~= nil and protected_failed then
-            log.warn('zmq.role: zap: kept: a protected socket failed to change')
-        else
-            stop_zap()
-        end
+        retire_zap(true)
         state.zap_error = nil
     end
     if #errors > 0 then

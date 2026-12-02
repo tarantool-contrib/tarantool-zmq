@@ -869,8 +869,9 @@ A reload that fails for some sockets goes on with the others and raises one
 error naming them (the config status is then `check_errors`); each socket
 keeps what is in effect: the old socket, its old endpoints, when the change
 failed. The next reload starts from that. A socket whose config did not
-change is not reopened, and if it is closed after a failure, apply does not
-report it again: it is retried (below).
+change is not reopened. If it is closed after a failure of an apply, the
+next apply tries it again and reports it again; if it is closed after a
+failure outside apply, apply does not report it: it is retried (below).
 
 **`when` and `on_change`.** The role follows the mode on each `on_event` of
 the role (`box.status`, and after every apply): on a change it closes the
@@ -980,11 +981,13 @@ order:
   protected socket is open;
 * stop: when the role is removed or the instance stops, the handler stops
   only after every socket is unbound and closed; when a reload removes
-  `zap`, after the other changes of that reload, and only if every
-  protected socket changed as the config says (protected sockets that stay
-  then admit every client: CURVE without ZAP, below). If the change of a
-  protected socket fails, that socket keeps what it had and the handler
-  stays, with its function, until a reload that succeeds removes it;
+  `zap`, after the other changes of that reload, and only once every
+  protected socket (in what it has or in the config) is as the config wants
+  it: open, not failed, with no difference, while its `when` holds
+  (protected sockets that stay then admit every client: CURVE without ZAP,
+  below). Until then the handler stays, with its function, for what is in
+  effect, also across reloads that repeat the failure; a reload or a retry
+  after which every protected socket is as the config wants it removes it;
 * `when`: on `ro -> rw`, the `when: rw` sockets open only once the
   handler runs;
 * a change of the context (but `linger`, `zap`, `zap_options`) closes
