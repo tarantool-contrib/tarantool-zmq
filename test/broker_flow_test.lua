@@ -939,6 +939,64 @@ g.test_consumer_end_identity = function(cg)
     flow:close()
 end
 
+-- An END of the session before that is read while the SUBSCRIBE of the
+-- new session waits for its reply is dropped: the consumer's subscription
+-- is still the old session's then, but the END is not of the inbox's
+-- session. Once the reply comes, the new subscription delivers.
+g.test_consumer_old_end_during_resubscribe = function(cg)
+    local msgpack = require('msgpack')
+    local hold_reply = false
+    local endpoint, requests = scripted_broker(cg, function(_, request)
+        if request[2] == 'SUBSCRIBE' then
+            return { { ok = true, sub = 1, cursor = 0, duplicate = false,
+                delay = hold_reply and 1 or nil } }
+        end
+        return {}
+    end)
+    local router = assert(cg.ctx:socket('router', { bind = 'tcp://127.0.0.1:*', linger = 0 }))
+    local flow = zmq.credit.router(router)
+    local c = assert(client.new({ connect = endpoint, context = cg.ctx, timeout = 3 }))
+    table.insert(cg.clients, c)
+    local cons = assert(consumer.new({ client = c, connect = router.opts.last_endpoint,
+        context = cg.ctx, window = 10 }))
+    table.insert(cg.consumers, cons)
+    assert(cons:subscribe('g', 't', 0))
+    local first = assert(cons:status().epoch)
+    -- A real END of the first session, buffered: not read yet.
+    local peer = assert(flow:sessions()[1]).peer
+    assert(flow:send(peer, msgpack.encode({ sub = 1, ended = true,
+        code = 'FORBIDDEN', epoch = first }), 1))
+    fiber.sleep(0.2)
+    -- A new session, acknowledged, whose SUBSCRIBE reply is held.
+    hold_reply = true
+    flow:close()
+    flow = zmq.credit.router(router)
+    t.helpers.retrying({ timeout = 5 }, function() t.assert_equals(#requests, 2) end)
+    local second = assert(assert(requests[2])[6])
+    t.assert_not_equals(second, first)
+    t.assert_equals(cons:status().epoch, first, 'the reply came too soon')
+    local m, err = cons:recv(0.3)
+    t.assert_equals(m, nil)
+    t.assert_covers(err, { code = 'TIMEOUT' })
+    -- The reply comes: the new subscription delivers.
+    t.helpers.retrying({ timeout = 5 }, function()
+        t.assert_equals(cons:status().epoch, second)
+    end)
+    for _, s in ipairs(flow:sessions()) do
+        if s.epoch == second then
+            peer = s.peer
+        end
+    end
+    assert(flow:send(peer, msgpack.encode({ sub = 1, topic = 't', partition = 0,
+        offset = 0, payload = 'b' }), 1))
+    m, err = cons:recv(2)
+    t.assert_equals(err, nil)
+    t.assert_covers(m, { payload = 'b', sub = 1 })
+    cons:done(m --[[@as broker.Pushed]])
+    t.assert_equals(cons:status().ended, nil)
+    flow:close()
+end
+
 -- The fibers survive a reopen of the flow socket: the consumer's session
 -- ends with the old socket, and it subscribes again on its new one.
 g.test_socket_reopen = function(cg)

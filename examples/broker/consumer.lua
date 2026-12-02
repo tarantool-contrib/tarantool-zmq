@@ -88,39 +88,51 @@ Consumer.__index = Consumer
 local M = {}
 
 ---Subscribe the current session if it is not yet: once the broker has
----acknowledged it, as its credits are usable from then on.
+---acknowledged it, as its credits are usable from then on. A reply that
+---comes when the session it was asked for is no longer the inbox's is of
+---no use: it is dropped, and the session that is current is subscribed.
 ---@param self broker.Consumer
 local function resubscribe(self)
-    local src = self.source
-    local st = self.inbox:status()
-    if src == nil or self.ended ~= nil or not st.acked or st.epoch == nil or
-        st.epoch == self.epoch then
-        return
-    end
-    local epoch = st.epoch
-    local args = { unpack(src.args) }
-    args[#args + 1] = epoch
-    local reply, err = self.client:request(src.op, unpack(args))
-    if self.source ~= src then
-        return -- closed meanwhile
-    end
-    local result
-    if reply ~= nil then
-        self.epoch, self.sub = epoch, reply.sub
-        result = { reply }
-        -- An END of this subscription that came before this reply.
-        local early = self.early
-        self.early = nil
-        if early ~= nil and early.epoch == epoch and early.ends[reply.sub] ~= nil then
-            self.ended = early.ends[reply.sub]
+    while true do
+        local src = self.source
+        local st = self.inbox:status()
+        if src == nil or self.ended ~= nil or not st.acked or st.epoch == nil or
+            st.epoch == self.epoch then
+            return
         end
-    elseif not TRANSIENT[err.code] then
-        self.ended = err
-        result = { nil, err }
-    end
-    if result ~= nil and self.first ~= nil then
-        self.first:put(result, 0)
-        self.first = nil
+        local epoch = st.epoch
+        local args = { unpack(src.args) }
+        args[#args + 1] = epoch
+        local reply, err = self.client:request(src.op, unpack(args))
+        if self.source ~= src then
+            return -- closed meanwhile
+        end
+        if self.inbox:status().epoch == epoch then
+            local result
+            if reply ~= nil then
+                self.epoch, self.sub = epoch, reply.sub
+                result = { reply }
+                -- An END of this subscription that came before this reply.
+                local early = self.early
+                self.early = nil
+                if early ~= nil and early.epoch == epoch and early.ends[reply.sub] ~= nil then
+                    self.ended = early.ends[reply.sub]
+                end
+            elseif not TRANSIENT[err.code] then
+                self.ended = err
+                result = { nil, err }
+            end
+            if result ~= nil and self.first ~= nil then
+                self.first:put(result, 0)
+                self.first = nil
+            end
+            return
+        end
+        -- The session changed while the request waited.
+        local early = self.early
+        if early ~= nil and early.epoch ~= self.inbox:status().epoch then
+            self.early = nil
+        end
     end
 end
 
@@ -218,31 +230,34 @@ function Consumer:consume(queue, timeout)
 end
 
 ---Whether `value`, an END, ends the subscription: only if it is of the
----current session (its epoch) and of the subscription of that session (its
----id). An END of the current session whose subscription's reply has not
----come yet is kept, and applied when that reply comes; any other is of a
----session before (a buffered frame, or a broker that restarted and numbers
----its subscriptions from 1 again), and is dropped.
+---inbox's current session (its epoch) and of the subscription of that
+---session (its id). Any END of another session is of a session before (a
+---buffered frame, or a broker that restarted and numbers its
+---subscriptions from 1 again), and is dropped, even while the reply of
+---the current session's SUBSCRIBE has not come and `self.epoch` is still
+---the old one. An END of the current session whose subscription's reply
+---has not come yet is kept, and applied when that reply comes.
 ---@param self broker.Consumer
 ---@param value table
 ---@return boolean
 local function take_end(self, value)
     local epoch, sub = value.epoch, value.sub
-    if type(epoch) ~= 'string' or sub == nil then
+    if type(epoch) ~= 'string' or sub == nil or epoch ~= self.inbox:status().epoch then
         return false
     end
-    if epoch == self.epoch and sub == self.sub then
-        self.ended = value
-        return true
-    end
-    if epoch ~= self.epoch and epoch == self.inbox:status().epoch then
-        local early = self.early
-        if early == nil or early.epoch ~= epoch then
-            early = { epoch = epoch, ends = {} }
-            self.early = early
+    if epoch == self.epoch then
+        if sub == self.sub then
+            self.ended = value
+            return true
         end
-        early.ends[sub] = value
+        return false
     end
+    local early = self.early
+    if early == nil or early.epoch ~= epoch then
+        early = { epoch = epoch, ends = {} }
+        self.early = early
+    end
+    early.ends[sub] = value
     return false
 end
 
