@@ -729,8 +729,8 @@ g.test_ipc_reopen_keeps_the_path = function(cg)
     local dir, before = unpack(cg.cluster.p:exec(function()
         return { require('fio').cwd(), tostring(require('zmq.role').socket('jobs')) }
     end))
-    -- A reopen on the same ipc path: the new socket binds before the old
-    -- one closes, and the path stays the new one's.
+    -- A reopen on the same ipc path: the old socket closes, then the new
+    -- one binds the path.
     reload_ok(cg, make_config(cg, jobs({ rcvhwm = 10 })))
     t.assert_not_equals(cg.cluster.p:exec(function()
         return tostring(require('zmq.role').socket('jobs'))
@@ -752,16 +752,15 @@ g.test_ipc_failed_reopen_keeps_the_old_listener = function(cg)
             options = options } } } }
     end
     reload_ok(cg, make_config(cg, jobs({ rcvhwm = 100 }, { ipc })))
-    local dir, before = unpack(cg.cluster.p:exec(function()
-        return { require('fio').cwd(), tostring(require('zmq.role').socket('jobs')) }
-    end))
+    local dir = cg.cluster.p:exec(function() return require('fio').cwd() end)
     -- The new socket binds the ipc path, then fails on the tcp port: the
-    -- old one keeps the path.
+    -- old one opens again, on the path.
     local errs = reload(cg, make_config(cg, jobs({ rcvhwm = 10 }, { ipc, tcp(cg.ports.busy) })))
     t.assert_str_contains(errs.p or '', 'sockets.jobs: bind ' .. tcp(cg.ports.busy))
     t.assert_equals(cg.cluster.p:exec(function()
-        return tostring(require('zmq.role').socket('jobs'))
-    end), before)
+        local s = assert(require('zmq.role').socket('jobs'))
+        return s.opts.rcvhwm
+    end), 100)
     local push = assert(cg.ctx:socket('push',
         { connect = 'ipc://' .. dir .. '/role-test-rollback.ipc' }))
     assert(push:send('job'))
@@ -1115,10 +1114,92 @@ g.test_promotion_rechecks_the_mode_after_the_hooks = function(cg)
     t.assert_equals(res, { false, true, { 'ro->rw', 'rw->ro' } })
 end
 
--- What zmq.role builds on for ipc endpoints, in the libzmq of the module
--- (4.3.5): a path a listener has can be bound again, by another socket or
--- by the same one, and the close of the old listener leaves the file of the
--- new one. tcp ports and inproc names cannot be bound twice.
+g.test_ipc_failed_reopens_leak_nothing = function(cg)
+    t.skip_if(not zmq.has('ipc'), 'no ipc')
+    local ipc = 'ipc://role-test-fds.ipc'
+    local function jobs(options, binds)
+        return { p = { sockets = { jobs = { type = 'pull', bind = binds,
+            options = options } } } }
+    end
+    local function fds()
+        return cg.cluster.p:exec(function()
+            return #(require('fio').listdir('/proc/self/fd') or {})
+        end)
+    end
+    reload_ok(cg, make_config(cg, jobs({ rcvhwm = 100 }, { ipc })))
+    local base = fds()
+    t.skip_if(base == 0, 'no /proc/self/fd')
+    for _ = 1, 20 do
+        local errs = reload(cg, make_config(cg, jobs({ rcvhwm = 10 },
+            { ipc, 'nosuch://fail' })))
+        t.assert_str_contains(errs.p or '', 'sockets.jobs: bind nosuch://fail')
+    end
+    t.assert_equals(cg.cluster.p:exec(function()
+        return require('zmq.role').status().jobs.state
+    end), 'open')
+    t.helpers.retrying({ timeout = 5 }, function()
+        t.assert_le(fds(), base + 2)
+    end)
+end
+
+g.test_ipc_path_spelled_another_way = function(cg)
+    t.skip_if(not zmq.has('ipc'), 'no ipc')
+    local function jobs(options, binds)
+        return { p = { sockets = { jobs = { type = 'pull', bind = binds,
+            options = options } } } }
+    end
+    reload_ok(cg, make_config(cg, jobs({ rcvhwm = 100 }, { 'ipc://role-test-alias.ipc' })))
+    local dir = cg.cluster.p:exec(function() return require('fio').cwd() end)
+    -- The same file by another name: the old socket stays reachable.
+    local errs = reload(cg, make_config(cg, jobs({ rcvhwm = 10 },
+        { 'ipc://./role-test-alias.ipc', 'nosuch://fail' })))
+    t.assert_str_contains(errs.p or '', 'sockets.jobs: bind nosuch://fail')
+    local push = assert(cg.ctx:socket('push',
+        { connect = 'ipc://' .. dir .. '/role-test-alias.ipc' }))
+    assert(push:send('job'))
+    t.assert_equals(cg.cluster.p:exec(function()
+        local role = require('zmq.role')
+        return { role.status().jobs.state, assert(role.socket('jobs')):recv(5) }
+    end), { 'open', 'job' })
+    -- A directory that does not exist: validate refuses the path.
+    errs = reload(cg, make_config(cg, jobs(nil, { 'ipc://no-such-dir/x.ipc' })))
+    t.assert_str_contains(errs.p or '', 'sockets.jobs.bind: ipc://no-such-dir/x.ipc')
+end
+
+g.test_ipc_failed_restore_is_reported = function(cg)
+    t.skip_if(not zmq.has('ipc'), 'no ipc')
+    local function jobs(options, binds)
+        return { p = { sockets = { jobs = { type = 'pull', bind = binds,
+            options = options } } } }
+    end
+    local old = jobs({ rcvhwm = 100 }, { 'ipc://role-test-restore.ipc' })
+    reload_ok(cg, make_config(cg, old))
+    -- No socket can be made: neither the new one nor the old one again.
+    cg.cluster.p:exec(function()
+        rawset(assert(require('zmq.role').context()), 'socket', function()
+            return nil, { message = 'test failure' }
+        end)
+    end)
+    local errs = reload(cg, make_config(cg, jobs({ rcvhwm = 10 },
+        { 'ipc://role-test-restore.ipc' })))
+    t.assert_str_contains(errs.p or '', 'the old socket failed to open again: test failure')
+    t.assert_equals(cg.cluster.p:exec(function()
+        local role = require('zmq.role')
+        rawset(assert(role.context()), 'socket', nil)
+        local healthy = role.health_check()
+        return { role.status().jobs.state, healthy }
+    end), { 'failed', false })
+    reload_ok(cg, make_config(cg, old))
+    t.assert_equals(cg.cluster.p:exec(function()
+        return require('zmq.role').status().jobs.state
+    end), 'open')
+end
+
+-- What libzmq of the module (4.3.5) does with endpoints bound twice: a
+-- path a listener has can be bound again, by another socket or by the same
+-- one, and the close of the old listener leaves the file of the new one.
+-- tcp ports and inproc names cannot be bound twice. zmq.role closes the old
+-- listener first in all three cases: the old one could not get a path back.
 local gi = t.group('role_ipc')
 
 gi.before_each(function(cg)

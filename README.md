@@ -549,20 +549,23 @@ difference:
 | a socket removed | stops its server, closes it |
 
 A reopen opens the new socket before it closes the old one, unless their
-binds overlap: the same tcp port or inproc name, which libzmq binds only
-once. Then the old one is closed first (and its port waited for, up to
-1 s: libzmq frees it in its I/O thread, after the close returns), and
-opened again if the new one fails. A new bind that overlaps an old one of
-the same socket is done the same way. An ipc path is no overlap: libzmq
-4.3.5 binds a path that another listener has (it replaces the file, and new
-clients reach the new listener), and the close of the old listener leaves
-the file, so a reopen on ipc has no gap. If the new socket fails after it
-took an ipc path, the old one binds the path again. Overlaps are found
-between the endpoints as bound (`tcp://127.0.0.1:*` has a port), and a new
-bind that is what an old one bound (its port pinned in the config) keeps
-that listener. An unbind or disconnect that libzmq refuses keeps the
-endpoint and fails the reload for the socket. Unbinding an endpoint drops the
-connections accepted through it.
+binds overlap: the same tcp port, inproc name or ipc file. Then the old one
+is closed first (and its port waited for, up to 1 s: libzmq frees it in its
+I/O thread, after the close returns), and opened again if the new one fails;
+if that fails too, the socket is failed and the error of the reload says
+so. A new bind that overlaps an old one of the same socket is done the same
+way. So a reopen on the same ipc path has a short gap, as on tcp: libzmq
+4.3.5 would bind the path again (it replaces the file), but the old
+listener could not get it back if the new socket failed. ipc paths are
+compared as files: a relative path against the working directory of the
+instance, in the real path of its directory (`ipc://sock` and
+`ipc://./sock` are one file); an abstract address (`ipc://@name`) by its
+name. validate refuses an ipc bind whose directory does not exist. Overlaps
+are found between the endpoints as bound (`tcp://127.0.0.1:*` has a port),
+and a new bind that is what an old one bound (its port pinned in the
+config) keeps that listener. An unbind or disconnect that libzmq refuses
+keeps the endpoint and fails the reload for the socket. Unbinding an
+endpoint drops the connections accepted through it.
 
 A reload that fails for some sockets goes on with the others and raises one
 error naming them (the config status is then `check_errors`); each socket

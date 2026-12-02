@@ -33,24 +33,27 @@
 --   context (but linger)                  every socket is reopened
 --
 -- A reopen opens the new socket before it closes the old one, unless their
--- binds overlap (the same tcp port or inproc name, which libzmq refuses to
--- bind twice): then the old one is closed first, and reopened if the new
--- one fails. An ipc path is no overlap: libzmq 4.3.5 binds a path that
--- another listener has (it replaces the file), and the close of the old
--- listener leaves the file of the new one (test/role_test.lua). If the new
--- socket fails after it took an ipc path, the old one binds it again.
+-- binds overlap (the same tcp port, inproc name or ipc path): then the old
+-- one is closed first, and reopened if the new one fails. libzmq refuses to
+-- bind a tcp port or an inproc name twice; it binds an ipc path again (it
+-- replaces the file), but the old listener could not be given the path
+-- back if the new socket failed, so ipc has the gap too. Paths are
+-- compared as files: a relative one against the cwd, in the real path of
+-- its directory; an abstract one ('@name') by its name.
 --
 -- `when: rw | ro` follows box.info.ro, re-read on every on_event of the
 -- role. On a change of the mode the role closes the sockets whose `when`
 -- no longer holds, calls the on_change hooks (old, new), then opens the
 -- sockets whose `when` now holds, unless the mode changed while the hooks
--- ran: then it follows that change instead. Listening on rw only is not fencing: the
--- node is already read-only when the role learns it.
+-- ran: then it follows that change instead. Listening on rw only is not
+-- fencing: the node is already read-only when the role learns it.
 --
 -- apply, on_event, stop and the functions of the module that change the
 -- state run under one latch: Tarantool calls on_event in the middle of an
 -- apply that yields.
+local ffi = require('ffi')
 local fiber = require('fiber')
+local fio = require('fio')
 local clock = require('clock')
 local errno = require('errno')
 local log = require('log')
@@ -373,9 +376,41 @@ local function split_host_port(address)
     return address:match('^(.*):([^:%]]+)$')
 end
 
----Whether binding `a` fails while `b` is bound: the same tcp port or the
----same inproc name (EADDRINUSE). Not an ipc path: libzmq binds it again
----(test/role_test.lua, group role_ipc). Other transports: the same endpoint.
+pcall(ffi.cdef, 'char *realpath(const char *path, char *resolved_path);')
+pcall(ffi.cdef, 'void free(void *ptr);')
+---@class zmq.role.Libc
+---@field realpath fun(path: string, resolved: nil): any
+---@field free fun(p: any)
+local libc = (ffi --[[@as table]]).C --[[@as zmq.role.Libc]]
+
+---The file of an ipc address, to compare: '@name' (abstract) as it is,
+---a path as the real path of its directory and its name; nil for '*' (a
+---new path each time).
+---@param address string
+---@return string|false|nil key false when the directory cannot be resolved
+---@return string? err
+local function ipc_file(address)
+    if address:sub(1, 1) == '*' then
+        return nil
+    end
+    if address:sub(1, 1) == '@' then
+        return address
+    end
+    local path = fio.abspath(address)
+    local dir, base = fio.dirname(path), fio.basename(path)
+    local real = libc.realpath(dir, nil)
+    if real == nil then
+        return false, errno.strerror(ffi.errno())
+    end
+    local res = ffi.string(real)
+    libc.free(real)
+    return fio.pathjoin(res, base)
+end
+
+---Whether binding `a` fails while `b` is bound, or takes what `b` has: the
+---same tcp port, inproc name (EADDRINUSE) or ipc file (libzmq binds it
+---again: test/role_test.lua, group role_ipc; a file that cannot be found
+---counts as the same). Other transports: the same endpoint.
 ---@param a string
 ---@param b string
 ---@return boolean
@@ -391,7 +426,12 @@ local function overlaps(a, b)
         return pa ~= nil and pa ~= '*' and pa == pb
     end
     if ta == 'ipc' then
-        return false
+        local fa = ipc_file(aa --[[@as string]])
+        local fb = ipc_file(ab --[[@as string]])
+        if fa == nil or fb == nil then
+            return false
+        end
+        return fa == false or fb == false or fa == fb
     end
     return aa == ab
 end
@@ -648,6 +688,15 @@ local function socket_spec(name, value, context)
     }
     if #spec.bind == 0 and #spec.connect == 0 then
         cfg_error(path, 'expected bind or connect')
+    end
+    for _, ep in ipairs(spec.bind) do
+        local t, address = split_endpoint(ep)
+        if t == 'ipc' then
+            local file, err = ipc_file(address --[[@as string]])
+            if file == false then
+                cfg_error(path .. '.bind', '%s: its directory: %s', ep, err)
+            end
+        end
     end
     if value.subscribe ~= nil then
         if stype ~= 'sub' then
@@ -1206,14 +1255,12 @@ local function bind_endpoint(sock, ep, rebind)
     return ok, err
 end
 
----Open a socket of `spec`: bound, connected, watched; no server yet. On a
----failure, also what it bound before it failed (closed now).
+---Open a socket of `spec`: bound, connected, watched; no server yet.
 ---@param name string
 ---@param spec zmq.role.SocketSpec
 ---@param rebind? boolean its binds may have been closed just before
 ---@return {sock: zmq.Socket, bound: table<string, string>, monitor: zmq.Monitor?, peers: table}|nil
 ---@return string? err
----@return table<string, string>? bound
 local function open_socket(name, spec, rebind)
     local ctx = state.ctx --[[@as zmq.Context]]
     local ok, sock, err = pcall(ctx.socket, ctx, spec.type, socket_opts(spec))
@@ -1233,7 +1280,7 @@ local function open_socket(name, spec, rebind)
             res.monitor:close()
         end
         sock:close(0)
-        return nil, ('%s %s: %s'):format(what, ep, message_of(e)), res.bound
+        return nil, ('%s %s: %s'):format(what, ep, message_of(e))
     end
     for _, ep in ipairs(spec.bind) do
         local bound, berr = bind_endpoint(sock, ep, rebind)
@@ -1650,27 +1697,6 @@ local function needs_reopen(old, new)
         not same(old.options, new.options)
 end
 
----Bind again the ipc paths of the open socket that a new socket, failed
----and closed now, took from it: binding a path replaces its file, and the
----file of the closed one has no listener.
----@param e zmq.role.Entry
----@param taken table<string, string> what the new socket bound
-local function restore_ipc(e, taken)
-    local paths = {} ---@type table<string, true>
-    for _, ep in pairs(taken) do
-        paths[ep] = true
-    end
-    for ep, last in pairs(e.bound) do
-        if split_endpoint(ep) == 'ipc' and paths[last] then
-            local ok, err = (e.sock --[[@as zmq.Socket]]):bind(ep)
-            if not ok then
-                log.warn('zmq.role: sockets.%s: bind %s again: %s', e.name, ep,
-                    message_of(err))
-            end
-        end
-    end
-end
-
 ---Reopen the socket with `spec`: the new one first, unless their binds
 ---overlap; then the old one is closed first and reopened if the new one
 ---fails.
@@ -1688,9 +1714,8 @@ local function reopen(e, spec)
         end
     end
     if not overlap then
-        local opened, err, taken = open_socket(e.name, spec)
+        local opened, err = open_socket(e.name, spec)
         if opened == nil then
-            restore_ipc(e, taken or {})
             return nil, err
         end
         close_socket(e)
@@ -1711,9 +1736,11 @@ local function reopen(e, spec)
         return true
     end
     e.spec = old
-    if open_entry(e, true) then
+    local rok, rerr = open_entry(e, true)
+    if rok then
         return nil, err
     end
+    err = ('%s; the old socket failed to open again: %s'):format(err, rerr)
     e.spec = spec
     e.status, e.error = 'failed', err
     return nil, err
