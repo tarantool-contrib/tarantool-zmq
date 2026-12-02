@@ -1030,6 +1030,41 @@ g.test_failed_unbind_and_disconnect_are_kept = function(cg)
     t.assert_not(listens(cg.ports.b))
 end
 
+g.test_alerts_of_names_alike = function(cg)
+    local busy = assert(cg.ctx:socket('pull', { bind = tcp(cg.ports.busy) }))
+    local busy2 = assert(cg.ctx:socket('pull', { bind = tcp(cg.ports.busy2) }))
+    local roles_cfg = { i2 = { sockets = {
+        ['a:b'] = { type = 'pub', bind = tcp(cg.ports.busy), when = 'rw' },
+        ['a.b'] = { type = 'pub', bind = tcp(cg.ports.busy2), when = 'rw' },
+    } } }
+    local function role_alerts()
+        return cg.cluster.i2:exec(function()
+            local res = {}
+            for _, a in ipairs(require('config'):info().alerts) do
+                if a.message:startswith('zmq.role: sockets.') then
+                    res[#res + 1] = a.message:match('^zmq.role: sockets%.(.-): ')
+                end
+            end
+            table.sort(res)
+            return res
+        end)
+    end
+    reload_ok(cg, make_config(cg, roles_cfg))
+    reload_ok(cg, make_config(cg, roles_cfg, { leader = 'i2' }))
+    t.helpers.retrying({ timeout = 5 }, function()
+        t.assert_equals(role_alerts(), { 'a.b', 'a:b' })
+    end)
+    -- a:b opens: the alert of a.b stays.
+    busy:close(0)
+    t.helpers.retrying({ timeout = 10 }, function()
+        t.assert_equals(cg.cluster.i2:exec(function()
+            return require('zmq.role').status()['a:b'].state
+        end), 'open')
+    end)
+    t.assert_equals(role_alerts(), { 'a.b' })
+    busy2:close(0)
+end
+
 -- What zmq.role builds on for ipc endpoints, in the libzmq of the module
 -- (4.3.5): a path a listener has can be bound again, by another socket or
 -- by the same one, and the close of the old listener leaves the file of the

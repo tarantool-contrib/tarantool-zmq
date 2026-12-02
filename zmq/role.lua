@@ -945,10 +945,16 @@ end
 
 -- {{{ Alerts
 
+---The alert key of a socket. A key cannot have a colon (Tarantool asserts
+---it): '%' and ':' of the name are written as %25 and %3A, so that each
+---name has a key of its own.
 ---@param e zmq.role.Entry
 ---@return string
 local function alert_key(e)
-    return 'socket.' .. e.name:gsub(':', '.')
+    local name = e.name:gsub('[%%:]', function(c)
+        return ('%%%02X'):format(c:byte())
+    end)
+    return 'socket.' .. name
 end
 
 ---The alerts namespace of the config: nil where there is none.
