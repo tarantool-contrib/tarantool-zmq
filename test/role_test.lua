@@ -888,6 +888,54 @@ g.test_serve_during_a_removal = function(cg)
     end), 'two')
 end
 
+g.test_monitor_follows_metrics_and_endpoints = function(cg)
+    local function config(metrics, bind)
+        return make_config(cg, { p = { metrics = metrics, sockets = {
+            jobs = { type = 'pull', bind = bind } } } })
+    end
+    ---The fibers of the peers monitors and the peers metric of jobs.
+    local function peers()
+        return cg.cluster.p:exec(function()
+            local n, value = 0, nil
+            for _, f in pairs(require('fiber').info()) do
+                if f.name == 'zmq.role.peers' then
+                    n = n + 1
+                end
+            end
+            for _, m in ipairs(require('metrics').collect({ invoke_callbacks = true })) do
+                if m.metric_name == 'tnt_zmq_peers' and m.label_pairs.socket == 'jobs' then
+                    value = m.value
+                end
+            end
+            return { n, value }
+        end)
+    end
+    local function eventually(want)
+        t.helpers.retrying({ timeout = 5 }, function()
+            t.assert_equals(peers(), want)
+        end)
+    end
+    reload_ok(cg, config(false, tcp(cg.ports.a)))
+    eventually({ 0, nil })
+    -- Metrics on, the same socket: a new peer is counted.
+    reload_ok(cg, config(true, tcp(cg.ports.a)))
+    local push = assert(cg.ctx:socket('push', { connect = tcp(cg.ports.a) }))
+    eventually({ 1, 1 })
+    push:close(0)
+    -- Metrics off: the monitor stops.
+    reload_ok(cg, config(false, tcp(cg.ports.a)))
+    eventually({ 0, nil })
+    -- An inproc socket has no monitor until it binds a tcp port in place.
+    reload_ok(cg, config(true, 'inproc://role-test-monitor'))
+    eventually({ 0, 0 })
+    reload_ok(cg, config(true, { 'inproc://role-test-monitor', tcp(cg.ports.b) }))
+    push = assert(cg.ctx:socket('push', { connect = tcp(cg.ports.b) }))
+    eventually({ 1, 1 })
+    -- Back to inproc only: the monitor stops.
+    reload_ok(cg, config(true, 'inproc://role-test-monitor'))
+    eventually({ 0, 0 })
+end
+
 -- What zmq.role builds on for ipc endpoints, in the libzmq of the module
 -- (4.3.5): a path a listener has can be bound again, by another socket or
 -- by the same one, and the close of the old listener leaves the file of the

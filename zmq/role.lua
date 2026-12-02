@@ -1037,6 +1037,23 @@ local function watch_peers(mon, peers)
     end
 end
 
+---Start the monitor of the peers of a socket: nil if libzmq refuses it.
+---@param name string
+---@param sock zmq.Socket
+---@param peers table<string, table<integer, true>>
+---@return zmq.Monitor?
+local function start_monitor(name, sock, peers)
+    local mon, merr = sock:monitor({ 'accepted', 'connected', 'disconnected', 'closed' })
+    if mon == nil then
+        log.warn('zmq.role: sockets.%s: no monitor, no peers metric: %s', name,
+            message_of(merr))
+        return nil
+    end
+    local f = fiber.new(watch_peers, mon, peers)
+    f:name('zmq.role.peers', { truncate = true })
+    return mon
+end
+
 ---The handler of a socket and its options, from the config or from app
 ---code; nil when there is none.
 ---@param e zmq.role.Entry
@@ -1199,15 +1216,7 @@ local function open_socket(name, spec, rebind)
     ---@cast sock zmq.Socket
     local res = { sock = sock, bound = {}, peers = {} }
     if state.metrics and has_transport(spec) then
-        local mon, merr = sock:monitor({ 'accepted', 'connected', 'disconnected', 'closed' })
-        if mon == nil then
-            log.warn('zmq.role: sockets.%s: no monitor, no peers metric: %s', name,
-                message_of(merr))
-        else
-            res.monitor = mon
-            local f = fiber.new(watch_peers, mon, res.peers)
-            f:name('zmq.role.peers', { truncate = true })
-        end
+        res.monitor = start_monitor(name, sock, res.peers)
     end
     local function fail(what, ep, e)
         if res.monitor ~= nil then
@@ -1263,6 +1272,21 @@ end
 local function server_failed(e, err)
     close_socket(e)
     e.status, e.error = 'failed', err
+end
+
+---Start or stop the monitor of an open socket as the metrics and its
+---endpoints now say: a socket that stays open across a change of either.
+---@param e zmq.role.Entry
+local function sync_monitor(e)
+    local want = e.sock ~= nil and state.metrics and has_transport(e.spec)
+    local mon = e.monitor
+    if want and mon == nil then
+        e.peers = {}
+        e.monitor = start_monitor(e.name, e.sock --[[@as zmq.Socket]], e.peers)
+    elseif not want and mon ~= nil then
+        mon:close()
+        e.monitor, e.peers = nil, {}
+    end
 end
 
 ---Open the socket of the entry and start its server: open only once the
@@ -1860,6 +1884,9 @@ local function apply_desired(d)
         if not ok then
             errors[#errors + 1] = ('sockets.%s: %s'):format(name, err)
         end
+    end
+    for _, e in pairs(state.sockets) do
+        sync_monitor(e)
     end
     if #errors > 0 then
         local msg = errors[1]

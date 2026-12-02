@@ -627,8 +627,10 @@ the role's servers received and the replies they sent;
 `tnt_zmq_peers{socket}`, the connections of the tcp and ipc endpoints of the
 socket, from a monitor (inproc has none). Only what the role's servers do is
 counted: sends and receives of the application on `role.socket(name)` are
-not, and the socket itself is not slowed down. A socket opened before
-`metrics` was turned on counts only the connections made after.
+not, and the socket itself is not slowed down. A socket that stays open while `metrics` is turned on, or
+while a reload gives it its first tcp or ipc endpoint, gets its monitor then
+and counts only the connections made after; turning `metrics` off stops the
+monitors.
 
 **Stop.** Removing the role (or stopping the instance) stops the servers
 (waiting up to `stop_timeout` for busy handlers), closes every socket with
