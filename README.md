@@ -174,7 +174,8 @@ Notes:
   no one by itself: without a ZAP handler in its context, libzmq 4.3.5
   accepts every client key (PLAIN without one refuses every client). To
   admit only known keys, serve ZAP on `inproc://zeromq.zap.01` of the
-  context (a helper is planned: #7).
+  context (a helper is planned: #7). `zmq.role` warns about such sockets
+  (see Role).
 * `bind` to a host name resolves it in the calling thread.
 * A fiber cancelled while it waits gets ECANCELED; `zmq.poll()` raises
   FiberIsCancelled.
@@ -478,6 +479,166 @@ once the channel is closed and drained and it has nothing more of it to
 get: when a `get()` sees the end, or once its handles are collected. Every frame carries a kind
 byte (a value, or the welcome of a subscription, or a tick of `latest`).
 
+## Role
+
+`zmq.role` is a Tarantool 3 application role: it opens the sockets that
+`roles_cfg['zmq.role']` declares, follows the config on reload and the
+mode of the instance (`box.info.ro`), and closes everything when the role
+is removed or the instance stops.
+
+```yaml
+roles: [zmq.role]
+roles_cfg:
+  zmq.role:
+    context: {name: bus, linger: 1}   # optional
+    on_change: app.hooks.on_change    # optional, see below
+    sockets:
+      events:                         # on the leader only
+        type: pub
+        bind: 'tcp://*:5601'
+        when: rw
+      feed:                           # from every instance of replicaset r
+        type: sub
+        connect: {replicaset: r, socket: events}
+        subscribe: ''
+        options: {immediate: true}
+      rpc:
+        type: rep
+        bind: 'tcp://*:5602'
+        handler: app.rpc.handle       # served by sock:serve()
+        decode: true
+```
+
+| Field | |
+|---|---|
+| `context` | `name` (a context shared by name with the application threads; private by default), `linger` (seconds, 1 by default: the linger of the sockets that set none), and any writable context option (`io_threads`, `max_sockets`, ...) |
+| `on_change` | `'module.function'`, called `(old, new)` on a change of the mode, see below |
+| `metrics` | `true` by default, see below |
+| `stop_timeout` | seconds a close waits for the busy handlers of its server, 1 by default |
+| `sockets.<name>.type` | `pub`, `sub`, `push`, `pull`, `req`, `rep`, `dealer`, `router`, `pair`, `xpub`, `xsub`, `stream`; required |
+| `bind` | an endpoint or an array of them |
+| `connect` | an endpoint, a target (below), or an array of both; a socket has `bind`, `connect` or both |
+| `subscribe` | a prefix or an array of them; a `sub` socket only. A `sub` without it receives nothing |
+| `options` | socket options (`zmq.socket_options`, as `ctx:socket()` takes them; `linger` in seconds, -1 refused); `subscribe` and `unsubscribe` are not set here |
+| `codec` | `msgpack` (the default) or `json`: the codec of the socket |
+| `when` | `any` (the default), `rw` or `ro`: the mode in which the socket is open |
+| `handler` | `'module.function'`: the socket is served by `sock:serve()` with `workers`, `decode`, `multipart` and `on_error` (`'module.function'`); a `rep`, `router`, `pull`, `sub` or `dealer` socket |
+
+`validate` checks all of it, names the path of what is wrong
+(`sockets.feed.options.sndhwm: expected an integer, got string`), loads the
+modules the config names, resolves the targets of `connect`, and makes each
+socket once with its options in a scratch context, so that what only libzmq
+refuses (`router_mandatory` on a PUB) fails the config, not the apply.
+Config variables work inside `roles_cfg`: keep keys out of the file with
+`curve_secretkey: '{{ context.zmq_secret }}'` and a `config.context`
+variable.
+
+**Reload.** The role keeps what it opened and applies a reload as the
+difference:
+
+| What changes | What the role does |
+|---|---|
+| `type`, `options` (but `linger`), `codec` | reopens the socket |
+| `bind`, `connect`, `subscribe` | binds, connects, subscribes the new ones on the open socket, then unbinds, disconnects, unsubscribes the old ones |
+| `linger` (of the socket or of the context) | sets it on the open socket |
+| `when` | opens or closes the socket |
+| `handler`, `workers`, `decode`, `multipart`, `on_error` | restarts the server on the same socket |
+| `context` (but `linger`) | closes every socket, terminates the context and opens everything in a new one (logged) |
+| a socket removed | stops its server, closes it |
+
+A reopen opens the new socket before it closes the old one, unless their
+binds overlap (the same tcp port, ipc path or inproc name): then the old one
+is closed first, and opened again if the new one fails. A new bind that
+overlaps an old one of the same socket is done the same way. Unbinding an
+endpoint drops the connections accepted through it.
+
+A reload that fails for some sockets goes on with the others and raises one
+error naming them (the config status is then `check_errors`); each socket
+keeps what is in effect: the old socket, its old endpoints, when the change
+failed. The next reload starts from that. A socket whose config did not
+change is not reopened, and if it is closed after a failure, apply does not
+report it again: it is retried (below).
+
+**`when` and `on_change`.** The role follows the mode on each `on_event` of
+the role (`box.status`, and after every apply): on a change it closes the
+sockets whose `when` no longer holds, calls the hooks `(old, new)` (`'rw'`
+or `'ro'`), then opens the sockets whose `when` now holds. So on `rw -> ro`
+the hooks run right after the `when: rw` sockets are closed, and on
+`ro -> rw` before they are opened. The hooks are the `on_change` of the
+config first, then those of `require('zmq.role').on_change(fn)`, in the
+order they came; they run on transitions only (not on the first apply), may
+yield, must not reload the config, and their errors are logged.
+
+**`when: rw` is not fencing.** The role learns of `rw -> ro` after the
+instance is already read-only, and it closes a socket only after the busy
+handlers of its server end (`stop_timeout`); messages queued on it go out
+within its linger. An application that delivers or acknowledges on behalf
+of the leader checks `box.info.ro` itself, right before it does. Clients of
+an rw-only endpoint connect to every instance with `immediate = true`, so
+nothing queues to an instance that does not listen.
+
+A socket that fails to open outside of apply (on a change of the mode, a
+port still taken) is logged, raises an alert of the config (namespace
+`zmq.role`, in `config:info().alerts`) and is retried after 1 s, then after
+twice as long each time, up to 30 s, until it opens or its `when` no longer
+holds. Tarantool 3.9 and later also see it in the role's health check
+(`health_check()` of the role fails while a socket that is to be open is
+not).
+
+**Discovery.** A target of `connect` is resolved from the cluster config
+at validate and apply (a change on the other side comes with the reload of
+the config):
+
+* `{instance = 'a', socket = 'events'}`: the `bind` of socket `events` of
+  instance `a`, which must run `zmq.role`;
+* `{replicaset = 'r', socket = 'events'}`: the same for every instance of
+  replicaset `r` but this one;
+* the target socket must have exactly one `tcp://` bind (on this instance,
+  any one bind), or `index = n` picks its `n`-th bind; the port must be
+  fixed (not `*`);
+* a wildcard host (`*`, `0.0.0.0`, `::`) becomes the host of the iproto
+  peer URI of that instance (`iproto.advertise.peer`, else
+  `iproto.listen`); a unix socket or a wildcard there is an error: bind to
+  an explicit host then.
+
+**The application's API** (`local role = require('zmq.role')`):
+
+| | |
+|---|---|
+| `role.socket(name)` | the socket, or nil when it is not open (its `when` says no, it failed, there is none). A reopen closes the object given before: take it anew for each use |
+| `role.context()` | the context of the role's sockets, nil while the role is stopped |
+| `role.mode()` | `'rw'` or `'ro'` as the role follows it; nil while stopped |
+| `role.status()` | for each socket `{state = 'open' \| 'closed' \| 'failed', error =, bind = {<endpoints as bound>}, connect = {...}}` |
+| `role.on_change(fn[, old_fn])` | adds a hook, or replaces `old_fn`; `role.on_change(nil, old_fn)` removes it |
+| `role.serve(name, handler[, {workers =, decode =, multipart =, on_error =}])` | serves socket `name` of the config with a handler of the application (the role applies before `app.file` runs, so its functions cannot be named in the config); the server follows the socket across reopens and goes away with it; `role.serve(name, nil)` stops it. A socket whose config has a `handler` refuses it |
+
+**Metrics** (the built-in `metrics` module; `metrics: false` turns them
+off): `tnt_zmq_messages_total{socket, direction = in | out}`, the messages
+the role's servers received and the replies they sent;
+`tnt_zmq_errors_total{socket}`, the failures they reported (`on_error`);
+`tnt_zmq_peers{socket}`, the connections of the tcp and ipc endpoints of the
+socket, from a monitor (inproc has none). Only what the role's servers do is
+counted: sends and receives of the application on `role.socket(name)` are
+not, and the socket itself is not slowed down. A socket opened before
+`metrics` was turned on counts only the connections made after.
+
+**Stop.** Removing the role (or stopping the instance) stops the servers
+(waiting up to `stop_timeout` for busy handlers), closes every socket with
+its linger and terminates the context, which waits for the queued messages
+up to those lingers. A socket that closes on a change of `when` keeps its
+linger as well.
+
+**Threads.** The role runs in the tx thread. An application thread reaches
+its `inproc://` endpoints by opening the context of the role by its name
+(`context.name`): `zmq.context({name = 'bus'})`.
+
+**CURVE without ZAP.** The role has no ZAP setting yet (#7). A socket with
+`curve_server = true` therefore admits every client key (libzmq 4.3.5
+accepts every key when its context has no ZAP handler): CURVE encrypts the
+traffic but authenticates no one. The role logs a warning for each such
+socket on every apply. Until #7, keep such endpoints on networks whose
+clients are all trusted.
+
 ## Changes from 0.1
 
 * Tarantool 3.8+, libzmq 4.3+; built only with tt v3 (`app.manifest.toml`):
@@ -503,7 +664,8 @@ byte (a value, or the welcome of a subscription, or a tick of `latest`).
   process (the default context among them); application threads; codecs
   (`send_value`, `recv_value`, ...), `sock:messages()`, `sock:serve()` and
   `zmq.rpc`; `zmq.channel`, named channels between fibers and threads
-  (queue, broadcast, latest) with Go-style close.
+  (queue, broadcast, latest) with Go-style close; the application role
+  `zmq.role`.
 * `zmq.Message` (`msg_new`, `msg_send`, `msg_recv`) is removed.
 * `ctx:shutdown()` is `zmq_ctx_shutdown`; `ctx:term()` frees the context.
 * The linger of a socket applies to an explicit close only (`close()`,
