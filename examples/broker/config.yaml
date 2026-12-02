@@ -1,0 +1,40 @@
+# The broker of stage 1: one instance. From examples/broker, after
+# `tt package build` in the root of the checkout:
+#
+#   tt run --name broker --config config.yaml
+#
+# The data goes to var/ of the current directory.
+database:
+  # FETCH reads only what is written to the WAL (read-confirmed), which
+  # needs MVCC; the role refuses to start without it.
+  use_mvcc_engine: true
+
+wal:
+  # write: a reply OK means the WAL write is done (it survives a crash of
+  # the process, not of the machine); fsync: also synced to the disk.
+  mode: write
+
+roles: [broker, zmq.role]
+
+roles_cfg:
+  broker:
+    retention:
+      ttl: 604800          # seconds: a week
+      max_messages: 1000000 # per partition
+      interval: 1          # seconds between passes
+  zmq.role:
+    sockets:
+      broker:
+        type: router
+        bind: 'tcp://127.0.0.1:5590'
+        handler: broker.handle
+        on_error: broker.on_error
+        decode: true
+        workers: 64
+
+groups:
+  g:
+    replicasets:
+      r:
+        instances:
+          broker: {}

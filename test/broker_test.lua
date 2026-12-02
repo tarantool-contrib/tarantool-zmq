@@ -1,0 +1,327 @@
+-- The broker of examples/broker (stage 1) on one instance of luatest's:
+-- the roles broker and zmq.role of the example's config, the clients of
+-- examples/broker/client.lua in the test process. Each test has topics and
+-- groups of its own, so the tests run in any order and any number of times
+-- on one instance.
+local t = require('luatest')
+local cbuilder = require('luatest.cbuilder')
+local cluster = require('luatest.cluster')
+local fiber = require('fiber')
+local fio = require('fio')
+local zmq = require('zmq')
+
+local root = fio.dirname(fio.dirname(fio.abspath(debug.getinfo(1, 'S').source:sub(2))))
+local example = fio.pathjoin(root, 'examples', 'broker')
+---@diagnostic disable-next-line: inject-field
+package.path = example .. '/?.lua;' .. package.path
+local client = require('client')
+
+local g = t.group('broker')
+
+local seq = 0
+
+---A name no other test (nor repeat of a test) uses.
+---@param prefix string
+---@return string
+local function unique(prefix)
+    seq = seq + 1
+    return ('%s-%s-%d'):format(prefix, tostring(fiber.time64()), seq)
+end
+
+---A free tcp port of 127.0.0.1 below the ephemeral range of Linux.
+---@return number
+local function free_port()
+    local ctx = zmq.context()
+    local r = require('digest').urandom(2)
+    local port = 20000 + (r:byte(1) * 256 + r:byte(2)) % 9000
+    while true do
+        local s = ctx:socket('pull', { bind = 'tcp://127.0.0.1:' .. port, linger = 0 })
+        if s ~= nil then
+            s:close(0)
+            break
+        end
+        port = port + 1
+    end
+    ctx:term(0)
+    return port
+end
+
+---@param cg table
+---@param opts? {timeout?: number, retries?: integer}
+---@return broker.Client
+local function new_client(cg, opts)
+    opts = opts or {}
+    local c = assert(client.new({ connect = cg.endpoint, context = cg.ctx,
+        timeout = opts.timeout, retries = opts.retries }))
+    table.insert(cg.clients, c)
+    return c
+end
+
+g.before_all(function(cg)
+    cg.endpoint = 'tcp://127.0.0.1:' .. free_port()
+    local config = cbuilder:new()
+        :set_global_option('database.use_mvcc_engine', true)
+        :set_global_option('roles', { 'broker', 'zmq.role' })
+        :set_global_option('roles_cfg', {
+            broker = { retention = { interval = 0.05 } },
+            ['zmq.role'] = { sockets = { broker = {
+                type = 'router', bind = cg.endpoint, handler = 'broker.handle',
+                on_error = 'broker.on_error', decode = true, workers = 32,
+            } } },
+        })
+        :use_group('g')
+        :use_replicaset('r')
+        :add_instance('broker', {})
+        :config()
+    local lua_path = example .. '/?.lua;' .. (os.getenv('LUA_PATH') or ';')
+    cg.cluster = cluster:new(config, { env = { LUA_PATH = lua_path } },
+        { auto_cleanup = false })
+    cg.cluster:start()
+    cg.server = cg.cluster.broker
+end)
+
+g.after_all(function(cg)
+    cg.cluster:drop()
+end)
+
+g.before_each(function(cg)
+    cg.ctx = zmq.context({ linger = 0 })
+    cg.clients = {}
+end)
+
+g.after_each(function(cg)
+    for _, c in ipairs(cg.clients) do
+        c:close()
+    end
+    cg.ctx:term(0)
+    cg.server:exec(function()
+        local broker = require('broker')
+        broker.test_hooks.drop_reply = nil
+        broker.test_hooks.before_commit = nil
+        broker.apply({ retention = { interval = 0.05 } })
+    end)
+end)
+
+g.test_publish_fetch = function(cg)
+    local c = new_client(cg)
+    local topic = unique('t')
+    t.assert_equals({ c:publish(topic, 0, 'p', 1, 'a') }, { 0, false })
+    t.assert_equals({ c:publish(topic, 0, 'p', 2, 'b') }, { 1, false })
+    t.assert_equals({ c:publish(topic, 1, 'p', 3, 'c') }, { 0, false })
+    t.assert_equals({ c:publish_batch(topic, 0, 'p', 4, { 'd', 'e' }) },
+        { { 2, 3 }, false })
+    t.assert_equals(c:fetch(topic, 0, 0, 10), { { 0, 'a' }, { 1, 'b' }, { 2, 'd' }, { 3, 'e' } })
+    t.assert_equals(c:fetch(topic, 0, 1, 2), { { 1, 'b' }, { 2, 'd' } })
+    t.assert_equals(c:fetch(topic, 0, 4, 10), {})
+    local _, err = c:fetch(topic, 0, 5, 10)
+    t.assert_covers(err, { code = 'OFFSET_OUT_OF_RANGE', next = 4 })
+    -- A retry of a whole batch gives its offsets back.
+    t.assert_equals({ c:publish_batch(topic, 0, 'p', 4, { 'd', 'e' }) },
+        { { 2, 3 }, true })
+end
+
+g.test_bad_request = function(cg)
+    local c = new_client(cg)
+    local _, err = c:request('NOPE')
+    t.assert_covers(err, { code = 'BAD_REQUEST' })
+    _, err = c:request('FETCH', 'x', -1, 0, 1)
+    t.assert_covers(err, { code = 'BAD_REQUEST', message = 'FETCH: partition must be an integer >= 0 and < 2^53' })
+    _, err = c:request('PUBLISH', 'x', 0, 'p', 1, 'a', 'extra')
+    t.assert_covers(err, { code = 'BAD_REQUEST' })
+    -- A frame that is no msgpack: a reply without an id, which the client
+    -- drops; the server goes on.
+    c.socket:send('\xc1')
+    t.assert_equals({ c:publish(unique('t'), 0, unique('p'), 1, 'a') }, { 0, false })
+end
+
+-- The commit succeeds, the reply is lost: the retry of the client, with the
+-- same (producer_id, seq), gets the original offset, and the message is
+-- stored once.
+g.test_reply_lost = function(cg)
+    local topic, producer = unique('t'), unique('p')
+    cg.server:exec(function(id)
+        local broker = require('broker')
+        local dropped = 0
+        broker.test_hooks.drop_reply = function(request, reply)
+            if request[2] == 'PUBLISH' and request[5] == id and reply.ok and
+                dropped < 2 then
+                dropped = dropped + 1
+                return true
+            end
+            return false
+        end
+    end, { producer })
+    local c = new_client(cg, { timeout = 0.2, retries = 3 })
+    t.assert_equals({ c:publish(topic, 0, 'other', 1, 'x') }, { 0, false })
+    -- The first attempt is committed at offset 1 and its reply lost, so is
+    -- that of the second; the third gets offset 1.
+    t.assert_equals({ c:publish(topic, 0, producer, 7, 'payload') }, { 1, true })
+    t.assert_equals(c:fetch(topic, 0, 0, 10), { { 0, 'x' }, { 1, 'payload' } })
+    -- With no retries left, the outcome is unknown: TIMEOUT. A later
+    -- publish of the same seq tells it.
+    cg.server:exec(function()
+        require('broker').test_hooks.drop_reply = function() return true end
+    end)
+    local c0 = new_client(cg, { timeout = 0.1, retries = 0 })
+    local offset, err = c0:publish(topic, 0, producer, 8, 'next')
+    t.assert_equals(offset, nil)
+    t.assert_equals(err, { code = 'TIMEOUT' })
+    cg.server:exec(function()
+        require('broker').test_hooks.drop_reply = nil
+    end)
+    t.assert_equals({ c0:publish(topic, 0, producer, 8, 'next') }, { 2, true })
+end
+
+g.test_seq_conflict = function(cg)
+    local c = new_client(cg)
+    local topic, producer = unique('t'), unique('p')
+    t.assert_equals({ c:publish(topic, 0, producer, 1, 'a') }, { 0, false })
+    local _, err = c:publish(topic, 0, producer, 1, 'b')
+    t.assert_covers(err, { code = 'SEQ_CONFLICT', seq = 1 })
+    _, err = c:publish(topic, 1, producer, 1, 'a')
+    t.assert_covers(err, { code = 'SEQ_CONFLICT', seq = 1 })
+    _, err = c:publish(unique('t'), 0, producer, 1, 'a')
+    t.assert_covers(err, { code = 'SEQ_CONFLICT', seq = 1 })
+    -- A batch with one conflicting message publishes none of them.
+    local _, berr = c:publish_batch(topic, 0, producer, 0, { 'z', 'b' })
+    t.assert_covers(berr, { code = 'SEQ_CONFLICT', seq = 1 })
+    t.assert_equals(c:fetch(topic, 0, 0, 10), { { 0, 'a' } })
+    -- Another producer may use the seq.
+    t.assert_equals({ c:publish(topic, 0, unique('p'), 1, 'b') }, { 1, false })
+end
+
+-- Several clients, several fibers each, publish to one partition while
+-- every publish yields between its insert and its commit; a reader follows
+-- the partition meanwhile. Offsets are contiguous, each fetch starts at the
+-- offset asked (no message is visible before one of a lower offset), and
+-- the messages of each producer are in the order it published them.
+g.test_order_concurrent = function(cg)
+    cg.server:exec(function()
+        require('broker').test_hooks.before_commit = function()
+            package.loaded.fiber.sleep(math.random() * 0.002)
+        end
+    end)
+    local topic = unique('t')
+    local CLIENTS, FIBERS, MESSAGES = 3, 4, 15
+    local total = CLIENTS * FIBERS * MESSAGES
+    local done, failures = 0, {}
+    for ci = 1, CLIENTS do
+        local c = new_client(cg)
+        for fi = 1, FIBERS do
+            fiber.create(function()
+                local producer = ('p%d.%d'):format(ci, fi)
+                for s = 1, MESSAGES do
+                    local offset, err = c:publish(topic, 0, producer, s, producer .. ':' .. s)
+                    if offset == nil then
+                        table.insert(failures, err)
+                    end
+                end
+                done = done + 1
+            end)
+        end
+    end
+    local reader = new_client(cg)
+    local seen = {}
+    while #seen < total and #failures == 0 do
+        local messages = assert(reader:fetch(topic, 0, #seen, 1000))
+        for i, m in ipairs(messages) do
+            t.assert_equals(m[1], #seen, 'fetch from ' .. (#seen - i + 1))
+            seen[#seen + 1] = m[2]
+        end
+        if #messages == 0 then
+            fiber.sleep(0.001)
+        end
+    end
+    t.helpers.retrying({ timeout = 10 }, function()
+        t.assert_equals(done, CLIENTS * FIBERS)
+    end)
+    t.assert_equals(failures, {})
+    t.assert_equals(#seen, total)
+    local last = {}
+    for _, payload in ipairs(seen) do
+        local producer, s = payload:match('^(.+):(%d+)$')
+        t.assert_equals(tonumber(s), (last[producer] or 0) + 1, payload)
+        last[producer] = tonumber(s)
+    end
+    t.assert_equals(reader:fetch(topic, 0, total, 10), {})
+end
+
+-- Acknowledgements out of order: the cursor moves over the contiguous
+-- prefix only.
+g.test_cursor_gap = function(cg)
+    local c = new_client(cg)
+    local topic, group = unique('t'), unique('g')
+    t.assert_equals(c:publish_batch(topic, 0, unique('p'), 1, { 'a', 'b', 'c', 'd', 'e' }),
+        { 0, 1, 2, 3, 4 })
+    t.assert_equals(c:cursor(group, topic, 0), 0)
+    t.assert_equals(c:commit(group, topic, 0, 0), 1)
+    t.assert_equals(c:commit(group, topic, 0, 2), 1)
+    t.assert_equals(c:commit(group, topic, 0, 3), 1)
+    t.assert_equals(c:cursor(group, topic, 0), 1)
+    t.assert_equals(c:commit(group, topic, 0, 1), 4)
+    t.assert_equals(c:commit(group, topic, 0, 2), 4) -- acknowledged before
+    local _, err = c:commit(group, topic, 0, 5)
+    t.assert_covers(err, { code = 'OFFSET_OUT_OF_RANGE', next = 5 })
+    t.assert_equals(c:commit(group, topic, 0, 4), 5)
+    -- Groups are apart.
+    t.assert_equals(c:cursor(unique('g'), topic, 0), 0)
+    -- SEEK back forgets the acknowledgements below the new cursor only.
+    local other = unique('g')
+    t.assert_equals(c:commit(other, topic, 0, 3), 0)
+    t.assert_equals(c:commit(other, topic, 0, 1), 0)
+    t.assert_equals(c:seek(other, topic, 0, 2), 2)
+    t.assert_equals(c:commit(other, topic, 0, 2), 4)
+end
+
+-- Retention by size and by TTL against a lagging group: the group gets
+-- OFFSET_EXPIRED with the earliest offset kept, and goes on after a SEEK.
+g.test_retention_lagging_group = function(cg)
+    local c = new_client(cg)
+    local topic, group, producer = unique('t'), unique('g'), unique('p')
+    local payloads = {}
+    for i = 1, 10 do
+        payloads[i] = 'm' .. i
+    end
+    t.assert_equals(c:publish_batch(topic, 0, producer, 1, payloads),
+        { 0, 1, 2, 3, 4, 5, 6, 7, 8, 9 })
+    t.assert_equals(c:commit(group, topic, 0, 0), 1)
+    -- A new group whose first COMMIT is above its cursor stays at 0.
+    local ahead = unique('g')
+    t.assert_equals(c:commit(ahead, topic, 0, 5), 0)
+    cg.server:exec(function()
+        require('broker').apply({ retention = { max_messages = 3, interval = 0.05 } })
+    end)
+    t.helpers.retrying({ timeout = 5 }, function()
+        local _, err = c:fetch(topic, 0, 0, 10)
+        t.assert_covers(err, { code = 'OFFSET_EXPIRED', earliest = 7 })
+    end)
+    local _, err = c:cursor(group, topic, 0)
+    t.assert_covers(err, { code = 'OFFSET_EXPIRED', earliest = 7 })
+    _, err = c:cursor(ahead, topic, 0)
+    t.assert_covers(err, { code = 'OFFSET_EXPIRED', earliest = 7 })
+    _, err = c:commit(group, topic, 0, 1)
+    t.assert_covers(err, { code = 'OFFSET_EXPIRED', earliest = 7 })
+    _, err = c:seek(group, topic, 0, 6)
+    t.assert_covers(err, { code = 'OFFSET_EXPIRED', earliest = 7 })
+    t.assert_equals(c:seek(group, topic, 0, 7), 7)
+    t.assert_equals(c:fetch(topic, 0, 7, 10), { { 7, 'm8' }, { 8, 'm9' }, { 9, 'm10' } })
+    t.assert_equals(c:commit(group, topic, 0, 7), 8)
+    -- A new group starts at the earliest offset kept.
+    t.assert_equals(c:cursor(unique('g'), topic, 0), 7)
+    -- Deduplication holds as long as the message is kept: seq 1 is gone,
+    -- seq 10 is not.
+    t.assert_equals({ c:publish(topic, 0, producer, 10, 'm10') }, { 9, true })
+    t.assert_equals({ c:publish(topic, 0, producer, 1, 'm1') }, { 10, false })
+
+    -- By TTL: everything published before the TTL is gone.
+    cg.server:exec(function()
+        require('broker').apply({ retention = { ttl = 0.5, interval = 0.05 } })
+    end)
+    t.helpers.retrying({ timeout = 5 }, function()
+        local _, e = c:fetch(topic, 0, 10, 10)
+        t.assert_covers(e, { code = 'OFFSET_EXPIRED', earliest = 11 })
+    end)
+    t.assert_equals(c:fetch(topic, 0, 11, 10), {})
+    t.assert_equals({ c:publish(topic, 0, producer, 11, 'm11') }, { 11, false })
+    t.assert_equals(c:fetch(topic, 0, 11, 10), { { 11, 'm11' } })
+end

@@ -32,3 +32,4 @@ packpack
 .tarantool/
 _build/
 .env/
+examples/broker/var/
