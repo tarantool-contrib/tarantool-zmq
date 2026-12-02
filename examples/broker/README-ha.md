@@ -1,0 +1,293 @@
+# HA: a replicaset with leader election and synchronous replication
+
+Stage 3 of the broker example (#8, #12): the streams of [stage 1](README.md)
+and the queues of [stage 2](README-queues.md) on a Tarantool 3 replicaset of
+three instances. One of them, the leader elected by Raft, takes every
+request; each transaction is committed only once a quorum of the replicaset
+has it; a leader that stops being the leader stops delivering and
+acknowledging. Authentication is still stage 4 (#13).
+
+| File | |
+|---|---|
+| `ha.lua` | the role `ha` and the handler `ha.handle`: the checks of the leader (fencing), the codes of a failed commit, the schema on a new leader |
+| `config-ha.yaml` | three instances, election, quorum 2, the roles `broker`, `queue`, `ha` and `zmq.role` |
+| `ha_bench.lua` | the bench: the cost of the quorum |
+| `../../test/broker_ha_test.lua` | the tests: a cluster of three luatest instances per test |
+
+`broker.lua` and `queue.lua` change in a few places only: their spaces are
+`is_sync` when the role `ha` is in the config, a failed commit gets the
+codes below, and their background fibers (retention, expiry) run on the
+writable instance only. `client.lua` takes several endpoints and sends a
+request again after `NOT_LEADER`.
+
+## Running it
+
+From the root of the checkout, `tt package build`, then from
+`examples/broker`, one per terminal:
+
+```sh
+tt run --name broker-a --config config-ha.yaml
+tt run --name broker-b --config config-ha.yaml
+tt run --name broker-c --config config-ha.yaml
+```
+
+The data of each goes to `var/lib/<name>/`. Once two of them are up, they
+elect a leader, which makes the schema and opens its endpoint (one of
+`tcp://127.0.0.1:5591` to `5593`). A client connects to all three:
+
+```lua
+-- tt run, in examples/broker
+local client = require('client')
+local c = assert(client.new({
+    connect = { 'tcp://127.0.0.1:5591', 'tcp://127.0.0.1:5592', 'tcp://127.0.0.1:5593' },
+    options = { immediate = true },
+    timeout = 1, retries = 30,   -- enough attempts to outlast an election
+}))
+print(c:publish('orders', 0, 'producer-1', 1, 'hello'))  -- 0 false
+```
+
+Stop the leader (Ctrl-D in its terminal): the two others elect one of
+them within a few seconds (`replication.election_timeout`), and the same
+client goes on with it. An application in another replicaset of the same
+cluster can let zmq.role find the endpoints: a `dealer` socket with
+`connect: {replicaset: r, socket: broker}` and `options: {immediate: true}`
+connects to the `broker` socket of every instance of `r`.
+
+## What the config requires
+
+The role `ha` refuses to start without these (each is in `config-ha.yaml`):
+
+* `database.use_mvcc_engine: true`: FETCH and the delivery of a TAKE read
+  at `read-confirmed`.
+* `replication.failover: election` (an `election_mode` other than `off`):
+  the leader is chosen by Raft, whose votes go only to an instance whose
+  vclock is not behind the voter's.
+* `compat.replication_synchro_timeout: new`: under the old behaviour a
+  leader rolls a transaction back by itself when the quorum does not come
+  within `replication.synchro_timeout`, while a new leader may still
+  confirm it (Tarantool says so in `txn_limbo.c`: it "breaks Raft
+  guarantees"); a `NOT_COMMITTED` would then be false.
+* `database.txn_synchro_timeout` of a day or more: under the new behaviour
+  a commit that waits longer returns an error while its transaction stays
+  in the synchronous queue, to be confirmed or rolled back later. The
+  broker would have to answer "unknown", and its latches would let a retry
+  read the transaction before it is confirmed. So a commit waits until its
+  transaction is confirmed or rolled back.
+
+`replication.synchro_quorum: 2` of three instances: one may be down and the
+broker writes on. `replication.election_fencing_mode: strict`: a leader
+that loses the quorum resigns within `2 * replication.timeout`, before
+another one can be elected (Tarantool's design; not measured here).
+
+## Wire protocol
+
+That of stages 1 and 2, with two more codes:
+
+| `code` | |
+|---|---|
+| `NOT_LEADER` | this instance is not the writable leader, or not yet serving (a new replicaset whose quorum has not joined). Without `unknown`, the request was refused before it was handled: nothing was done. With `unknown = true`, the instance stopped being the leader while it handled the request, which may have been done (it was, if it was a write that committed: the instance replies `NOT_LEADER` instead of `ok`). FETCH and CURSOR never have `unknown` |
+| `NOT_COMMITTED` | the transaction was rolled back, for good: by the PROMOTE of a new leader that did not have it, or a WAL write that failed. Nothing of the request is done, on any instance; it can be sent again |
+
+`client.lua` sends a request again, the same frame, after a `NOT_LEADER`,
+`backoff` seconds later (0.1 by default), as an attempt of its own (it
+counts in `retries`). When it gives up, the error has `unknown = true` if
+any attempt got no reply or a `NOT_LEADER` with `unknown`.
+
+## Guarantees
+
+They hold while a quorum (2) of the three instances is up and connected;
+without one, nothing is committed: requests wait (below).
+
+**`ok` only after a successful synchronous commit.** Every space of the
+broker and the queues is synchronous: `broker_messages` (the payloads and
+the dedup keys), `broker_partitions`, `broker_cursors`, `broker_acks` and
+`broker_queue` (the queue, the claims, ACKs and the DLQ). A reply `ok` to a
+request that writes (PUBLISH, PUBLISH_BATCH, COMMIT, SEEK, PUT, TAKE, ACK,
+NACK) is sent after `box.commit()` returned success, that is once the
+transaction is in the WAL of the quorum and confirmed. A confirmed
+transaction is kept by every later leader: Raft elects only an instance
+whose vclock is not behind that of a quorum of voters, and the quorum of the
+commit and that of the votes overlap. A reply `ok` that writes nothing
+rests on confirmed data alone: a duplicate PUBLISH or PUT finds its key
+under the latch of the producer, held until the original commit returned;
+a COMMIT below the cursor, or CURSOR, reads under the latch of the group;
+the duplicate of an ACK is read at `read-confirmed`.
+
+**A failed commit is never `ok`.** A commit that fails gets an error with a
+stable code, never `ok`: `NOT_COMMITTED` when its transaction was rolled
+back (above), `NOT_LEADER` when the instance could not write. A leader that
+loses its quorum keeps its commits waiting (they hold their handlers and
+latches) until the quorum comes back, which confirms them, or a new leader
+takes over, whose PROMOTE confirms those it has and rolls back the rest.
+The outcome is unknown only to a client that gave up waiting (`TIMEOUT`
+with `unknown = true`) or got `NOT_LEADER` with `unknown = true`; a request
+sent again with the same ids then tells it (below).
+
+**Delivered data is confirmed data.** FETCH reads at `read-confirmed`: a
+message whose commit waits for the quorum is not returned, on the leader or
+anywhere. TAKE claims at `read-committed`, which sees the claims of other
+TAKEs still committing and skips them (at `read-confirmed` every
+concurrent TAKE would claim the same first message and all but one would
+conflict, for as long as a quorum round trip). Its claim is committed after
+any transaction it read from (the synchronous queue confirms in order and
+rolls back a transaction with all those after it), and then `ha.handle()`
+reads the claimed row again at `read-confirmed`: the message is delivered
+only if the claim is confirmed under its token and its deadline has not
+passed; otherwise the reply has no message, and the message comes back
+after its visibility timeout. The test holds a PUBLISH, a PUT and a TAKE
+of that PUT waiting for a quorum that is gone, makes another instance the
+leader, and checks that none of them is answered `ok` or delivered, on the
+old leader or the new one.
+
+**Fencing: the old leader stops delivering and acknowledging.** The check
+is `box.info.ro == false and box.info.synchro.queue.owner == box.info.id`:
+writable, and the owner of the synchronous queue, which a new leader takes
+with its PROMOTE. `ha.handle()` makes it when a request comes (a request
+to an instance that is not the serving leader gets `NOT_LEADER` and is not
+handled) and again after the operation, right before it returns the reply,
+which `serve()` sends at once; nothing yields between that check and the
+return. A failed check replies `NOT_LEADER` in place of the reply,
+delivery (FETCH, TAKE) and acknowledgement (PUBLISH, PUT, COMMIT, ACK...)
+alike, and the instance stops serving: a local flag, cleared also by the
+hook `ha.on_change` of zmq.role on `rw -> ro`, and set again only when the
+instance is the leader again (the hook on `ro -> rw`, or a `box.status`
+event in which it is). The test holds a FETCH, a COMMIT and a PUBLISH on
+the leader after their work, makes another instance the leader, checks that
+the old one is read-only with its listener still open, and releases them:
+each gets `NOT_LEADER`.
+
+What the check cannot know: it is the instance's own view, not a lease. A
+leader cut off from the others learns of a new leader when its PROMOTE
+reaches it, or resigns by election fencing; until then it still passes the
+check. Such a leader commits nothing (no quorum), so it acknowledges no
+write and delivers no TAKE; but it can still answer a FETCH with confirmed
+messages, missing the newer ones of the new leader (a stale read, never an
+unconfirmed message), and a reply that passed the check just before the
+PROMOTE arrived goes out. A message that the old leader delivered by TAKE
+before the change is confirmed: its token is valid on the new leader.
+
+**`when: rw` is not fencing.** zmq.role opens the broker's listener on the
+leader only, so clients find it; but it learns of `rw -> ro` after the
+instance changed, and closes the listener only once the requests in
+progress are answered (`stop_timeout`): those get their `NOT_LEADER` from
+`ha.handle()`, not from the listener. On `ro -> rw` the hook makes the
+schema first (the apply of the roles `broker` and `queue`: on an empty
+replicaset no instance is writable at the first apply), then the listener
+opens.
+
+**A new replicaset serves once its quorum has joined.** The first
+instance of a new replicaset becomes its leader before the others join. A
+synchronous commit of it would wait for a quorum that does not exist yet,
+and the joins of the others would wait behind that commit in the
+synchronous queue, for good (the bench met it). So `ha.handle()` refuses
+requests, with `NOT_LEADER` and a message that says why, while the
+replicaset has registered fewer instances than `box.info.synchro.quorum`.
+
+**Clients.** They connect to the endpoints of every instance, with the
+socket option `immediate = true`: ZeroMQ queues a message only to a
+connection that is complete, so nothing waits in a queue for an instance
+that does not listen (a replica), and the DEALER sends to the leader. What
+`immediate` does not do: it does not choose the leader (a DEALER sends to
+any instance it is connected to, so for a while to the old leader and the
+new one in turn, and the old one answers `NOT_LEADER`); it does not drop a
+live connection to an old leader that still listens; and it says nothing of
+a request already sent, whose reply may never come. Worse, it loses
+replies: libzmq ends the pipe of an `immediate` connection without delay
+when the connection goes (`session_base.cpp`, `terminate (false)`), and the
+replies it received that the application has not read yet go with it. An
+old leader closes its listener right after its last replies, so those can
+be lost: the client times out, with `unknown = true` (the tests met it,
+and use a client without `immediate` where they read the replies of the
+old leader). So a request sent again after a failover, with the same ids,
+is the normal path:
+
+* PUBLISH, PUBLISH_BATCH and PUT with the same `(producer_id, seq)`: the
+  original offset or msg_id with `duplicate = true` if the first attempt
+  committed, a new one if it did not; never two. The test holds a PUBLISH
+  on the leader after its commit, changes the leader, and the client's
+  retry gets the original offset; another runs four publishers through two
+  changes of the leader and checks that every message has one offset.
+* COMMIT and SEEK to the same offset: idempotent, as in stage 1.
+* ACK with the same token: `duplicate = true` if the first one committed.
+  TAKE: a message may have been claimed for no one (`NOT_LEADER` with
+  `unknown`, or no reply); it comes back after its visibility timeout. The
+  test holds a TAKE on the leader after its claim, changes the leader: the
+  TAKE gets `NOT_LEADER`, a TAKE to the old leader after the change is
+  refused, and the message is taken on the new leader after its timeout.
+
+**What does not change across a failover.** Offsets of a partition stay
+contiguous, in commit order: the new leader starts from the confirmed
+`next` of the partition, and a transaction of the old leader that it did not
+have is rolled back, never confirmed later. The latches are local to an
+instance, but the old leader can no longer commit, so the dedup and the
+cursor rules hold across the change.
+
+What stage 3 does not give: reads from replicas; a lease, so stale FETCH
+replies from a cut-off old leader for up to its fencing time; deadlines of
+the visibility timeout that are independent of the clocks (they are wall
+clock times of the leader that took the message, compared with the clock
+of the leader of the moment); progress without a quorum (two instances
+down: every write waits, and its handler with it, until one is back); and
+authentication (stage 4). Not tested: real network partitions (the tests
+cut the replication with `box.cfg` and turn election fencing off on the
+old leader to keep it the leader without a quorum), `wal.mode: fsync`, and
+crashes during an election.
+
+## Bench
+
+```sh
+tt run examples/broker/ha_bench.lua [DIR [SECONDS]]    # from the root of the checkout
+```
+
+It makes a directory of its own (a new one with a unique name under `DIR`,
+an existing directory, or a temporary one of `$TMPDIR`) and removes that
+one alone at the end. It runs the publishes of stage 1's bench for
+`SECONDS` each (2 by default), from one client process over TCP with
+100-byte payloads, against two setups, each instance a process of its own
+on this machine, `wal.mode: write`:
+
+* `single`: one instance, the spaces asynchronous, no replica (stage 1);
+* `quorum`: three instances of `config-ha.yaml`'s kind, election
+  `candidate`, the spaces synchronous, quorum 2; the client connects to all
+  three with `immediate = true`.
+
+A failed request fails the bench, and every wait has a bound. Rates are
+messages per second, latencies per call (per batch for the batches; end to
+end, from before the PUBLISH to the FETCH that returned the message). One
+run, Tarantool 3.9.0, the machine of stage 1's numbers: a VM of 5 vCPUs
+(AMD EPYC 7R43) shared with other jobs, its disk 96% full. The three
+instances and the client run on that one machine and talk over loopback:
+no network latency, and the replicas compete with the leader and the
+client for the CPUs. Expect noise.
+
+| Scenario | single: msg/s | p50 / p99 µs | quorum: msg/s | p50 / p99 µs | quorum / single |
+|---|---|---|---|---|---|
+| publish, 1 publisher | 3565 | 251 / 669 | 1382 | 674 / 1459 | 0.39 |
+| publish, 64 publishers, 1 partition | 7855 | 7072 / 24524 | 1789 | 34525 / 50163 | 0.23 |
+| publish, 64 publishers, 64 partitions | 18350 | 2757 / 11994 | 8302 | 6189 / 25227 | 0.45 |
+| publish, batches of 100, 1 publisher | 65409 | 1409 / 3188 | 36287 | 2575 / 5774 | 0.55 |
+| end to end, 1 producer, 1 consumer | 3077 | 389 / 1430 | 903 | 1218 / 3526 | 0.29 |
+
+What they say (measured: rates and latencies; what a commit waits for is
+inferred from them and from how Tarantool commits a synchronous
+transaction, not measured apart):
+
+* The quorum adds about 420 µs to a lone publish (p50 251 to 674 µs). By
+  inference, that is the round trip of a synchronous commit: the leader's
+  WAL write, the relay to a replica, the replica's WAL write, its ack, and
+  the CONFIRM the leader writes to its WAL in turn, on three processes
+  sharing five vCPUs.
+* One partition suffers most (0.23 of the rate): its latch is held from
+  the choice of the offset until the commit returns, now through the whole
+  round trip, so its publishes commit one at a time: 1789 msg/s is one
+  commit per 560 µs, about the latency of a lone publish.
+* Concurrent commits to different partitions keep more of the rate (0.45):
+  by inference their transactions share WAL writes and acks, as the stage 1
+  bench saw for WAL writes alone.
+* Batching does not depend on timing: one round trip for 100 messages keeps
+  0.55 of the rate, 36 times the rate of single publishes to one partition.
+* End to end adds the visibility point: FETCH returns a message only once
+  it is confirmed, so the consumer sees it after the whole round trip, not
+  after the leader's WAL write alone.
+* On machines apart, every round trip also pays the network latency
+  between the leader and the fastest replica, which loopback hides here.

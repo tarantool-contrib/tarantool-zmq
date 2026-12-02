@@ -17,6 +17,9 @@ local msgpack = require('msgpack')
 local errno = require('errno')
 local zmq = require('zmq')
 local authz = require('authz')
+-- Stage 3 (README-ha.md): the codes of a failed commit, and whether the
+-- spaces are synchronous (the role `ha` is in the config).
+local ha = require('ha')
 
 local MAX_NAME = 255    -- bytes of a topic, a group, a producer id
 local MAX_FETCH = 1000  -- messages of one FETCH
@@ -289,8 +292,7 @@ local function publish(principal, topic, partition, producer_id, first_seq, payl
                 first_seq, payloads)
         end
         if err ~= nil then
-            log.error('broker: publish: %s', tostring(err))
-            return failure('INTERNAL', tostring(err))
+            return ha.error_reply(err)
         end
         return reply
     end
@@ -355,8 +357,7 @@ local function with_group(group, topic, partition, fn)
             box.rollback()
         end
         if not ok then
-            log.error('broker: %s', tostring(reply))
-            return failure('INTERNAL', tostring(reply))
+            return ha.error_reply(reply)
         end
         return reply
     end)
@@ -912,7 +913,8 @@ end
 local function retention_loop()
     fiber.name('broker.retention')
     while true do
-        if retention.ttl ~= nil or retention.max_messages ~= nil then
+        -- Not on a replica: only the leader writes.
+        if (retention.ttl ~= nil or retention.max_messages ~= nil) and not box.info.ro then
             local parts = {}
             for _, p in box.space.broker_partitions:pairs() do
                 -- A large partition comes as uint64_t cdata: as a number,
@@ -1217,8 +1219,10 @@ function M.apply(cfg)
         error('broker: needs wal.mode write or fsync, not none', 0)
     end
     if not box.info.ro then
+        local sync = ha.enabled()
         local s = box.schema.space.create('broker_messages', {
             if_not_exists = true,
+            is_sync = sync,
             format = {
                 { name = 'topic', type = 'string' },
                 { name = 'partition', type = 'unsigned' },
@@ -1237,6 +1241,7 @@ function M.apply(cfg)
             if_not_exists = true })
         s = box.schema.space.create('broker_partitions', {
             if_not_exists = true,
+            is_sync = sync,
             format = {
                 { name = 'topic', type = 'string' },
                 { name = 'partition', type = 'unsigned' },
@@ -1247,6 +1252,7 @@ function M.apply(cfg)
         s:create_index('primary', { parts = { 'topic', 'partition' }, if_not_exists = true })
         s = box.schema.space.create('broker_cursors', {
             if_not_exists = true,
+            is_sync = sync,
             format = {
                 { name = 'group', type = 'string' },
                 { name = 'topic', type = 'string' },
@@ -1258,6 +1264,7 @@ function M.apply(cfg)
             if_not_exists = true })
         s = box.schema.space.create('broker_acks', {
             if_not_exists = true,
+            is_sync = sync,
             format = {
                 { name = 'group', type = 'string' },
                 { name = 'topic', type = 'string' },

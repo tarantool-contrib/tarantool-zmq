@@ -63,7 +63,7 @@ table, from the same checks. The codes added to stage 1's:
 |---|---|
 | `STALE_TOKEN` | ACK or NACK of a token that is not the current delivery of a taken message: its deadline has passed, a NACK ended it, or the message was delivered again since |
 | `SEQ_CONFLICT` | `seq` of this producer is kept with another queue or payload |
-| `CONFLICT` | the transaction was aborted by conflicts 32 times in a row; nothing changed, it can be sent again |
+| `CONFLICT` | the transaction was aborted by conflicts 32 times in a row (in about 1.3 s: the first run again at once, the next ones after a pause that doubles, up to 50 ms); nothing changed, it can be sent again |
 
 ## States
 
@@ -154,7 +154,10 @@ delivered twice. The same holds between an ACK or a NACK and the expiry of
 one delivery, which the expiry fiber does in a transaction of its own: one
 of them commits, the other runs again and finds the row changed (a test
 holds both at a barrier before their commits). The row ends in one state,
-and an ACK or NACK that lost is refused.
+and an ACK or NACK that lost is refused. PUT, ACK, NACK and the expiry
+read at `read-confirmed` (since stage 3): one of them that finds a change
+of its row still committing conflicts and runs again, rather than answer
+from a change that may yet be rolled back ([README-ha.md](README-ha.md)).
 
 **The visibility timeout is a deadline on the broker's wall clock**, set by
 TAKE from the policy of the queue and stored in the row, as an absolute

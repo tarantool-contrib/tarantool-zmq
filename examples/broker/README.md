@@ -9,6 +9,8 @@ Every guarantee below is a guarantee of a single Tarantool instance: there
 is no replica and no failover. HA is stage 3 (#12).
 
 Stage 2 (#11), queues with delivery tokens, a visibility timeout and a DLQ: [README-queues.md](README-queues.md).
+Stage 3 (#12), HA on a replicaset with leader election and synchronous
+replication: [README-ha.md](README-ha.md).
 
 | File | |
 |---|---|
@@ -93,14 +95,19 @@ A failure is `{id, ok = false, code, message, ...}`. The codes are stable:
 | `SEQ_CONFLICT` | `seq` (in the reply) of this producer is kept with another topic, partition or payload |
 | `OFFSET_EXPIRED` | the offset, or the cursor of the group, is below `earliest` (in the reply), the first offset that retention kept |
 | `OFFSET_OUT_OF_RANGE` | the offset is above `next` (in the reply), the offset the next message gets; COMMIT: at or above it |
-| `INTERNAL` | the broker failed (a WAL error, for one); the message says how |
+| `NOT_COMMITTED` | the commit failed and its transaction is rolled back (a WAL write that failed; on a replicaset, also the rollback of the synchronous queue: [README-ha.md](README-ha.md)) |
+| `NOT_LEADER` | on a replicaset only ([README-ha.md](README-ha.md)): this instance is not the writable leader |
+| `INTERNAL` | the broker failed otherwise; the message says how |
 
 `client.lua` adds codes of its own: `TIMEOUT` (no reply to any attempt)
 and `CLOSED` (the client closed while the call waited), each with
-`unknown = true` when the request was sent at least once. A client whose
-key is refused gets no reply at all, only `TIMEOUT`: its handshake failed,
-and libzmq 4.3.5 does not reconnect a socket refused so, also once the key
-is added; such a client must be made anew.
+`unknown = true` when the request was sent at least once and some attempt
+got no reply. A failure of the broker after several attempts has
+`unknown = true` too when another attempt got no reply: the reply speaks
+for its own attempt only. A client whose key is refused gets no reply at
+all, only `TIMEOUT`: its handshake failed, and libzmq 4.3.5 does not
+reconnect a socket refused so, also once the key is added; such a client
+must be made anew.
 
 ## Guarantees
 
@@ -202,7 +209,7 @@ a SEEK to `earliest` or later. Messages are deleted some time after they
 expire: up to an interval later, and later still behind a large backlog.
 
 What the broker does not give: replication, failover, fencing of a stale
-leader (stage 3); push delivery (consumers poll FETCH) and flow control
+leader (stage 3, [README-ha.md](README-ha.md)); push delivery (consumers poll FETCH) and flow control
 beyond the ZeroMQ high-water marks (stage 5). A reply to a client that is
 gone, or whose queue in the ROUTER is full, is dropped by ZeroMQ; the
 client times out and retries.

@@ -1,0 +1,113 @@
+# The broker of stage 3 (README-ha.md): a replicaset of three instances
+# with leader election and synchronous replication. From examples/broker,
+# after `tt package build` in the root of the checkout, one per terminal:
+#
+#   tt run --name broker-a --config config-ha.yaml
+#   tt run --name broker-b --config config-ha.yaml
+#   tt run --name broker-c --config config-ha.yaml
+#
+# The data of each goes to var/lib/<name>/ of the current directory. The
+# leader listens on its own endpoint of the three below; clients connect to
+# all three with immediate = true.
+credentials:
+  users:
+    replicator:
+      # An example: set a password of your own.
+      password: 'secret'
+      roles: [replication]
+
+iproto:
+  advertise:
+    peer:
+      login: replicator
+
+database:
+  # FETCH, and the delivery of a TAKE, read only what is confirmed by the
+  # quorum (read-confirmed), which needs MVCC; the roles refuse to start
+  # without it.
+  use_mvcc_engine: true
+  # A commit waits for the quorum until its transaction is confirmed or
+  # rolled back (by the new leader), not 5 seconds: the role `ha` refuses
+  # less than a day.
+  txn_synchro_timeout: 31536000
+
+compat:
+  # A synchronous transaction that waits long is not rolled back by its
+  # leader alone, which a new leader could yet confirm (README-ha.md):
+  # the role `ha` refuses the old behaviour.
+  replication_synchro_timeout: new
+
+wal:
+  # As in config.yaml: a commit is in the WAL of the quorum; with fsync,
+  # synced to the disk of each of them too.
+  mode: write
+
+replication:
+  failover: election
+  election_mode: candidate
+  # A leader that loses the quorum resigns within 2 * replication.timeout,
+  # before another one can be elected.
+  election_fencing_mode: strict
+  # 2 of 3: one instance may be down.
+  synchro_quorum: 2
+
+# `ha` after `broker` and `queue`: it makes their spaces synchronous, and
+# zmq.role last, so that the schema exists before the socket opens.
+roles: [broker, queue, ha, zmq.role]
+
+roles_cfg:
+  broker:
+    retention:
+      ttl: 604800
+      max_messages: 1000000
+      interval: 1
+  queue:
+    default: {visibility_timeout: 30, max_attempts: 5, acked_retention: 3600}
+
+groups:
+  g:
+    replicasets:
+      r:
+        instances:
+          broker-a:
+            iproto: {listen: [{uri: '127.0.0.1:3311'}]}
+            roles_cfg:
+              zmq.role:
+                on_change: ha.on_change
+                sockets:
+                  broker:
+                    type: router
+                    bind: 'tcp://127.0.0.1:5591'
+                    when: rw            # the leader listens; it is not fencing
+                    handler: ha.handle  # the fencing: README-ha.md
+                    on_error: broker.on_error
+                    decode: true
+                    workers: 64
+          broker-b:
+            iproto: {listen: [{uri: '127.0.0.1:3312'}]}
+            roles_cfg:
+              zmq.role:
+                on_change: ha.on_change
+                sockets:
+                  broker:
+                    type: router
+                    bind: 'tcp://127.0.0.1:5592'
+                    when: rw
+                    handler: ha.handle
+                    on_error: broker.on_error
+                    decode: true
+                    workers: 64
+          broker-c:
+            iproto: {listen: [{uri: '127.0.0.1:3313'}]}
+            roles_cfg:
+              zmq.role:
+                on_change: ha.on_change
+                sockets:
+                  broker:
+                    type: router
+                    bind: 'tcp://127.0.0.1:5593'
+                    when: rw
+                    handler: ha.handle
+                    on_error: broker.on_error
+                    decode: true
+                    workers: 64

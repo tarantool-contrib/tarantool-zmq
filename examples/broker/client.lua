@@ -18,6 +18,14 @@
 -- the refusal, and the calls time out; a new client is needed once the
 -- key is a principal's.
 --
+-- Against the replicaset of config-ha.yaml (README-ha.md), `connect` is
+-- the list of the endpoints of every instance, with `options =
+-- {immediate = true}` (which also drops the replies not read yet when a
+-- connection ends: retries cover it). A NOT_LEADER reply is sent again,
+-- after `backoff` seconds, as an attempt of its own; a failure that
+-- answers one attempt while another attempt got no answer has
+-- `unknown = true`, as that one may have been done.
+--
 --   local client = require('client')
 --   local c = assert(client.new({ connect = 'tcp://127.0.0.1:5590',
 --       server_key = broker_public, public_key = my_public, secret_key = my_secret }))
@@ -31,9 +39,11 @@ local zmq = require('zmq')
 local mp = msgpack.new()
 
 ---@class broker.ClientOpts
----@field connect string the endpoint of the broker
+---@field connect string|string[] the endpoint of the broker, or those of every instance of its replicaset
 ---@field timeout? number seconds to wait for a reply to each attempt, 1 by default
 ---@field retries? integer attempts after the first one, 3 by default
+---@field backoff? number seconds to wait after a NOT_LEADER before the next attempt, 0.1 by default
+---@field options? zmq.SocketOpts more options of the socket (`immediate = true` for a replicaset)
 ---@field context? zmq.Context the context of the socket, the default one if nil
 ---@field server_key? string CURVE: the broker's public key, Z85; the three keys go together, or none is given
 ---@field public_key? string CURVE: the client's public key, Z85: that of its principal
@@ -65,6 +75,7 @@ local mp = msgpack.new()
 ---@field socket broker.Socket the DEALER
 ---@field timeout number
 ---@field retries integer
+---@field backoff number
 ---@field pending table<integer, broker.Channel> internal: the channels of the calls waiting, by id
 ---@field package last_id integer
 local Client = {}
@@ -112,6 +123,9 @@ function M.new(opts)
     elseif server_key ~= nil or public_key ~= nil or secret_key ~= nil then
         error('client: server_key, public_key and secret_key: all three, or none', 2)
     end
+    for k, v in pairs(opts.options or {}) do
+        sopts[k] = v
+    end
     local sock, err = ctx:socket('dealer', sopts)
     if sock == nil then
         return nil, err
@@ -120,6 +134,7 @@ function M.new(opts)
         socket = sock --[[@as broker.Socket]],
         timeout = opts.timeout or 1,
         retries = opts.retries or 3,
+        backoff = opts.backoff or 0.1,
         pending = {},
         last_id = 0,
     }, Client)
@@ -127,34 +142,50 @@ function M.new(opts)
     return self
 end
 
----The attempts of a request: the reply, or nil; and whether any attempt
----was sent.
+---The attempts of a request: the reply (the last NOT_LEADER when every
+---attempt got one), or nil; the attempts sent; and the replies that said
+---their attempt did nothing (a NOT_LEADER without `unknown`).
 ---@param self broker.Client
+---@param id integer
 ---@param frame string
 ---@param ch broker.Channel
 ---@return table? reply
----@return boolean sent
-local function attempts(self, frame, ch)
-    local sent = false
-    for _ = 0, self.retries do
+---@return integer sent
+---@return integer refused
+local function attempts(self, id, frame, ch)
+    local sent, refused = 0, 0
+    local last
+    for attempt = 0, self.retries do
         if self.socket:is_closed() then
             break
         end
+        -- A reply takes the call out of pending: back in for this attempt.
+        self.pending[id] = ch
         local deadline = fiber.clock() + self.timeout
         if self.socket:send(frame, self.timeout) then
-            sent = true
+            sent = sent + 1
         end
         -- Whether the send went or not: a reply to an earlier attempt may
         -- have come meanwhile, or come in the rest of this attempt.
         local reply = ch:get(math.max(0, deadline - fiber.clock()))
-        if reply ~= nil then
-            return reply, sent
+        if reply ~= nil and reply.code ~= 'NOT_LEADER' then
+            return reply, sent, refused
         end
-        if ch:is_closed() then
+        if reply ~= nil then
+            -- Not the leader: the next attempt goes to another instance,
+            -- or to this one when it is the leader again.
+            last = reply
+            if not reply.unknown then
+                refused = refused + 1
+            end
+            if attempt < self.retries then
+                fiber.sleep(self.backoff)
+            end
+        elseif ch:is_closed() then
             break
         end
     end
-    return nil, sent
+    return last, sent, refused
 end
 
 ---Send `[id, op, args...]` and wait for its reply, with retries. Raises
@@ -171,17 +202,26 @@ function Client:request(op, ...)
     -- a retry is still this request.
     local frame = mp.encode({ id, op, ... })
     local ch = fiber.channel(1) --[[@as broker.Channel]]
-    self.pending[id] = ch
-    local ok, reply, sent = pcall(attempts, self, frame, ch)
+    local ok, reply, sent, refused = pcall(attempts, self, id, frame, ch)
     self.pending[id] = nil
     if not ok then
         error(reply, 0)
     end
     if reply == nil then
         local closed = self.socket:is_closed() or ch:is_closed()
-        return nil, { code = closed and 'CLOSED' or 'TIMEOUT', unknown = sent }
+        return nil, { code = closed and 'CLOSED' or 'TIMEOUT', unknown = sent > refused }
     end
     if not reply.ok then
+        -- The attempts that this reply and the refusals account for: any
+        -- other one got no reply, or a NOT_LEADER with `unknown`, and may
+        -- have been done.
+        local answered = refused
+        if reply.code ~= 'NOT_LEADER' then
+            answered = answered + 1
+        end
+        if sent > answered then
+            reply.unknown = true
+        end
         return nil, reply
     end
     return reply

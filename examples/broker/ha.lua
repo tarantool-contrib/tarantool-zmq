@@ -1,0 +1,344 @@
+-- The HA layer of examples/broker, stage 3: the broker and the queues on a
+-- Tarantool 3 replicaset with leader election and synchronous replication.
+--
+-- It is a Tarantool 3 role (validate, apply, stop) and the handler of the
+-- broker's ROUTER socket in config-ha.yaml: `handle(request)` checks that
+-- this instance is the writable leader, hands the request to
+-- queue.handle() (which hands the stream operations to broker.handle()),
+-- and checks again right before it returns the reply, so that an instance
+-- that stopped being the leader meanwhile delivers and acknowledges
+-- nothing. README-ha.md states every guarantee; this file is the
+-- implementation of the fencing, of the error codes of a synchronous
+-- commit and of the schema setup on a new leader.
+--
+-- With the role `ha` in the config, broker.lua and queue.lua make their
+-- spaces synchronous (`is_sync`): a commit returns only once a quorum of
+-- the replicaset has the transaction (README-ha.md, Guarantees).
+local fiber = require('fiber')
+local log = require('log')
+
+local M = {}
+
+---Test hooks, nil in production.
+---@class ha.TestHooks
+---@field before_reply? fun(request: table, reply: table) runs after the operation is done, before the last check of the leader; may yield
+
+---@type ha.TestHooks
+M.test_hooks = {}
+
+---@class ha.Watcher
+---@field unregister fun(self: ha.Watcher)
+
+-- The spaces of broker.lua and queue.lua, all synchronous under the role.
+local SPACES = { 'broker_messages', 'broker_partitions', 'broker_cursors',
+    'broker_acks', 'broker_queue' }
+
+-- The operations that change nothing: a NOT_LEADER in place of their
+-- reply leaves no unknown outcome.
+local READS = { FETCH = true, CURSOR = true }
+
+-- Replies that the last check lets through, leader or not: they hold
+-- whatever the instance is (BAD_REQUEST), or say that nothing was done
+-- (NOT_COMMITTED: the transaction was rolled back, for good).
+local KEEP = { BAD_REQUEST = true, NOT_COMMITTED = true, NOT_LEADER = true }
+
+-- Errors of a transaction that rolled it back, for good: nothing of it is
+-- or will be committed anywhere.
+local ROLLED_BACK = {
+    [box.error.SYNC_ROLLBACK] = true,   -- a ROLLBACK, or the PROMOTE of a new leader
+    [box.error.SYNC_QUEUE_FULL] = true, -- refused before the WAL write
+    [box.error.WAL_IO] = true,          -- the WAL write failed
+    [box.error.TXN_ROLLBACK] = true,
+}
+
+-- Errors that say that this instance cannot write: the transaction was
+-- refused before its WAL write.
+local NOT_WRITABLE = {
+    [box.error.READONLY] = true,
+    [box.error.SYNC_QUEUE_FOREIGN] = true,
+    [box.error.SYNC_QUEUE_UNCLAIMED] = true,
+    [box.error.NOT_LEADER] = true,
+}
+
+-- Errors of a commit that stopped waiting while the transaction stays in
+-- the synchronous queue: it may yet be confirmed or rolled back. So does
+-- one of a fiber cancelled (FiberIsCancelled, which has no code). The role
+-- requires the config under which the first does not happen (apply()),
+-- and nothing cancels a handler, but a reply to one says that the outcome
+-- is unknown.
+local DETACHED = { [box.error.SYNC_TIMEOUT] = true }
+
+-- A commit must wait for the quorum until the transaction is confirmed or
+-- rolled back: database.txn_synchro_timeout at least this (seconds).
+local MIN_SYNCHRO_TIMEOUT = 86400
+
+-- The local "serving" flag: set when this instance becomes the writable
+-- leader (on_change, apply), cleared when it stops being so and when a
+-- check fails. Requests are refused while it is false. It is not the
+-- fencing: every request checks the instance itself as well.
+local serving = false
+
+---@type ha.Watcher?
+local watcher
+
+---@param code string
+---@param message string
+---@param extra? table
+---@return table
+local function failure(code, message, extra)
+    local reply = { ok = false, code = code, message = message }
+    for k, v in pairs(extra or {}) do
+        reply[k] = v
+    end
+    return reply
+end
+
+---@param id any
+---@param unknown boolean the operation may have changed something
+---@param message? string
+---@return table
+local function not_leader(id, unknown, message)
+    local reply = failure('NOT_LEADER', message or 'this instance is not the writable leader')
+    reply.id = id
+    if unknown then
+        reply.unknown = true
+    end
+    return reply
+end
+
+---Whether this instance is the writable leader, by what it knows now:
+---writable (`box.info.ro` false) and the owner of the synchronous queue
+---(`box.info.synchro.queue.owner`, set by its PROMOTE). Neither is a lease:
+---a leader cut off from the others learns of a new leader only when it
+---hears from it, or resigns by election fencing.
+---@return boolean
+function M.is_leader()
+    local info = box.info
+    return not info.ro and info.synchro.queue.owner == info.id
+end
+
+---Whether the replicaset has registered as many instances as its quorum
+---(`box.info.synchro.quorum`). The first instance of a new replicaset is
+---its leader before the others join; a synchronous commit of it would wait
+---for a quorum that does not exist yet, and hold up the joins of the
+---others, which queue behind it in the synchronous queue: a deadlock. So
+---the leader takes no request until then.
+---@return boolean
+local function quorum_registered()
+    return box.space._cluster:count() >= box.info.synchro.quorum
+end
+
+---Whether the spaces are synchronous: the role `ha` is in the config of
+---this instance. broker.lua and queue.lua read it when they create them.
+---An instance started with box.cfg() alone (the benches of stages 1 and 2)
+---has no config: no role `ha`.
+---@return boolean
+function M.enabled()
+    local ok, config = pcall(require, 'config')
+    if not ok or config:info().status == 'uninitialized' then
+        return false
+    end
+    for _, name in ipairs(config:get('roles') or {}) do
+        if name == 'ha' then
+            return true
+        end
+    end
+    return false
+end
+
+---The reply of the broker to the error `err` of a transaction (raised by a
+---statement or by box.commit()), which is rolled back: NOT_COMMITTED when it
+---is rolled back for good, NOT_LEADER when this instance could not write,
+---INTERNAL otherwise (with `unknown = true` when the transaction may still
+---commit). Used by broker.lua and queue.lua with or without the role.
+---@param err any
+---@return table
+function M.error_reply(err)
+    local code = type(err) == 'cdata' and box.error.is(err) and err.code or nil
+    if code ~= nil and ROLLED_BACK[code] then
+        return failure('NOT_COMMITTED', tostring(err))
+    end
+    if code ~= nil and NOT_WRITABLE[code] then
+        return failure('NOT_LEADER', tostring(err))
+    end
+    log.error('broker: %s', tostring(err))
+    if (code ~= nil and DETACHED[code]) or
+        (type(err) == 'cdata' and box.error.is(err) and err.type == 'FiberIsCancelled') then
+        return failure('INTERNAL', tostring(err), { unknown = true })
+    end
+    return failure('INTERNAL', tostring(err))
+end
+
+---The message of a TAKE reply, read again at read-confirmed: delivered
+---only if the claim is confirmed, still the one of `reply.token`, and its
+---deadline not passed (a commit that waited longer than the visibility
+---timeout delivers nothing: the message comes back by expiry).
+---@param reply table
+---@return table
+local function confirmed_take(reply)
+    box.begin({ txn_isolation = 'read-confirmed' })
+    local t = box.space.broker_queue:get({ reply.msg_id })
+    local now = fiber.time()
+    box.commit()
+    if t == nil or t.state ~= 'taken' or t.token ~= reply.token or t.at <= now then
+        log.warn('ha: TAKE of %s: the claim is over before its reply; not delivered',
+            tostring(reply.msg_id))
+        return { ok = true, id = reply.id }
+    end
+    return reply
+end
+
+---The handler of the broker's ROUTER socket under the role (config-ha.yaml):
+---as queue.handle(), between two checks of the leader. A request that
+---comes while this instance is not the serving leader gets NOT_LEADER and
+---is not handled. After the operation, right before the reply is returned
+---(and then sent by serve()), the check is made again: if it fails, the
+---reply is NOT_LEADER instead, with `unknown = true` for an operation
+---that may have changed something, and the instance stops serving.
+---@param request any
+---@return table?
+function M.handle(request, ...)
+    local id, op
+    if type(request) == 'table' then
+        id, op = request[1], request[2]
+    end
+    if not (serving and M.is_leader()) then
+        return not_leader(id, false)
+    end
+    if not quorum_registered() then
+        return not_leader(id, false, 'the replicaset has fewer instances than its quorum yet')
+    end
+    local reply = require('queue').handle(request, ...)
+    if reply == nil then
+        return nil
+    end
+    local hook = M.test_hooks.before_reply
+    if hook ~= nil then
+        hook(request, reply)
+    end
+    if KEEP[reply.code] then
+        return reply
+    end
+    if op == 'TAKE' and reply.ok and reply.token ~= nil then
+        reply = confirmed_take(reply)
+    end
+    -- The check: nothing yields from here to the return.
+    if not (serving and M.is_leader()) then
+        serving = false
+        return not_leader(id, reply.ok == true and not READS[op])
+    end
+    return reply
+end
+
+---Make synchronous the spaces of the broker and the queues that were made
+---before the role was in the config (on a writable instance).
+local function make_sync()
+    for _, name in ipairs(SPACES) do
+        local s = box.space[name]
+        if s ~= nil and not s.is_sync then
+            log.info('ha: making the space %s synchronous', name)
+            s:alter({ is_sync = true })
+        end
+    end
+end
+
+---Make the spaces of the broker and the queues (on a writable instance),
+---by the apply of their roles, which made none while the instance was
+---read-only, and make them synchronous.
+local function ensure_schema()
+    local config = require('config')
+    local roles_cfg = config:get('roles_cfg') or {}
+    for _, name in ipairs(config:get('roles') or {}) do
+        if name == 'broker' or name == 'queue' then
+            require(name).apply(roles_cfg[name])
+        end
+    end
+    make_sync()
+end
+
+---The hook of zmq.role on a change of the mode (`on_change: ha.on_change`):
+---on `rw` the schema is set up and the instance serves, on `ro` it stops.
+---The role calls it before it opens the `when: rw` sockets and after it
+---closes them. It is not the fencing: the role learns of the change after
+---it happened; handle() checks the instance itself.
+---@param _old string
+---@param new string
+function M.on_change(_old, new)
+    if new ~= 'rw' then
+        serving = false
+        return
+    end
+    local ok, err = pcall(ensure_schema)
+    if not ok then
+        log.error('ha: the schema of a new leader: %s', tostring(err))
+        serving = false
+        return
+    end
+    serving = M.is_leader()
+end
+
+---Whether the instance serves: the local flag, for tests and monitoring.
+---@return boolean
+function M.serving()
+    return serving
+end
+
+---Role: check the config of the role: nothing yet.
+---@param cfg? table
+function M.validate(cfg)
+    if cfg ~= nil and (type(cfg) ~= 'table' or next(cfg) ~= nil) then
+        error('ha: the role has no options', 0)
+    end
+end
+
+---Role: check that the instance gives what the guarantees need, set the
+---schema up when it is writable, and serve if it is the leader.
+---@param cfg? table
+function M.apply(cfg)
+    M.validate(cfg)
+    if not box.cfg.memtx_use_mvcc_engine then
+        error('ha: needs database.use_mvcc_engine = true', 0)
+    end
+    if box.cfg.election_mode == 'off' then
+        error('ha: needs replication.failover = election (election_mode is off)', 0)
+    end
+    -- The old behaviour rolls a transaction back when it waits longer than
+    -- replication.synchro_timeout, which the new leader may yet confirm:
+    -- a NOT_COMMITTED would then be a lie.
+    if not require('compat').replication_synchro_timeout:is_new() then
+        error('ha: needs compat.replication_synchro_timeout = new', 0)
+    end
+    if box.cfg.txn_synchro_timeout < MIN_SYNCHRO_TIMEOUT then
+        error(('ha: needs database.txn_synchro_timeout >= %d: a commit must wait ' ..
+            'until its transaction is confirmed or rolled back'):format(MIN_SYNCHRO_TIMEOUT), 0)
+    end
+    -- `broker` and `queue` are applied before: their spaces exist when the
+    -- instance is writable.
+    if not box.info.ro then
+        make_sync()
+    end
+    serving = M.is_leader()
+    if watcher == nil then
+        -- The flag comes back when the instance is the leader again with
+        -- no change of the mode that zmq.role saw (rw, ro and rw again
+        -- between two of its events).
+        watcher = box.watch('box.status', function()
+            local role = require('zmq.role')
+            if not serving and role.mode() == 'rw' and M.is_leader() and
+                box.space.broker_messages ~= nil then
+                serving = true
+            end
+        end) --[[@as ha.Watcher]]
+    end
+end
+
+---Role: stop serving.
+function M.stop()
+    serving = false
+    if watcher ~= nil then
+        watcher:unregister()
+        watcher = nil
+    end
+end
+
+return M

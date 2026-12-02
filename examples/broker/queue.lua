@@ -16,6 +16,9 @@ local ffi = require('ffi')
 local fiber = require('fiber')
 local log = require('log')
 local authz = require('authz')
+-- Stage 3 (README-ha.md): the codes of a failed commit, and whether the
+-- spaces are synchronous (the role `ha` is in the config).
+local ha = require('ha')
 
 local DLQ_SUFFIX = '.dlq'
 local MAX_NAME = 255                 -- bytes of a producer id
@@ -160,18 +163,24 @@ local function is_conflict(err)
 end
 
 ---fn(...) in one transaction, committed before it returns. fn makes no
----change when it returns a failure, so a failure commits nothing. The
----transaction reads at read-committed: it sees the changes whose WAL write
----is in progress (a claim of another TAKE, say) and commits after them,
----and is rolled back with them if they are. One that MVCC aborts by a
----conflict changed nothing and is run again, MAX_TRIES times at most.
+---change when it returns a failure, so a failure commits nothing. A TAKE
+---reads at read-committed: it sees the changes whose commit is in progress
+---(a claim of another TAKE, say) and commits after them, and is rolled
+---back with them if they are. The others read at read-confirmed, so that a
+---reply that rests on a read alone (the duplicate of an ACK) never rests
+---on a change that may yet be rolled back (README-ha.md); one that would
+---change a row whose change is in progress conflicts and runs again. One
+---that MVCC aborts by a conflict changed nothing and is run again,
+---MAX_TRIES times at most (in 1.3 s at most). Any other error is the
+---failure of ha.error_reply().
 ---@param op string
 ---@param fn fun(...): queue.Reply
 ---@return queue.Reply
 local function transaction(op, fn, ...)
-    for _ = 1, MAX_TRIES do
+    local isolation = op == 'TAKE' and 'read-committed' or 'read-confirmed'
+    for try = 1, MAX_TRIES do
         local res = pack(pcall(function(...)
-            box.begin({ txn_isolation = 'read-committed' })
+            box.begin({ txn_isolation = isolation })
             local reply = fn(...)
             local hook = M.test_hooks.before_commit
             if hook ~= nil then
@@ -187,10 +196,17 @@ local function transaction(op, fn, ...)
             return res[2]
         end
         if not is_conflict(res[2]) then
-            error(res[2], 0)
+            return ha.error_reply(res[2])
         end
         M.conflicts = M.conflicts + 1
-        fiber.yield()
+        -- Again at once the first time, then after a pause that doubles:
+        -- the change it conflicted with may wait for the quorum of a
+        -- replicaset (README-ha.md), for milliseconds.
+        if try == 1 then
+            fiber.yield()
+        else
+            fiber.sleep(math.min(0.0005 * 2 ^ (try - 2), 0.05))
+        end
     end
     return failure('CONFLICT', ('%s conflicted %d times; nothing changed'):format(op, MAX_TRIES))
 end
@@ -423,7 +439,8 @@ end
 local function expiry_loop()
     fiber.name('queue.expiry')
     while true do
-        if box.space.broker_queue ~= nil then
+        -- Not on a replica: only the leader writes.
+        if box.space.broker_queue ~= nil and not box.info.ro then
             local ok, err = pcall(expire, fiber.time())
             fiber.testcancel()
             if not ok then
@@ -716,7 +733,7 @@ function M.apply(cfg)
             { name = 'acked_retention', type = 'number', is_nullable = true },
         }
         local s = box.schema.space.create('broker_queue', { if_not_exists = true,
-            format = format })
+            is_sync = ha.enabled(), format = format })
         -- A space made by an earlier version of this file: the fields it
         -- lacks are nullable, at the end, so the format can grow.
         if #s:format() < #format then

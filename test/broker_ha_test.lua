@@ -1,0 +1,483 @@
+-- The broker of examples/broker on a replicaset (stage 3, README-ha.md):
+-- three instances a, b and c of luatest's, with leader election in manual
+-- mode (a test chooses the leader with box.ctl.promote()), synchronous
+-- replication with a quorum of 2, and the roles broker, queue, ha and
+-- zmq.role, whose ROUTER listens on the leader only (`when: rw`). The
+-- clients of examples/broker in the test process connect to the three
+-- endpoints with `immediate = true`, or to one of them.
+--
+-- Every test has a cluster of its own: they change the leader and the
+-- replication of the instances.
+local t = require('luatest')
+local cbuilder = require('luatest.cbuilder')
+local cluster = require('luatest.cluster')
+local fiber = require('fiber')
+local fio = require('fio')
+local zmq = require('zmq')
+
+local root = fio.dirname(fio.dirname(fio.abspath(debug.getinfo(1, 'S').source:sub(2))))
+local example = fio.pathjoin(root, 'examples', 'broker')
+---@diagnostic disable-next-line: inject-field
+package.path = example .. '/?.lua;' .. package.path
+local client = require('client')
+local queue_client = require('queue_client')
+
+local g = t.group('broker_ha')
+
+local NAMES = { 'a', 'b', 'c' }
+
+local seq = 0
+
+---A name no other test (nor repeat of a test) uses.
+---@param prefix string
+---@return string
+local function unique(prefix)
+    seq = seq + 1
+    return ('%s-%s-%d'):format(prefix, tostring(fiber.time64()), seq)
+end
+
+---Free tcp ports of 127.0.0.1 from 20000 to 28999, from a random base.
+---@param n integer
+---@return integer[]
+local function free_ports(n)
+    local ctx = zmq.context()
+    local r = require('digest').urandom(2)
+    local port = 20000 + (r:byte(1) * 256 + r:byte(2)) % 9000
+    local ports = {}
+    while #ports < n do
+        port = 20000 + (port - 20000 + 1) % 9000
+        local s = ctx:socket('pull', { bind = 'tcp://127.0.0.1:' .. port, linger = 0 })
+        if s ~= nil then
+            s:close(0)
+            ports[#ports + 1] = port
+        end
+    end
+    ctx:term(0)
+    return ports
+end
+
+---The config: a replicaset of a, b and c, each with the ROUTER of the
+---broker on its own endpoint, open on the leader only.
+---@param endpoints table<string, string>
+---@return table
+local function make_config(endpoints)
+    local b = cbuilder:new()
+        :set_global_option('database.use_mvcc_engine', true)
+        :set_global_option('database.txn_synchro_timeout', 365 * 86400)
+        :set_global_option('compat.replication_synchro_timeout', 'new')
+        :set_global_option('replication.failover', 'election')
+        :set_global_option('replication.election_mode', 'manual')
+        :set_global_option('replication.election_fencing_mode', 'strict')
+        :set_global_option('replication.synchro_quorum', 2)
+        :set_global_option('replication.timeout', 0.5)
+        :set_global_option('replication.election_timeout', 1)
+        :set_global_option('roles', { 'broker', 'queue', 'ha', 'zmq.role' })
+        :set_global_option('roles_cfg', {
+            broker = { retention = { interval = 0.05 } },
+            queue = { expiry_interval = 0.05, default = { visibility_timeout = 1 } },
+        })
+        :use_group('g')
+        :use_replicaset('r')
+    for _, name in ipairs(NAMES) do
+        b:add_instance(name, { roles_cfg = { ['zmq.role'] = {
+            on_change = 'ha.on_change',
+            -- The held handlers of the tests keep the listener of an old
+            -- leader open until they reply.
+            stop_timeout = 30,
+            sockets = { broker = {
+                type = 'router', bind = endpoints[name], handler = 'ha.handle',
+                on_error = 'broker.on_error', decode = true, workers = 32,
+                when = 'rw',
+            } },
+        } } })
+    end
+    return b:config()
+end
+
+---Whether `name` is the leader that serves: writable, the owner of the
+---synchronous queue, `ha` serving and its listener open.
+---@param cg table
+---@param name string
+---@return boolean
+local function serves(cg, name)
+    return cg.cluster[name]:exec(function()
+        local status = require('zmq.role').status().broker
+        return require('ha').serving() and require('ha').is_leader() and
+            status ~= nil and status.state == 'open' and box.space.broker_queue ~= nil
+    end)
+end
+
+---Make `name` the leader, and wait until it serves. An election that
+---fails is tried again: one started before the instances are connected,
+---or by an instance whose vclock is behind that of a voter (it catches up
+---once the old leader, which saw the new term, stops writing).
+---@param cg table
+---@param name string
+local function promote(cg, name)
+    t.helpers.retrying({ timeout = 30 }, function()
+        cg.cluster[name]:exec(function()
+            box.ctl.promote()
+        end)
+    end)
+    t.helpers.retrying({ timeout = 15 }, function()
+        t.assert(serves(cg, name), name .. ' serves')
+    end)
+end
+
+---Wait until `name` is read-only.
+---@param cg table
+---@param name string
+local function wait_ro(cg, name)
+    t.helpers.retrying({ timeout = 15 }, function()
+        t.assert(cg.cluster[name]:exec(function()
+            return box.info.ro
+        end), name .. ' is read-only')
+    end)
+end
+
+---Hold on `name`, in ha.handle(), every request with an argument equal to
+---`key`, after the operation and before the last check of the leader,
+---until release(): `_G.ha_held` counts them.
+---@param cg table
+---@param name string
+---@param key string
+local function hold(cg, name, key)
+    cg.cluster[name]:exec(function(k)
+        local f = package.loaded.fiber
+        rawset(_G --[[@as table]], 'ha_held', 0)
+        rawset(_G --[[@as table]], 'ha_release', false)
+        require('ha').test_hooks.before_reply = function(request)
+            for i = 3, #request do
+                if request[i] == k then
+                    rawset(_G --[[@as table]], 'ha_held', rawget(_G --[[@as table]], 'ha_held') + 1)
+                    while not rawget(_G --[[@as table]], 'ha_release') do
+                        f.sleep(0.01)
+                    end
+                    return
+                end
+            end
+        end
+    end, { key })
+end
+
+---@param cg table
+---@param name string
+---@param n integer
+local function wait_held(cg, name, n)
+    t.helpers.retrying({ timeout = 10 }, function()
+        t.assert_equals(cg.cluster[name]:exec(function()
+            return rawget(_G --[[@as table]], 'ha_held')
+        end), n)
+    end)
+end
+
+---@param cg table
+---@param name string
+local function release(cg, name)
+    cg.cluster[name]:exec(function()
+        rawset(_G --[[@as table]], 'ha_release', true)
+    end)
+end
+
+---The options of a client of the replicaset: the three endpoints,
+---`immediate = true`, and retries enough for a failover; with `name`, of
+---that instance alone: one attempt, a long timeout, and no `immediate`,
+---whose connection drops the replies not read yet when it ends (an old
+---leader closes its listener right after its last replies).
+---@param cg table
+---@param name? string
+---@return broker.ClientOpts
+local function client_opts(cg, name)
+    if name ~= nil then
+        return { connect = cg.endpoints[name], context = cg.ctx, timeout = 20, retries = 0 }
+    end
+    return { connect = cg.all, context = cg.ctx, options = { immediate = true },
+        timeout = 0.5, retries = 40, backoff = 0.05 }
+end
+
+---@param cg table
+---@param name? string
+---@return broker.Client
+local function new_client(cg, name)
+    local c = assert(client.new(client_opts(cg, name)))
+    table.insert(cg.clients, c)
+    return c
+end
+
+---@param cg table
+---@param name? string
+---@return queue.Client
+local function new_queue_client(cg, name)
+    local q = assert(queue_client.new(client_opts(cg, name)))
+    table.insert(cg.clients, q.client)
+    return q
+end
+
+---Run fn(...) in a fiber: a channel that gets the table of its results.
+---@param fn function
+---@return table
+local function go(fn, ...)
+    local ch = fiber.channel(1)
+    local args = { n = select('#', ...), ... }
+    fiber.create(function()
+        ch:put({ fn(unpack(args, 1, args.n)) })
+    end)
+    return ch
+end
+
+---The results of a fiber of go(), waited for 10 s at most.
+---@param ch table
+---@return table
+local function result(ch)
+    local res = ch:get(10)
+    t.assert(res, 'the call returned')
+    return res
+end
+
+g.before_each(function(cg)
+    local ports = free_ports(#NAMES)
+    cg.endpoints, cg.all = {}, {}
+    for i, name in ipairs(NAMES) do
+        cg.endpoints[name] = 'tcp://127.0.0.1:' .. ports[i]
+        cg.all[i] = cg.endpoints[name]
+    end
+    local lua_path = example .. '/?.lua;' .. (os.getenv('LUA_PATH') or ';')
+    cg.cluster = cluster:new(make_config(cg.endpoints), { env = { LUA_PATH = lua_path } },
+        { auto_cleanup = false })
+    cg.cluster:start()
+    promote(cg, 'a')
+    cg.ctx = zmq.context({ linger = 0 })
+    cg.clients = {}
+end)
+
+g.after_each(function(cg)
+    for _, c in ipairs(cg.clients or {}) do
+        c:close()
+    end
+    if cg.ctx ~= nil then
+        cg.ctx:term(0)
+    end
+    cg.cluster:drop()
+end)
+
+-- The leader loses its quorum while a publish waits for it; another
+-- instance becomes the leader without that publish: it is rolled back, and
+-- gets neither OK nor MSG, on the old leader nor on the new one. The same
+-- for a PUT, and for a TAKE of that PUT.
+g.test_rolled_back_write = function(cg)
+    local c = new_client(cg)
+    local topic, producer, queue = unique('t'), unique('p'), unique('q')
+    t.assert_equals({ c:publish(topic, 0, producer, 1, 'm0') }, { 0, false })
+    -- The quorum goes: b and c stop replicating from a, which stays the
+    -- leader (no election fencing on it: without, it would resign and
+    -- refuse the write, which is not what is tested here).
+    local a_id = cg.cluster.a:exec(function()
+        box.cfg({ election_fencing_mode = 'off' })
+        return box.info.id
+    end)
+    local a_uri = cg.cluster.a:exec(function()
+        return box.cfg.listen[1].uri
+    end)
+    for _, name in ipairs({ 'b', 'c' }) do
+        cg.cluster[name]:exec(function(uri, id)
+            local others = {}
+            for _, peer in ipairs(box.cfg.replication) do
+                if peer.uri ~= uri then
+                    others[#others + 1] = peer
+                end
+            end
+            box.cfg({ replication = others })
+            for _ = 1, 1000 do
+                if box.info.replication[id].upstream == nil then
+                    return
+                end
+                package.loaded.fiber.sleep(0.01)
+            end
+            error('still replicating from a')
+        end, { a_uri, a_id })
+    end
+    local ca = new_client(cg, 'a')
+    local qa = new_queue_client(cg, 'a')
+    local published = go(ca.publish, ca, topic, 0, producer, 2, 'lost')
+    local put = go(qa.put, qa, queue, producer, 1, 'lost')
+    t.helpers.retrying({ timeout = 10 }, function()
+        t.assert_equals(cg.cluster.a:exec(function()
+            return box.info.synchro.queue.len
+        end), 2)
+    end)
+    -- Waiting for the quorum: not delivered (FETCH reads what is
+    -- confirmed; the TAKE commits after the PUT, so waits for it too).
+    t.assert_equals(ca:fetch(topic, 0, 0, 10), { { 0, 'm0' } })
+    local taken = go(qa.take, qa, queue)
+    fiber.sleep(0.2)
+    t.assert_equals(taken:get(0), nil)
+    promote(cg, 'b')
+    -- The PROMOTE of b rolls the writes of a back.
+    local offset, err = unpack(result(published))
+    t.assert_equals(offset, nil)
+    t.assert_covers(err, { code = 'NOT_COMMITTED' })
+    t.assert_equals(err.unknown, nil)
+    local msg_id, perr = unpack(result(put))
+    t.assert_equals(msg_id, nil)
+    t.assert_covers(perr, { code = 'NOT_COMMITTED' })
+    local m, terr = unpack(result(taken))
+    t.assert_equals(m, nil)
+    t.assert_not_equals(terr, nil)
+    t.assert_equals(cg.cluster.a:exec(function(tp)
+        return box.space.broker_messages:count({ tp })
+    end, { topic }), 1)
+    -- The new leader has none of them; their ids are free.
+    t.assert_equals(c:fetch(topic, 0, 0, 10), { { 0, 'm0' } })
+    local q = new_queue_client(cg)
+    t.assert_equals(q:take(queue), nil)
+    t.assert_equals({ c:publish(topic, 0, producer, 3, 'm2') }, { 1, false })
+    t.assert_equals({ c:publish(topic, 0, producer, 2, 'lost') }, { 2, false })
+    t.assert_equals(c:fetch(topic, 0, 0, 10), { { 0, 'm0' }, { 1, 'm2' }, { 2, 'lost' } })
+end
+
+-- The leader commits a publish and is demoted before it replies: it
+-- answers NOT_LEADER, the client sends the publish again with the same
+-- (producer_id, seq), to the new leader, and gets the original offset.
+g.test_retry_across_failover = function(cg)
+    local c = new_client(cg)
+    local topic, producer = unique('t'), unique('p')
+    t.assert_equals({ c:publish(topic, 0, producer, 1, 'm0') }, { 0, false })
+    hold(cg, 'a', topic)
+    local published = go(c.publish, c, topic, 0, producer, 2, 'm1')
+    wait_held(cg, 'a', 1)
+    promote(cg, 'b')
+    wait_ro(cg, 'a')
+    release(cg, 'a')
+    t.assert_equals(published:get(15), { 1, true })
+    t.assert_equals(c:fetch(topic, 0, 0, 10), { { 0, 'm0' }, { 1, 'm1' } })
+    t.assert_equals(cg.cluster.b:exec(function(tp)
+        return box.space.broker_messages:count({ tp })
+    end, { topic }), 2)
+end
+
+-- Publishers that keep publishing while the leader changes twice: every
+-- message is published once, at one offset, whatever the replies lost.
+g.test_publishers_across_failovers = function(cg)
+    local c = new_client(cg)
+    local topic = unique('t')
+    local N, P = 100, 4
+    local results = {}
+    local done = fiber.channel(P)
+    for p = 1, P do
+        fiber.create(function()
+            local producer = ('%s-%d'):format(topic, p)
+            for s = 1, N do
+                local offset, dup_or_err = c:publish(topic, 0, producer, s, producer .. '/' .. s)
+                results[#results + 1] = { producer, s, offset,
+                    offset == nil and dup_or_err or nil }
+                fiber.sleep(0.001)
+            end
+            done:put(true)
+        end)
+    end
+    fiber.sleep(0.2)
+    promote(cg, 'b')
+    fiber.sleep(0.2)
+    promote(cg, 'c')
+    for _ = 1, P do
+        t.assert(done:get(60), 'the publishers are done')
+    end
+    local offsets = {}
+    for _, r in ipairs(results) do
+        t.assert_equals(r[4], nil, ('%s seq %d'):format(r[1], r[2]))
+        t.assert_equals(offsets[r[3]], nil, 'offset ' .. tostring(r[3]) .. ' given twice')
+        offsets[r[3]] = r[1] .. '/' .. r[2]
+    end
+    local messages = {}
+    local from = 0
+    repeat
+        local batch = assert(c:fetch(topic, 0, from, 1000))
+        for _, msg in ipairs(batch) do
+            messages[#messages + 1] = msg
+        end
+        from = from + #batch
+    until #batch == 0
+    t.assert_equals(#messages, N * P)
+    for _, msg in ipairs(messages) do
+        t.assert_equals(offsets[msg[1]], msg[2])
+    end
+end
+
+-- After its demotion, the old leader neither delivers nor acknowledges,
+-- also the requests it took while it led, and while its listener is still
+-- open: they get NOT_LEADER, with `unknown` for those that may have
+-- written; a request that comes after is refused before it is handled.
+g.test_old_leader_fenced = function(cg)
+    local c = new_client(cg)
+    local topic, producer, group = unique('t'), unique('p'), unique('g')
+    t.assert_equals(c:publish_batch(topic, 0, producer, 1, { 'm0', 'm1' }), { 0, 1 })
+    hold(cg, 'a', topic)
+    local ca = new_client(cg, 'a')
+    local fetched = go(ca.fetch, ca, topic, 0, 0, 10)
+    local committed = go(ca.commit, ca, group, topic, 0, 0)
+    local published = go(ca.publish, ca, topic, 0, producer, 3, 'm2')
+    wait_held(cg, 'a', 3)
+    promote(cg, 'b')
+    wait_ro(cg, 'a')
+    t.assert_equals(cg.cluster.a:exec(function()
+        return require('zmq.role').status().broker.state
+    end), 'open')
+    release(cg, 'a')
+    local messages, ferr = unpack(result(fetched))
+    t.assert_equals(messages, nil)
+    t.assert_equals(ferr, { id = ferr.id, ok = false, code = 'NOT_LEADER',
+        message = 'this instance is not the writable leader' })
+    local cursor, cerr = unpack(result(committed))
+    t.assert_equals(cursor, nil)
+    t.assert_covers(cerr, { code = 'NOT_LEADER', unknown = true })
+    local offset, perr = unpack(result(published))
+    t.assert_equals(offset, nil)
+    t.assert_covers(perr, { code = 'NOT_LEADER', unknown = true })
+    -- A request after the demotion: refused before it is handled.
+    t.assert_equals(cg.cluster.a:exec(function(tp)
+        return { require('ha').serving(), require('ha').handle({ 7, 'FETCH', tp, 0, 0, 10 }) }
+    end, { topic }), { false, { id = 7, ok = false, code = 'NOT_LEADER',
+        message = 'this instance is not the writable leader' } })
+    -- The unknown ones, sent again to the new leader: they were done.
+    t.assert_equals({ c:publish(topic, 0, producer, 3, 'm2') }, { 2, true })
+    t.assert_equals(c:cursor(group, topic, 0), 1)
+    t.assert_equals(c:fetch(topic, 0, 0, 10), { { 0, 'm0' }, { 1, 'm1' }, { 2, 'm2' } })
+end
+
+-- The queues: a TAKE that the old leader claimed before its demotion is
+-- not delivered; a TAKE that comes to it after is refused; the message is
+-- not lost: it comes back on the new leader after its visibility timeout
+-- (1 s), and the message that no one took is taken there at once.
+g.test_queue_failover = function(cg)
+    local q = new_queue_client(cg)
+    local queue, producer = unique('q'), unique('p')
+    local id1 = assert(q:put(queue, producer, 1, 'one'))
+    local id2 = assert(q:put(queue, producer, 2, 'two'))
+    hold(cg, 'a', queue)
+    local qa = new_queue_client(cg, 'a')
+    local taken = go(qa.take, qa, queue)
+    wait_held(cg, 'a', 1)
+    promote(cg, 'b')
+    wait_ro(cg, 'a')
+    release(cg, 'a')
+    local m, err = unpack(result(taken))
+    t.assert_equals(m, nil)
+    t.assert_covers(err, { code = 'NOT_LEADER', unknown = true })
+    -- A TAKE after the demotion: refused, nothing claimed.
+    t.assert_covers(cg.cluster.a:exec(function(qn)
+        return require('ha').handle({ 1, 'TAKE', qn })
+    end, { queue }), { ok = false, code = 'NOT_LEADER' })
+    -- On the new leader: the message no one took, then, after its
+    -- visibility timeout, the one the old leader claimed.
+    local first = t.assert(q:take(queue)) --[[@as queue.Message]]
+    t.assert_covers(first, { msg_id = id2, payload = 'two', attempt = 1 })
+    t.assert_equals({ q:ack(first.token) }, { true, false })
+    local again
+    t.helpers.retrying({ timeout = 10 }, function()
+        again = q:take(queue)
+        t.assert_not_equals(again, nil)
+    end)
+    t.assert_covers(again, { msg_id = id1, payload = 'one', attempt = 2 })
+    t.assert_equals({ q:ack(again.token) }, { true, false })
+    t.assert_equals(q:take(queue), nil)
+end
