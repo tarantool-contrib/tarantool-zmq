@@ -1573,15 +1573,18 @@ end
 ---the old ones. A new endpoint that is what an old one bound (a pinned
 ---`tcp://host:*`) takes its listener over; an old one that overlaps a new
 ---one (compared as bound) is unbound first, and bound again if the new one
----fails. An unbind that fails keeps the endpoint.
+---fails (if that fails too, the old one is lost, and the error says so).
+---An unbind that fails keeps the endpoint.
 ---@param e zmq.role.Entry
 ---@param binds string[]
 ---@return boolean|nil ok
 ---@return string? err
+---@return boolean? lost an old endpoint is gone
 local function change_binds(e, binds)
     local sock = e.sock --[[@as zmq.Socket]]
     local cur = e.spec.bind
     local added, removed = list_diff(cur, binds)
+    local lost = false
     ---@param ep string
     ---@return string? err nil once it is unbound
     local function unbind(ep)
@@ -1619,9 +1622,14 @@ local function change_binds(e, binds)
             err = ('bind %s: %s'):format(ep, message_of(berr))
         end
         for _, f in ipairs(freed) do
-            if bind_endpoint(sock, f[2], true) then
+            local rok, rerr = bind_endpoint(sock, f[2], true)
+            if rok then
                 e.bound[f[1]] = sock.opts.last_endpoint
                 cur[#cur + 1] = f[1]
+            else
+                lost = true
+                err = ('%s; the old bind %s failed to bind again: %s'):format(err, f[1],
+                    message_of(rerr))
             end
         end
         return err
@@ -1640,7 +1648,7 @@ local function change_binds(e, binds)
         else
             local err = bind_new(ep)
             if err ~= nil then
-                return nil, err
+                return nil, err, lost
             end
         end
     end
@@ -1792,12 +1800,23 @@ local function update_entry(e, spec)
         cur.linger = spec.linger
     end
     cur.when = spec.when
-    local ok, err = change_binds(e, spec.bind)
+    e.error = nil
+    local ok, err, lost = change_binds(e, spec.bind)
     if ok then
         ok, err = change_connects(e, spec.connect)
     end
     if ok then
         ok, err = change_subscribe(e, spec.subscribe)
+    end
+    if lost then
+        if #cur.bind == 0 and #cur.connect == 0 then
+            -- No endpoint left: a socket that serves nothing is failed.
+            close_socket(e)
+            e.status, e.error = 'failed', err
+            return nil, err
+        end
+        -- Open on the endpoints it has left: status shows the error.
+        e.error = err
     end
     -- What serves the socket: the new config even if the endpoints failed.
     cur.handler, cur.workers, cur.decode, cur.multipart, cur.on_error =
@@ -1930,6 +1949,11 @@ local function apply_entry(name, spec, ctx_changed)
         return ensure(e, false)
     end
     if same(e.spec, spec) and not ctx_changed then
+        if e.sock ~= nil then
+            -- What it has is all the config wants: an endpoint it lost is
+            -- no longer an error.
+            e.error = nil
+        end
         if e.sock == nil and wanted(spec) then
             if e.status ~= 'failed' then
                 return ensure(e, false)
@@ -2150,8 +2174,9 @@ function M.mode()
 end
 
 ---What the role has of its sockets: for each name, `state` ('open',
----'closed' by `when`, 'failed'), `error`, `bind` (the endpoints bound, as
----libzmq reports them), `connect`.
+---'closed' by `when`, 'failed'), `error` (also of an open socket that lost
+---an endpoint it had), `bind` (the endpoints bound, as libzmq reports
+---them), `connect`.
 ---@return table<string, {state: string, error?: string, bind: string[], connect: string[]}>
 function M.status()
     local res = {}

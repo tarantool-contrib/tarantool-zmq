@@ -556,7 +556,9 @@ is closed first (and its port waited for, up to 1 s: libzmq frees it in its
 I/O thread, after the close returns), and opened again if the new one fails;
 if that fails too, the socket is failed and the error of the reload says
 so. A new bind that overlaps an old one of the same socket is done the same
-way. So a reopen on the same ipc path has a short gap, as on tcp: libzmq
+way: if the old bind cannot be bound again either, the error says so, and
+the socket serves on the endpoints it has left (`role.status()` shows the
+error) or, with none left, is closed and failed. So a reopen on the same ipc path has a short gap, as on tcp: libzmq
 4.3.5 would bind the path again (it replaces the file), but the old
 listener could not get it back if the new socket failed. ipc paths are
 compared as files: the real path of the directory as written (against
@@ -628,7 +630,7 @@ the config):
 | `role.socket(name)` | the socket, or nil when it is not open (its `when` says no, it failed, there is none). A reopen closes the object given before: take it anew for each use |
 | `role.context()` | the context of the role's sockets, nil while the role is stopped |
 | `role.mode()` | `'rw'` or `'ro'` as the role follows it; nil while stopped |
-| `role.status()` | for each socket `{state = 'open' \| 'closed' \| 'failed', error =, bind = {<endpoints as bound>}, connect = {...}}` |
+| `role.status()` | for each socket `{state = 'open' \| 'closed' \| 'failed', error =, bind = {<endpoints as bound>}, connect = {...}}`; an open socket has an `error` when a reload lost one of its endpoints |
 | `role.on_change(fn[, old_fn])` | adds a hook, or replaces `old_fn`; `role.on_change(nil, old_fn)` removes it |
 | `role.serve(name, handler[, {workers =, decode =, multipart =, on_error =}])` | serves socket `name` of the config with a handler of the application (the role applies before `app.file` runs, so its functions cannot be named in the config); the server follows the socket across reopens and goes away with it; `role.serve(name, nil)` stops it. A socket whose config has a `handler` refuses it. A reload that changes the socket into one the handler cannot serve (a `pub`, `push`, ... socket; `rep` with `workers` > 1) fails for that socket, which keeps what it has, until the application stops the handler; if the reload also changes the context, it fails as a whole before anything is closed |
 

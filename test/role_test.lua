@@ -1314,6 +1314,61 @@ g.test_ipc_path_through_a_symlink = function(cg)
     end), 'job')
 end
 
+g.test_failed_rebind_in_place_is_reported = function(cg)
+    local function jobs(binds)
+        return { p = { sockets = { jobs = { type = 'pull', bind = binds } } } }
+    end
+    ---Make every bind of p fail (unbind stays), or bind again.
+    local function binds_fail(on)
+        cg.cluster.p:exec(function(fail)
+            local mt = getmetatable(assert(require('zmq.role').socket('jobs')))
+            local methods = mt.__index --[[@as table]]
+            if fail then
+                rawset(_G --[[@as table]], 'test_bind', methods.bind)
+                rawset(methods, 'bind', function()
+                    return nil, { code = require('errno').EINVAL, message = 'test failure' }
+                end)
+            else
+                rawset(methods, 'bind', rawget(_G --[[@as table]], 'test_bind'))
+            end
+        end, { on })
+    end
+    local function state()
+        return cg.cluster.p:exec(function()
+            local role = require('zmq.role')
+            local status = role.status().jobs
+            local healthy = role.health_check()
+            return { status.state, status.bind, status.error ~= nil, healthy }
+        end)
+    end
+    -- One endpoint of two is lost: open, serving the other, with an error.
+    reload_ok(cg, make_config(cg, jobs({ tcp(cg.ports.a), tcp(cg.ports.b) })))
+    binds_fail(true)
+    local errs = reload(cg, make_config(cg, jobs({ tcp(cg.ports.a), 'tcp://*:' .. cg.ports.b })))
+    binds_fail(false)
+    t.assert_str_contains(errs.p or '', ('the old bind %s failed to bind again: test failure')
+        :format(tcp(cg.ports.b)))
+    t.assert_equals(state(), { 'open', { tcp(cg.ports.a) }, true, true })
+    -- No endpoint left: failed.
+    reload_ok(cg, make_config(cg, jobs(tcp(cg.ports.a))))
+    t.assert_equals(state(), { 'open', { tcp(cg.ports.a) }, false, true })
+    binds_fail(true)
+    errs = reload(cg, make_config(cg, jobs('tcp://*:' .. cg.ports.a)))
+    t.assert_str_contains(errs.p or '', ('the old bind %s failed to bind again: test failure')
+        :format(tcp(cg.ports.a)))
+    t.assert_equals(state(), { 'failed', {}, true, false })
+    cg.cluster.p:exec(function()
+        -- The socket is closed: bind is of the metatable all sockets share.
+        local ctx = assert(require('zmq.role').context())
+        local s = assert(ctx:socket('pull'))
+        local methods = getmetatable(s).__index --[[@as table]]
+        rawset(methods, 'bind', rawget(_G --[[@as table]], 'test_bind'))
+        s:close(0)
+    end)
+    reload_ok(cg, make_config(cg, jobs('tcp://*:' .. cg.ports.a)))
+    t.assert_equals(state()[1], 'open')
+end
+
 -- What libzmq of the module (4.3.5) does with endpoints bound twice: a
 -- path a listener has can be bound again, by another socket or by the same
 -- one, and the close of the old listener leaves the file of the new one.
