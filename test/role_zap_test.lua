@@ -669,3 +669,24 @@ g.test_failed_replacement_keeps_the_addresses = function(cg)
     t.assert_equals(admitted(cg, cg.cluster.i1, port, cg.second), 'second')
     t.assert_equals(admitted(cg, cg.cluster.i1, port, cg.first, 1), nil)
 end
+
+g.test_failed_removal_keeps_the_handler = function(cg)
+    local port = cg.ports.sec
+    reload_ok(cg, make_config({ i1 = sec_cfg(cg, port, ZAP_FIRST) }))
+    t.assert_equals(admitted(cg, cg.cluster.i1, port, cg.first), 'first')
+    -- zap removed, and a change of sec that fails (libzmq refuses the
+    -- connect): sec keeps what it has, and so does its handler.
+    local bad = sec_cfg(cg, port)
+    bad.sockets.sec.connect = 'tcp://127.0.0.1'
+    local errs = reload(cg, make_config({ i1 = bad }))
+    t.assert_str_contains(errs.i1 or '', 'sockets.sec: connect tcp://127.0.0.1')
+    t.assert_equals(cg.cluster.i1:exec(function()
+        local st = require('zmq.role').status().sec
+        return { st.state, st.bind }
+    end), { 'open', { tcp(port) } })
+    t.assert_equals(admitted(cg, cg.cluster.i1, port, cg.other, 1), nil)
+    t.assert_equals(admitted(cg, cg.cluster.i1, port, cg.first), 'first')
+    -- The corrected reload removes it: sec admits any key from then on.
+    reload_ok(cg, make_config({ i1 = sec_cfg(cg, port) }))
+    t.assert_equals(admitted(cg, cg.cluster.i1, port, cg.other), '')
+end

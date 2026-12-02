@@ -976,8 +976,11 @@ order:
   protected socket is open;
 * stop: when the role is removed or the instance stops, the handler stops
   only after every socket is unbound and closed; when a reload removes
-  `zap`, after the other changes of that reload (protected sockets that
-  stay then admit every client: CURVE without ZAP, below);
+  `zap`, after the other changes of that reload, and only if every
+  protected socket changed as the config says (protected sockets that stay
+  then admit every client: CURVE without ZAP, below). If the change of a
+  protected socket fails, that socket keeps what it had and the handler
+  stays, with its function, until a reload that succeeds removes it;
 * `when`: on `ro -> rw`, the `when: rw` sockets open only once the
   handler runs;
 * a change of the context (but `linger`, `zap`, `zap_options`) closes

@@ -2407,6 +2407,9 @@ local function apply_desired(d)
     if not zok then
         errors[1] = 'context.zap: ' .. zerr
     end
+    -- A protected socket whose change failed: it has what it had, with the
+    -- handler it had.
+    local protected_failed = false ---@type boolean
     for _, name in ipairs(open_order(d.sockets, d.sockets)) do
         local spec = d.sockets[name]
         if spec.options.curve_server == true and d.context.zap == nil then
@@ -2420,6 +2423,10 @@ local function apply_desired(d)
         end
         if not ok then
             errors[#errors + 1] = ('sockets.%s: %s'):format(name, err)
+            local e = state.sockets[name]
+            if protected(spec) or (e ~= nil and protected(e.spec)) then
+                protected_failed = true
+            end
         end
     end
     for _, e in pairs(state.sockets) do
@@ -2431,7 +2438,14 @@ local function apply_desired(d)
         end
     end
     if state.zap_spec == nil then
-        stop_zap()
+        -- Removed: only once every protected socket has what the config
+        -- says. Else the handler stays for what is in effect, until a
+        -- reload that succeeds removes it.
+        if state.zap ~= nil and protected_failed then
+            log.warn('zmq.role: zap: kept: a protected socket failed to change')
+        else
+            stop_zap()
+        end
         state.zap_error = nil
     end
     if #errors > 0 then
