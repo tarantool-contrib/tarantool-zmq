@@ -734,5 +734,11 @@ gb.test_relative_dir = function()
     end
     t.fail_if(code ~= 0, 'the bench failed:\n' .. output)
     t.assert_str_contains(output, 'wal.mode = fsync')
+    -- What each number measures is in its label; the WAL writes are
+    -- counted where /proc tells them.
+    t.assert_str_contains(output, 'end to end, PUT to TAKE reply')
+    if fio.path.is_dir('/proc/self/task') then
+        t.assert_str_contains(output, 'msg/WAL-thread write syscall')
+    end
     t.assert_equals(left, { 'marker' }, output)
 end

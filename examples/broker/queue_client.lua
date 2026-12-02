@@ -3,15 +3,18 @@
 -- retries and pairs replies. `client` is that client: the streams of
 -- stage 1 are on the same endpoint.
 --
--- What a TIMEOUT means, by operation (the outcome is unknown: the request
--- may have been done and its reply lost):
+-- Errors, as client.lua's: a reply of the broker with `ok = false` is
+-- final, the request changed nothing. TIMEOUT or CLOSED with
+-- `unknown = true` are the client's: the request was sent and no reply
+-- came, so it may have been done. What to do then, by operation:
 --
 -- * PUT: send it again with the same (producer_id, seq), as request() does
 --   by itself: the reply is the original msg_id, with duplicate = true;
 -- * TAKE: a message may have been claimed for no one; it is ready again
 --   after its visibility timeout;
 -- * ACK: send it again with the same token: duplicate = true if the first
---   one was done;
+--   one was done; STALE_TOKEN if it was not and the deadline has passed
+--   since;
 -- * NACK: send it again; STALE_TOKEN then means that the delivery is over,
 --   by the first NACK or by the visibility timeout.
 --

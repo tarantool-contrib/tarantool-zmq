@@ -9,8 +9,10 @@
 -- in a process of its own; it removes that directory, and only it, at the
 -- end. Every scenario runs for SECONDS (2 by default) over TCP from this
 -- process; its clients share this process's one tx thread, which can be
--- what limits at the higher rates. A failure of any worker fails the
--- bench; no wait is unbounded.
+-- what limits at the higher rates. Each scenario says what its rate and
+-- latency count; on Linux it also counts the write syscalls of the
+-- broker's WAL thread (/proc), as stage 1's bench does. A failure of any
+-- worker fails the bench; no wait is unbounded.
 local clock = require('clock')
 local fiber = require('fiber')
 local fio = require('fio')
@@ -67,13 +69,36 @@ local function percentile(samples, q)
     return samples[math.max(1, math.ceil(#samples * q))] * 1e6
 end
 
+---The write syscalls of the WAL thread of the broker process so far, from
+---/proc (Linux), or nil: as stage 1's bench counts them. A write syscall
+---is not a WAL batch nor an fsync; what the counts say of those is
+---inferred.
+---@param pid integer
+---@return number?
+local function wal_writes(pid)
+    for _, task in ipairs(fio.glob(('/proc/%d/task/*'):format(pid)) or {}) do
+        local f = fio.open(fio.pathjoin(task, 'comm'))
+        local comm = f and f:read(64) or ''
+        if f then f:close() end
+        if comm:match('^wal') then
+            f = fio.open(fio.pathjoin(task, 'io'))
+            local io_stat = f and f:read(4096) or ''
+            if f then f:close() end
+            return tonumber(io_stat:match('syscw:%s*(%d+)'))
+        end
+    end
+end
+
 ---@param name string
 ---@param messages integer
 ---@param elapsed number
 ---@param samples number[]
-local function report(name, messages, elapsed, samples)
-    print(('  %-44s %7d msgs %9.0f msg/s   p50 %7.0f us   p99 %7.0f us'):format(name,
-        messages, messages / elapsed, percentile(samples, 0.5), percentile(samples, 0.99)))
+---@param writes? number the write syscalls of the WAL thread during the scenario
+local function report(name, messages, elapsed, samples, writes)
+    print(('  %-52s %7d msgs %9.0f msg/s   p50 %7.0f us   p99 %7.0f us  %s'):format(name,
+        messages, messages / elapsed, percentile(samples, 0.5), percentile(samples, 0.99),
+        writes and writes > 0 and ('%6.2f msg/WAL-thread write syscall'):format(messages / writes)
+            or ''))
 end
 
 ---Run `fibers` fibers of `body(i, deadline, samples)` for `duration`
@@ -189,16 +214,33 @@ local function bench(base, mode)
         end
         local c = assert(queue_client.new({ connect = endpoint, timeout = 10, retries = 0 }))
         print(('wal.mode = %s (%s)'):format(mode, endpoint))
-        local ok2, err2 = pcall(function()
-            report('put, 1 producer', putters(c, 1))
-            report(('put, %d producers (group commit)'):format(WORKERS), putters(c, WORKERS))
-            report('take + ack, 1 consumer', consumers(c, 1))
-            report(('take + ack, %d consumers'):format(WORKERS), consumers(c, WORKERS))
+        ---Report a scenario with the write syscalls of the WAL thread in it.
+        ---@param name string
+        ---@param fn fun(): integer, number, number[]
+        local function scenario(name, fn)
+            local w0 = wal_writes(server.pid)
+            local n, elapsed, samples = fn()
+            local w1 = wal_writes(server.pid)
+            report(name, n, elapsed, samples, w0 and w1 and w1 - w0 or nil)
+        end
 
-            -- End to end: a producer puts its send time and waits for the
-            -- consumer to get it (one message in flight: a latency with no
-            -- backlog); the consumer polls TAKE back to back (no push) and
-            -- ACKs after it has taken the time.
+        local ok2, err2 = pcall(function()
+            scenario('put, 1 producer', function() return putters(c, 1) end)
+            scenario(('put, %d producers'):format(WORKERS), function()
+                return putters(c, WORKERS)
+            end)
+            scenario('take + ack, 1 consumer (per pair)', function() return consumers(c, 1) end)
+            scenario(('take + ack, %d consumers (per pair)'):format(WORKERS), function()
+                return consumers(c, WORKERS)
+            end)
+
+            -- End to end: a producer puts its send time, in a payload of
+            -- PAYLOAD's size, and waits until the consumer has taken and
+            -- acknowledged it (one message in flight: a latency with no
+            -- backlog); the consumer polls TAKE back to back (no push). The
+            -- latency is from before the PUT to the reply of the TAKE that
+            -- got it; the rate counts whole PUT + TAKE + ACK cycles, the
+            -- empty TAKEs of the polling included.
             local e2e, received = {}, 0
             ---@type integer?
             local sent
@@ -208,7 +250,7 @@ local function bench(base, mode)
                     while sent == nil or received < sent do
                         local m = check(c:take('e2e'))
                         if m ~= nil then
-                            e2e[#e2e + 1] = clock.monotonic() - tonumber(m.payload)
+                            e2e[#e2e + 1] = clock.monotonic() - tonumber(m.payload:match('^(%S+)'))
                             check(c:ack(m.token))
                             received = received + 1
                         end
@@ -219,10 +261,12 @@ local function bench(base, mode)
                 end
             end)
             consumer:set_joinable(true)
+            local w0 = wal_writes(server.pid)
             local n, elapsed = run(1, function(_, deadline)
                 local k = 0
                 while clock.monotonic() < deadline and consumer_err == nil do
-                    check(c:put('e2e', 'e2e', k, ('%.9f'):format(clock.monotonic())))
+                    local stamp = ('%.9f'):format(clock.monotonic())
+                    check(c:put('e2e', 'e2e', k, stamp .. (' '):rep(#PAYLOAD - #stamp)))
                     k = k + 1
                     local limit = clock.monotonic() + 30
                     while received < k and consumer_err == nil do
@@ -247,7 +291,9 @@ local function bench(base, mode)
             if consumer_err ~= nil then
                 error(consumer_err, 0)
             end
-            report('end to end, 1 in flight, consumer polling', n, elapsed, e2e)
+            local w1 = wal_writes(server.pid)
+            report('end to end, PUT to TAKE reply; rate: cycles', n, elapsed, e2e,
+                w0 and w1 and w1 - w0 or nil)
         end)
         c:close()
         if not ok2 then

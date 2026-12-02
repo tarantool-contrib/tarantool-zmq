@@ -104,8 +104,11 @@ change one row of `broker_queue` (PUT inserts it) in one transaction, in
 the same WAL as the payload; the reply is sent after `box.commit()` has
 returned, so the claim or the ACK of a reply `ok` survives a restart as the
 message does: with `wal.mode: write`, a crash of the process, not one of the
-machine. A failure reply changed nothing; `TIMEOUT` leaves the outcome
-unknown (`queue_client.lua` says what to do after one, per request).
+machine. A reply of the broker with `ok = false` is final: that request
+changed nothing. The client's own errors are apart: `TIMEOUT` or `CLOSED`
+with `unknown = true` means that the request was sent and no reply came,
+so the broker may have done it (`queue_client.lua` says what to do then,
+per request); without `unknown`, it was never sent.
 
 **A token names one delivery.** TAKE makes a random 128-bit token and keeps
 it on the row. ACK and NACK find the row by the token and succeed only if
@@ -189,49 +192,66 @@ messages; and all that stage 1 lacks (HA is stage 3, authentication stage
 tt run examples/broker/queue_bench.lua [DIR [SECONDS]]   # from the root of the checkout
 ```
 
-For `wal.mode` `write` then `fsync`, it starts a broker in a process of its
-own, with its data in a new directory it makes in `DIR` (a temporary
-directory of `$TMPDIR` by default) and removes at the end, and runs for
-`SECONDS` each (2 by default), from one client process over TCP with
-100-byte payloads: PUT by 1 and by 64 producers (each its own producer id);
-TAKE + ACK by 1 and by 64 consumers, of the messages the PUTs left, until
-the time is up or the queue is empty; and end to end, one message in
-flight: the producer PUTs its send time and waits for the consumer, which
-polls TAKE back to back, to take it; the latency is from before the PUT to
-the TAKE reply. Rates are messages per second, latencies per call (per pair
-for TAKE + ACK). A failed request fails the bench.
+It makes a directory of its own, a new one with a unique name in `DIR` (an
+existing directory, relative or not), or a temporary one of `$TMPDIR`
+without `DIR`, and removes that one alone at the end. For `wal.mode`
+`write` then `fsync`, it starts a broker in a process of its own with its
+data there and runs, for `SECONDS` each (2 by default), from one client
+process over TCP with 100-byte payloads:
 
-One run, Tarantool 3.9.0, the machine of stage 1's numbers (a VM of 5
-vCPUs, shared with other jobs, its disk 95% full); client and broker on the
-same machine. Stage 1's bench, run just before, gave about a third of its
-README's fsync rates: the disk was slower than then, and the fsync rows are
-noisy.
+* PUT by 1 and by 64 producers (each its own producer id);
+* TAKE + ACK by 1 and by 64 consumers, of the messages the PUTs left, until
+  the time is up or the queue is empty; the rate counts messages taken and
+  acknowledged, the latency is that of the pair, from before the TAKE to
+  the reply of the ACK;
+* end to end, one message in flight: the producer PUTs its send time in a
+  100-byte payload and waits until the consumer, which polls TAKE back to
+  back, has taken and acknowledged it. The latency is from before the PUT
+  to the reply of the TAKE that got the message; the rate counts these
+  whole PUT + TAKE + ACK cycles (with the empty TAKEs of the polling), one
+  at a time.
 
-| Scenario | write: msg/s | p50 / p99 µs | fsync: msg/s | p50 / p99 µs |
-|---|---|---|---|---|
-| put, 1 producer | 2494 | 285 / 2833 | 440 | 1442 / 23146 |
-| put, 64 producers | 13767 | 3943 / 14115 | 585 | 82364 / 598685 |
-| take + ack, 1 consumer | 1149 | 608 / 4313 | 149 | 5292 / 29037 |
-| take + ack, 64 consumers | 2651 | 21959 / 55313 | 274 | 144376 / 643658 |
-| end to end, 1 in flight | 481 | 851 / 6725 | 202 | 2603 / 8716 |
+A failed request fails the bench, and every wait has a bound. The last
+column, on Linux, is messages per write syscall of the broker's WAL thread
+(`/proc/<pid>/task/<tid>/io`, `syscw`), counted as stage 1's bench does: it
+counts syscalls, not WAL writes nor fsyncs, which are only inferred from it
+below. One run, Tarantool 3.9.0, the machine of stage 1's numbers (a VM of
+5 vCPUs shared with other jobs, its disk 95% full); client and broker on
+the same machine. The fsync rows are noisy: in another run, minutes before,
+`put, 64 producers` with `fsync` gave 585 msg/s.
+
+| Scenario | write: msg/s | p50 / p99 µs | msg/syscall | fsync: msg/s | p50 / p99 µs | msg/syscall |
+|---|---|---|---|---|---|---|
+| put, 1 producer | 3198 | 253 / 1111 | 0.51 | 234 | 1674 / 53891 | 0.50 |
+| put, 64 producers | 20000 | 2613 / 10859 | 1.00 | 188 | 317448 / 488090 | 0.97 |
+| take + ack, 1 consumer | 1623 | 545 / 1641 | 0.25 | 84 | 3787 / 72973 | 0.25 |
+| take + ack, 64 consumers | 3632 | 16431 / 34490 | 0.50 | 227 | 184601 / 525810 | 0.48 |
+| end to end, 1 in flight | 698 | 719 / 3860 | 0.18 | 202 | 2437 / 6916 | 0.17 |
 
 Transactions aborted by a conflict: 0 in both modes.
 
-What they say:
+What they say (measured: rates, latencies, messages per write syscall,
+conflicts; everything about WAL writes and fsyncs is inferred):
 
-* A message costs three commits, PUT, TAKE and ACK, each a WAL write (and
-  an fsync with `fsync`): with one consumer, TAKE + ACK runs at about half
-  the rate of PUT, as two round trips and two commits against one.
-* 64 consumers took 2.3 times the messages of one with `write`. Inference,
-  not measured apart: the client process, one thread for 64 fibers and two
-  requests per message, is a large part of that limit; in a run of 64
-  fibers calling `queue.handle()` in the broker's own process (no network),
-  TAKE + ACK reached about 10000 messages per second.
+* A message goes through three transactions, PUT, TAKE and ACK. Alone, a
+  transaction comes with 2 write syscalls of the WAL thread, as in stage 1
+  (one producer: 0.5 message per syscall; one consumer: 0.25 pair per
+  syscall, 4 syscalls for its 2 transactions). If every WAL write takes 2
+  syscalls whatever it holds, a lone transaction is a WAL write of its own,
+  and, with `fsync`, an fsync of its own by Tarantool's design.
+* With 64 producers or 64 consumers, the syscalls per message halved, with
+  `write` and `fsync` alike: by the same inference, about 2 transactions
+  went into a WAL write. With `write`, 64 producers reached 6 times the rate
+  of one and 64 consumers 2.2 times; with `fsync`, little or nothing was
+  gained over the network here.
+* 64 consumers gained less than 64 producers: each message takes them two
+  round trips and two transactions. Inference, not measured apart: the
+  client process, one thread for all the fibers, is a large part of that
+  limit; in a run of 64 fibers calling `queue.handle()` in the broker's own
+  process (no network), TAKE + ACK reached about 10000 messages per second.
 * No transaction conflicted, with 64 consumers of one queue either: a TAKE
   does not yield between its read and the prepare of its commit, so it
   prepares its claim before any other TAKE reads, and the next one, at
   `read-committed`, skips it. Conflicts need a yield inside the
-  transaction; the test injects one to check what happens then.
-* With `fsync` the rates are those of one fsync per commit or little
-  better: as in stage 1, clients over a network did not make the WAL group
-  many commits here, and this disk was slow and noisy.
+  transaction; the tests inject one to check what happens then.
+* The client process, single-threaded, is part of every number.
