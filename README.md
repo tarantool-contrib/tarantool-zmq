@@ -553,9 +553,11 @@ difference:
 A reopen opens the new socket before it closes the old one, unless their
 binds overlap: the same tcp port, inproc name or ipc file. Then the old one
 is closed first (and its port waited for, up to 1 s: libzmq frees it in its
-I/O thread, after the close returns), and opened again if the new one fails;
-if that fails too, the socket is failed and the error of the reload says
-so. A new bind that overlaps an old one of the same socket is done the same
+I/O thread, after the close returns), and opened again if the new one fails,
+on the addresses it had bound (`tcp://127.0.0.1:*` keeps its port; no other
+is taken in its place); if that fails too, the socket is failed and the
+error of the reload says so. A bind that stays in the config keeps its
+address across a reopen and a change of the context too. A new bind that overlaps an old one of the same socket is done the same
 way: if the old bind cannot be bound again either, the error says so.
 After an in-place change, whatever failed, the state follows what is in
 effect: a socket with no endpoint left is closed and failed (the health

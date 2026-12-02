@@ -1518,6 +1518,37 @@ g.test_connect_to_bind_on_the_same_address = function(cg)
     end), { 'job', { tcp(cg.ports.c) } })
 end
 
+g.test_rollback_binds_the_address_it_had = function(cg)
+    reload_ok(cg, jobs_cfg(cg, { bind = 'tcp://127.0.0.1:*' }))
+    local ep = cg.cluster.p:exec(function()
+        return require('zmq.role').status().jobs.bind[1]
+    end)
+    -- A reopen (the address changes direction) that fails: the old socket
+    -- opens again on the port it had, not on a new one.
+    local errs = reload(cg, jobs_cfg(cg, { connect = { ep, 'nosuch://fail' } }))
+    t.assert_str_contains(errs.p or '', 'sockets.jobs: connect nosuch://fail')
+    local st = jobs_state(cg)
+    t.assert_equals({ st[1], st[2], st[3], st[4], st[5] }, { 'open', { ep }, {}, '', true })
+    local push = assert(cg.ctx:socket('push', { connect = ep }))
+    t.assert(push:send('job', 5))
+    t.assert_equals(cg.cluster.p:exec(function()
+        return assert(require('zmq.role').socket('jobs')):recv(5)
+    end), 'job')
+end
+
+g.test_context_change_keeps_the_address = function(cg)
+    local function config(context)
+        return make_config(cg, { p = { context = context, sockets = {
+            jobs = { type = 'pull', bind = 'tcp://127.0.0.1:*' } } } })
+    end
+    reload_ok(cg, config({ io_threads = 1 }))
+    local ep = cg.cluster.p:exec(function()
+        return require('zmq.role').status().jobs.bind[1]
+    end)
+    reload_ok(cg, config({ io_threads = 2 }))
+    t.assert_equals(jobs_state(cg)[2], { ep })
+end
+
 -- What libzmq of the module (4.3.5) does with endpoints bound twice: a
 -- path a listener has can be bound again, by another socket or by the same
 -- one, and the close of the old listener leaves the file of the new one.

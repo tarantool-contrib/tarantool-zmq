@@ -139,6 +139,7 @@ local TARGET_KEYS = { instance = true, replicaset = true, socket = true, index =
 ---@field spec zmq.role.SocketSpec what is in effect (binds, connects and subscriptions as done)
 ---@field sock? zmq.Socket nil when closed
 ---@field bound table<string, string> a bind of the config -> its last_endpoint
+---@field pin? table<string, string> a bind of the config -> the address to bind it to, kept across a close by the next open
 ---@field monitor? zmq.Monitor
 ---@field peers table<string, table<integer, true>> endpoint -> fds of the connections
 ---@field server? zmq.Server
@@ -148,6 +149,13 @@ local TARGET_KEYS = { instance = true, replicaset = true, socket = true, index =
 ---@field error? string why it failed
 ---@field counters zmq.ServeCounters
 ---@field reported zmq.ServeCounters what the metrics have of the counters
+
+---What open_socket() made.
+---@class zmq.role.Opened
+---@field sock zmq.Socket
+---@field bound table<string, string>
+---@field monitor? zmq.Monitor
+---@field peers table
 
 ---A handler that app code gave to serve().
 ---@class zmq.role.AppHandler
@@ -1278,13 +1286,16 @@ local function bind_endpoint(sock, ep, rebind)
     return ok, err
 end
 
----Open a socket of `spec`: bound, connected, watched; no server yet.
+---Open a socket of `spec`: bound, connected, watched; no server yet. A
+---bind that `pin` has is bound to the address it gives (the one it had:
+---`tcp://host:*` keeps its port), recorded under the bind of the config.
 ---@param name string
 ---@param spec zmq.role.SocketSpec
 ---@param rebind? boolean its binds may have been closed just before
----@return {sock: zmq.Socket, bound: table<string, string>, monitor: zmq.Monitor?, peers: table}|nil
+---@param pin? table<string, string>
+---@return zmq.role.Opened|nil
 ---@return string? err
-local function open_socket(name, spec, rebind)
+local function open_socket(name, spec, rebind, pin)
     local ctx = state.ctx --[[@as zmq.Context]]
     local ok, sock, err = pcall(ctx.socket, ctx, spec.type, socket_opts(spec))
     if not ok then
@@ -1306,9 +1317,17 @@ local function open_socket(name, spec, rebind)
         return nil, ('%s %s: %s'):format(what, ep, message_of(e))
     end
     for _, ep in ipairs(spec.bind) do
-        local bound, berr = bind_endpoint(sock, ep, rebind)
+        local addr = ep
+        if pin ~= nil and pin[ep] ~= nil then
+            addr = pin[ep]
+        end
+        local bound, berr = bind_endpoint(sock, addr, rebind)
         if not bound then
-            return fail('bind', ep, berr)
+            local what = ep ---@type string
+            if addr ~= ep then
+                what = ep .. ' (as ' .. addr .. ')'
+            end
+            return fail('bind', what, berr)
         end
         res.bound[ep] = sock.opts.last_endpoint
     end
@@ -1323,7 +1342,7 @@ end
 
 ---Take what open_socket() made.
 ---@param e zmq.role.Entry
----@param opened {sock: zmq.Socket, bound: table<string, string>, monitor: zmq.Monitor?, peers: table}
+---@param opened zmq.role.Opened
 local function adopt(e, opened)
     e.sock, e.bound, e.monitor, e.peers = opened.sock, opened.bound,
         opened.monitor, opened.peers
@@ -1370,13 +1389,17 @@ local function sync_monitor(e)
 end
 
 ---Open the socket of the entry and start its server: open only once the
----server runs.
+---server runs. Its binds go to the addresses of `pin`, else of `e.pin`
+---(once: it is dropped).
 ---@param e zmq.role.Entry
 ---@param rebind? boolean its binds may have been closed just before
+---@param pin? table<string, string>
 ---@return boolean|nil ok
 ---@return string? err
-local function open_entry(e, rebind)
-    local opened, err = open_socket(e.name, e.spec, rebind)
+local function open_entry(e, rebind, pin)
+    pin = pin or e.pin
+    e.pin = nil
+    local opened, err = open_socket(e.name, e.spec, rebind, pin)
     if opened == nil then
         return nil, err
     end
@@ -1751,6 +1774,17 @@ local function needs_reopen(old, new)
         not same(old.options, new.options)
 end
 
+---What the socket has bound: a bind of the config -> its address.
+---@param e zmq.role.Entry
+---@return table<string, string>
+local function copy_bound(e)
+    local had = {}
+    for ep, addr in pairs(e.bound) do
+        had[ep] = addr
+    end
+    return had
+end
+
 ---Whether going from what the socket has to `spec` removes an address in
 ---one direction and adds it in the other (a bind becomes a connect, or a
 ---connect a bind): the same tcp port, inproc name or ipc file, the old
@@ -1789,10 +1823,13 @@ end
 ---@return boolean|nil ok
 ---@return string? err
 local function reopen(e, spec)
+    -- What the old socket has bound: a rollback binds it again, and a bind
+    -- that stays in the config keeps its address (tcp://host:* its port).
+    local had = copy_bound(e)
     local overlap = crosses(e, spec)
     for _, a in ipairs(spec.bind) do
         for _, b in ipairs(e.spec.bind) do
-            if overlaps(a, e.bound[b] or b) then
+            if overlaps(had[a] or a, e.bound[b] or b) then
                 overlap = true
             end
         end
@@ -1800,11 +1837,11 @@ local function reopen(e, spec)
     if not overlap then
         local opened, err = open_socket(e.name, spec)
         if opened == nil then
-            return nil, err
+            return nil, err --[[@as string]]
         end
         close_socket(e)
         e.spec = spec
-        adopt(e, opened)
+        adopt(e, opened --[[@as zmq.role.Opened]])
         local ok, serr = start_server(e)
         if not ok then
             server_failed(e, serr --[[@as string]])
@@ -1815,12 +1852,13 @@ local function reopen(e, spec)
     local old = e.spec
     close_socket(e)
     e.spec = spec
-    local ok, err = open_entry(e, true)
+    local ok, err = open_entry(e, true, had)
     if ok then
         return true
     end
+    -- The rollback: the addresses it had, no other (no new port for *).
     e.spec = old
-    local rok, rerr = open_entry(e, true)
+    local rok, rerr = open_entry(e, true, had)
     if rok then
         return nil, err
     end
@@ -2072,8 +2110,10 @@ local function apply_desired(d)
         state.stop_timeout = d.stop_timeout
         log.warn('zmq.role: the context changed: every socket is reopened')
         for _, e in pairs(state.sockets) do
+            -- Opened again in the new context on the addresses it had.
+            local had = copy_bound(e)
             close_socket(e)
-            e.status = 'closed'
+            e.status, e.pin = 'closed', had
         end
         local ctx = state.ctx --[[@as zmq.Context]]
         state.ctx = nil
@@ -2119,6 +2159,7 @@ local function apply_desired(d)
     end
     for _, e in pairs(state.sockets) do
         sync_monitor(e)
+        e.pin = nil -- the addresses of a socket that did not open again
     end
     if #errors > 0 then
         local msg = errors[1]
