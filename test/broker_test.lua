@@ -300,6 +300,45 @@ end
 -- The same (producer_id, seq) published at once to two partitions, by a
 -- single publish and by a batch, both held just before their commit: one
 -- is published, the other gets SEQ_CONFLICT with the seq, never INTERNAL.
+-- Partition 0 sent as the msgpack double -0.0 is partition 0, latch
+-- included: a publish to it waits for one to 0 in progress.
+g.test_partition_negative_zero = function(cg)
+    local c = new_client(cg)
+    local topic = unique('t')
+    cg.server:exec(function()
+        rawset(_G --[[@as table]], 'broker_release', false)
+        rawset(_G --[[@as table]], 'broker_parked', 0)
+        require('broker').test_hooks.before_commit = function()
+            rawset(_G --[[@as table]], 'broker_parked', rawget(_G --[[@as table]], 'broker_parked') + 1)
+            while not rawget(_G --[[@as table]], 'broker_release') do
+                package.loaded.fiber.sleep(0.01)
+            end
+        end
+    end)
+    local first
+    fiber.create(function() first = { c:publish(topic, 0, unique('p'), 1, 'a') } end)
+    fiber.sleep(0.05)
+    -- [id, 'PUBLISH', topic, -0.0, producer_id, seq, payload], the partition
+    -- an MP_FLOAT64 of -0.0.
+    local msgpack = require('msgpack')
+    local raw = '\x97' .. msgpack.encode(1) .. msgpack.encode('PUBLISH') ..
+        msgpack.encode(topic) .. '\xcb\x80\0\0\0\0\0\0\0' ..
+        msgpack.encode(unique('p')) .. msgpack.encode(1) .. msgpack.encode('b')
+    local dealer = assert(cg.ctx:socket('dealer', { connect = cg.endpoint }))
+    assert(dealer:send(raw))
+    fiber.sleep(0.2)
+    t.assert_equals(cg.server:exec(function()
+        return rawget(_G --[[@as table]], 'broker_parked')
+    end), 1, 'the second publish waits for the latch of partition 0')
+    cg.server:exec(function() rawset(_G --[[@as table]], 'broker_release', true) end)
+    local second = dealer:recv_value(5)
+    dealer:close(0)
+    t.helpers.retrying({ timeout = 5 }, function() t.assert(first ~= nil) end)
+    t.assert_equals(first, { 0, false })
+    t.assert_covers(second, { ok = true, offset = 1 })
+    t.assert_equals(c:fetch(topic, 0, 0, 10), { { 0, 'a' }, { 1, 'b' } })
+end
+
 g.test_seq_race_across_partitions = function(cg)
     for _, batch_first in ipairs({ false, true }) do
         local c = new_client(cg)

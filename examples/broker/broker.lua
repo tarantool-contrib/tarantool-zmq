@@ -434,14 +434,25 @@ end
 ---@return number?
 ---@return string? wrong
 local function check_uint(v)
+    local n
     if type(v) == 'cdata' and (ffi.istype('uint64_t', v) or ffi.istype('int64_t', v)) then
         if v >= 0 and v < MAX_INT then
-            return tonumber(v)
+            n = tonumber(v)
         end
     elseif type(v) == 'number' and v >= 0 and v < MAX_INT and v == math.floor(v) then
-        return v
+        n = v
     end
-    return nil, 'an integer >= 0 and < 2^53'
+    if n == nil then
+        return nil, 'an integer >= 0 and < 2^53'
+    end
+    -- The one canonical value, whatever the wire type (MP_UINT, MP_INT,
+    -- an integral MP_FLOAT/MP_DOUBLE): -0.0 becomes 0, whose latch key is
+    -- that of 0 ('%.0f' of -0.0 is "-0"). -0.0 == 0, so the literal 0 is
+    -- returned for both zeros.
+    if n == 0 then
+        return 0
+    end
+    return n
 end
 
 CHECKS.topic, CHECKS.group, CHECKS.producer_id = check_name, check_name, check_name
