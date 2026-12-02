@@ -128,7 +128,7 @@ for projects that depend on the rock.
 | `ctx:shutdown()`, `ctx:is_closed()` | `zmq_ctx_shutdown`: waits on its sockets fail with ETERM, in every thread; a socket closed after it closes with linger 0, dropping its queue (but not one whose close took its linger before: see the notes); the name opens a new context from then on |
 | `sock:bind(ep)`, `sock:connect(ep[, timeout])`, `sock:unbind(ep)`, `sock:disconnect(ep)` | `true` or `nil, err` |
 | `sock:send(data[, timeout \| {timeout =, more =}])` | one frame |
-| `sock:recv([timeout \| {timeout =, meta =}])` | one frame; with `meta = true` also its metadata: `Socket-Type`, `Routing-Id`, `Peer-Address`, `User-Id`; with `meta` an array of names (`{'X-Tenant'}`), those properties too: the metadata of a ZAP handler (see Authentication) |
+| `sock:recv([timeout \| {timeout =, meta =}])` | one frame; with `meta = true` also its metadata: `Socket-Type`, `Routing-Id`, `Peer-Address`, `User-Id`; with `meta` an array of property names (`{'X-Tenant'}`), those properties too: the metadata of a ZAP handler (see Authentication). Anything else as `meta` (a map, a sparse array, a name that is not a ZMTP property name) raises before a frame is taken |
 | `sock:send_multipart(parts[, timeout])`, `sock:recv_multipart([timeout \| {timeout =, meta =}])` | every frame of a message |
 | `sock.opts.<name>` | socket options by the lower-case name of the `ZMQ_` constant: `sock.opts.sndhwm = 1000`, `sock.opts.linger = 0.5`, `sock.opts.last_endpoint` |
 | `sock:close([linger])`, `sock:is_closed()` | fibers waiting on the socket get ENOTSOCK; its queued messages have `linger` s (else `sock.opts.linger`) to go, taken now (see the notes), 0 if the context is shut down by then. A socket garbage-collected without `close()` drops them (linger 0) |
@@ -465,7 +465,9 @@ What it returns:
 
 A request of another version than 1.0, or a malformed one, gets 400 and is
 logged by its kind ("unsupported version", "unknown mechanism", ...), not
-its fields. The connection gets `user_id` and the metadata as properties of its
+its fields. The exception is a request of fewer than two frames after its
+envelope: it has no request id to answer with, so it is dropped (and
+logged). libzmq never sends one. The connection gets `user_id` and the metadata as properties of its
 messages: `sock:recv({meta = {'X-Tenant'}})` returns them with `User-Id`.
 libzmq hands a property to the application as a C string, so a `user_id`
 or a metadata value with a NUL in it is an error of the handler (500), not

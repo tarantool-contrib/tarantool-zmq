@@ -428,6 +428,25 @@ local function frame_meta(ud, extra)
     return meta
 end
 
+---Whether `list` is a dense array of ZMTP property names: 1 to 255 bytes
+---of [A-Za-z0-9-_.+] (no NUL: libzmq looks them up as C strings), and
+---nothing else.
+---@param list table
+---@return boolean
+local function is_property_list(list)
+    local n = #list
+    local count = 0
+    for k, name in pairs(list) do
+        count = count + 1
+        if type(k) ~= 'number' or k < 1 or k > n or k ~= math.floor(k) or
+                type(name) ~= 'string' or #name == 0 or #name > 255 or
+                name:find('[^%w%-_%.%+]') then
+            return false
+        end
+    end
+    return count == n
+end
+
 ---Split the argument of recv: a timeout or {timeout =, meta =}. `meta` is
 ---false (none), true, or an array of more property names.
 ---@param opts any
@@ -440,15 +459,14 @@ local function recv_args(opts, usage)
         check_timeout(o.timeout, usage)
         local meta = o.meta
         if type(meta) == 'table' then
-            for i, name in ipairs(meta) do
-                if type(name) ~= 'string' then
-                    usage_error(3, 'Usage: %s: meta[%d] must be a string', usage, i)
-                end
+            if not is_property_list(meta) then
+                usage_error(3, 'Usage: %s: meta must be true or an array of property names',
+                    usage)
             end
             return o.timeout, meta
         end
         if meta ~= nil and type(meta) ~= 'boolean' then
-            usage_error(3, 'Usage: %s: meta must be a boolean or an array of names',
+            usage_error(3, 'Usage: %s: meta must be true or an array of property names',
                 usage)
         end
         return o.timeout, meta == true

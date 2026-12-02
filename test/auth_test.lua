@@ -326,10 +326,31 @@ g.test_metadata = function(cg)
     t.assert_equals(bmeta['User-Id'], 'bob')
     t.assert_equals(bmeta['X-Tenant'], nil)
 
-    t.assert_error_msg_contains('meta[1] must be a string',
-        srv.recv, srv, { timeout = 0, meta = { 1 } })
-    t.assert_error_msg_contains('meta must be a boolean',
+    -- A wrong meta raises before a frame is taken.
+    assert(c2:send('five', 1))
+    local bad_metas = {
+        { 1 },
+        { 'X\0Y' },
+        { '' },
+        { 'a b' },
+        { string.rep('n', 256) },
+        { [1] = 'X-Tenant', [3] = 'Region' }, -- sparse
+        { 'X-Tenant', extra = 'Region' },     -- not only an array
+        { name = 'X-Tenant' },
+    }
+    for i, bad in ipairs(bad_metas) do
+        local ok, err = pcall(srv.recv, srv, { timeout = 1, meta = bad })
+        t.assert_not(ok, 'case ' .. i)
+        t.assert_str_contains(tostring(err), 'meta must be true or an array of property names',
+            false, 'case ' .. i)
+        ok, err = pcall(srv.recv_multipart, srv, { timeout = 1, meta = bad })
+        t.assert_not(ok, 'case ' .. i)
+        t.assert_str_contains(tostring(err), 'meta must be true or an array of property names',
+            false, 'case ' .. i)
+    end
+    t.assert_error_msg_contains('meta must be true or an array of property names',
         srv.recv, srv, { timeout = 0, meta = 'X-Tenant' })
+    t.assert_equals(srv:recv({ timeout = 2, meta = {} }), 'five')
 end
 
 -- Results that are no reply: an error of the handler, 500.
