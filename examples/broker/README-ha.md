@@ -69,10 +69,15 @@ The role `ha` refuses to start without these (each is in `config-ha.yaml`):
   guarantees"); a `NOT_COMMITTED` would then be false.
 * `database.txn_synchro_timeout` of a day or more: under the new behaviour
   a commit that waits longer returns an error while its transaction stays
-  in the synchronous queue, to be confirmed or rolled back later. The
-  broker would have to answer "unknown", and its latches would let a retry
-  read the transaction before it is confirmed. So a commit waits until its
-  transaction is confirmed or rolled back.
+  in the synchronous queue, to be confirmed or rolled back later, and the
+  broker answers `INTERNAL` with `unknown = true`. A long timeout makes
+  that rare, but it is a finite wait, not a confirmation: what is pending
+  stays unknown until it is confirmed or rolled back. Its latches are
+  released by then, so a retry would meet the pending write: every request
+  whose reply rests on a dedup key or a state (PUBLISH, PUBLISH_BATCH, PUT,
+  ACK, COMMIT, SEEK, CURSOR) reads at `read-confirmed`, whatever the global
+  `txn_isolation`, and one that meets a pending write of its keys gets
+  `PENDING` with `unknown = true` (below), never `ok` or `duplicate`.
 
 `replication.synchro_quorum: 2` of three instances: one may be down and the
 broker writes on. `replication.election_fencing_mode: strict`: a leader
@@ -81,12 +86,13 @@ another one can be elected (Tarantool's design; not measured here).
 
 ## Wire protocol
 
-That of stages 1 and 2, with two more codes:
+That of stages 1 and 2, with three more codes:
 
 | `code` | |
 |---|---|
 | `NOT_LEADER` | this instance is not the writable leader, or not yet serving (a new replicaset whose quorum has not joined). Without `unknown`, the request was refused before it was handled: nothing was done. With `unknown = true`, the instance stopped being the leader while it handled the request, which may have been done (it was, if it was a write that committed: the instance replies `NOT_LEADER` instead of `ok`). FETCH and CURSOR never have `unknown` |
 | `NOT_COMMITTED` | the transaction was rolled back, for good: by the PROMOTE of a new leader that did not have it, or a WAL write that failed. Nothing of the request is done, on any instance; it can be sent again |
+| `PENDING` | always with `unknown = true`: the request met a write of the same keys whose commit is still going on (a commit that stopped waiting for the quorum, above), maybe an earlier attempt of this very request. Nothing of this attempt is done; that write may yet be confirmed or rolled back, so the outcome of the request is unknown until then. Sent again later, the request gets the original outcome (`duplicate = true`) or is done anew |
 
 `client.lua` sends a request again, the same frame, after a `NOT_LEADER`,
 `backoff` seconds later (0.1 by default), as an attempt of its own (it
@@ -108,10 +114,15 @@ transaction is in the WAL of the quorum and confirmed. A confirmed
 transaction is kept by every later leader: Raft elects only an instance
 whose vclock is not behind that of a quorum of voters, and the quorum of the
 commit and that of the votes overlap. A reply `ok` that writes nothing
-rests on confirmed data alone: a duplicate PUBLISH or PUT finds its key
-under the latch of the producer, held until the original commit returned;
-a COMMIT below the cursor, or CURSOR, reads under the latch of the group;
-the duplicate of an ACK is read at `read-confirmed`.
+rests on confirmed data alone: a duplicate PUBLISH or PUT finds its key at
+`read-confirmed`, under the latch of the producer; a COMMIT below the
+cursor, or CURSOR, reads the cursor at `read-confirmed`, under the latch of
+the group; the duplicate of an ACK is read at `read-confirmed`. Whatever
+the global `txn_isolation`: the broker sets it on these transactions. The
+test detaches a PUBLISH, a PUBLISH_BATCH, a PUT, an ACK and a COMMIT from
+the quorum (a short `txn_synchro_timeout`, a global `read-committed`),
+retries them while the quorum is gone (each gets `PENDING`), brings the
+quorum back, and retries them again (each gets its original outcome).
 
 **A failed commit is never `ok`.** A commit that fails gets an error with a
 stable code, never `ok`: `NOT_COMMITTED` when its transaction was rolled

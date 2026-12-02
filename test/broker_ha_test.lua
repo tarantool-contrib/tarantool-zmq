@@ -234,6 +234,57 @@ local function result(ch)
     return res
 end
 
+---The quorum of a goes: b and c stop replicating from a, which stays the
+---leader (no election fencing on it: without, it would resign and refuse
+---the writes, which is not what is tested). reconnect() brings it back.
+---@param cg table
+local function cut_off(cg)
+    local a_id = cg.cluster.a:exec(function()
+        box.cfg({ election_fencing_mode = 'off' })
+        return box.info.id
+    end)
+    local a_uri = cg.cluster.a:exec(function()
+        return box.cfg.listen[1].uri
+    end)
+    for _, name in ipairs({ 'b', 'c' }) do
+        cg.cluster[name]:exec(function(uri, id)
+            local others = {}
+            for _, peer in ipairs(box.cfg.replication) do
+                if peer.uri ~= uri then
+                    others[#others + 1] = peer
+                end
+            end
+            box.cfg({ replication = others })
+            for _ = 1, 1000 do
+                if box.info.replication[id].upstream == nil then
+                    return
+                end
+                package.loaded.fiber.sleep(0.01)
+            end
+            error('still replicating from a')
+        end, { a_uri, a_id })
+    end
+end
+
+---b and c replicate from a again, after cut_off(): the writes of a that
+---wait for the quorum are confirmed.
+---@param cg table
+local function reconnect(cg)
+    local all = cg.cluster.a:exec(function()
+        return box.cfg.replication
+    end)
+    for _, name in ipairs({ 'b', 'c' }) do
+        cg.cluster[name]:exec(function(replication)
+            box.cfg({ replication = replication })
+        end, { all })
+    end
+    t.helpers.retrying({ timeout = 15 }, function()
+        t.assert_equals(cg.cluster.a:exec(function()
+            return box.info.synchro.queue.len
+        end), 0)
+    end)
+end
+
 g.before_each(function(cg)
     local ports = free_ports(#NAMES)
     cg.endpoints, cg.all = {}, {}
@@ -268,34 +319,8 @@ g.test_rolled_back_write = function(cg)
     local c = new_client(cg)
     local topic, producer, queue = unique('t'), unique('p'), unique('q')
     t.assert_equals({ c:publish(topic, 0, producer, 1, 'm0') }, { 0, false })
-    -- The quorum goes: b and c stop replicating from a, which stays the
-    -- leader (no election fencing on it: without, it would resign and
-    -- refuse the write, which is not what is tested here).
-    local a_id = cg.cluster.a:exec(function()
-        box.cfg({ election_fencing_mode = 'off' })
-        return box.info.id
-    end)
-    local a_uri = cg.cluster.a:exec(function()
-        return box.cfg.listen[1].uri
-    end)
-    for _, name in ipairs({ 'b', 'c' }) do
-        cg.cluster[name]:exec(function(uri, id)
-            local others = {}
-            for _, peer in ipairs(box.cfg.replication) do
-                if peer.uri ~= uri then
-                    others[#others + 1] = peer
-                end
-            end
-            box.cfg({ replication = others })
-            for _ = 1, 1000 do
-                if box.info.replication[id].upstream == nil then
-                    return
-                end
-                package.loaded.fiber.sleep(0.01)
-            end
-            error('still replicating from a')
-        end, { a_uri, a_id })
-    end
+    -- The quorum goes, a stays the leader.
+    cut_off(cg)
     local ca = new_client(cg, 'a')
     local qa = new_queue_client(cg, 'a')
     local published = go(ca.publish, ca, topic, 0, producer, 2, 'lost')
@@ -480,4 +505,68 @@ g.test_queue_failover = function(cg)
     t.assert_covers(again, { msg_id = id1, payload = 'one', attempt = 2 })
     t.assert_equals({ q:ack(again.token) }, { true, false })
     t.assert_equals(q:take(queue), nil)
+end
+
+-- A commit that stops waiting for the quorum (its txn_synchro_timeout is
+-- shortened here; the role refuses a short one at apply only) leaves its
+-- transaction pending. A retry of the request reads at read-confirmed,
+-- whatever the global txn_isolation (read-committed here), and gets
+-- PENDING with `unknown`, never `ok` nor `duplicate`: the pending write
+-- may yet be rolled back. Once the quorum is back and confirms it, a
+-- retry gets the original outcome with `duplicate`. The requests go to
+-- ha.handle() on the leader directly: they hold no handler of the socket.
+g.test_pending_write_not_duplicate = function(cg)
+    local c = new_client(cg)
+    local q = new_queue_client(cg)
+    local topic, producer, queue, group = unique('t'), unique('p'), unique('q'), unique('g')
+    t.assert_equals({ c:publish(topic, 0, producer, 1, 'm0') }, { 0, false })
+    t.assert_equals({ c:publish(topic, 2, producer, 2, 'k0') }, { 0, false })
+    local msg_id = assert(q:put(queue, producer, 1, 'one'))
+    local m = q:take(queue) --[[@as queue.Message]]
+    t.assert_covers(m, { msg_id = msg_id })
+    -- The quorum goes, a stays the leader.
+    cut_off(cg)
+    -- Each on rows of its own: a request that meets the pending write of
+    -- another one gets PENDING as well.
+    local requests = {
+        { 'PUBLISH', topic, 0, producer, 3, 'm1' },
+        { 'PUBLISH_BATCH', topic, 1, producer, 4, { 'n0', 'n1' } },
+        { 'PUT', queue, producer, 2, 'two' },
+        { 'ACK', m.token },
+        { 'COMMIT', group, topic, 2, 0 },
+    }
+    local function handle_all(timeout)
+        return cg.cluster.a:exec(function(reqs, to)
+            box.cfg({ txn_synchro_timeout = to, txn_isolation = 'read-committed' })
+            local replies = {}
+            for i, r in ipairs(reqs) do
+                replies[i] = require('ha').handle({ i, unpack(r) })
+            end
+            return replies
+        end, { requests, timeout })
+    end
+    -- The commits stop waiting: unknown.
+    for i, reply in ipairs(handle_all(0.1)) do
+        t.assert_covers(reply, { id = i, ok = false, code = 'INTERNAL', unknown = true })
+    end
+    t.assert_equals(cg.cluster.a:exec(function()
+        return box.info.synchro.queue.len
+    end), #requests)
+    -- Retried while they are pending (the timeout of a commit long again,
+    -- were one made): PENDING, nothing done.
+    for i, reply in ipairs(handle_all(5)) do
+        t.assert_covers(reply, { id = i, ok = false, code = 'PENDING', unknown = true })
+    end
+    t.assert_equals(cg.cluster.a:exec(function()
+        return box.info.synchro.queue.len
+    end), #requests)
+    reconnect(cg)
+    local replies = handle_all(86400)
+    t.assert_covers(replies[1], { ok = true, offset = 1, duplicate = true })
+    t.assert_covers(replies[2], { ok = true, offsets = { 0, 1 }, duplicate = true })
+    t.assert_covers(replies[3], { ok = true, duplicate = true })
+    t.assert_covers(replies[4], { ok = true, msg_id = msg_id, duplicate = true })
+    t.assert_covers(replies[5], { ok = true, cursor = 1 })
+    t.assert_equals(c:fetch(topic, 0, 0, 10), { { 0, 'm0' }, { 1, 'm1' } })
+    t.assert_equals(c:fetch(topic, 1, 0, 10), { { 0, 'n0' }, { 1, 'n1' } })
 end

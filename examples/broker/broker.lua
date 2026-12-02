@@ -235,12 +235,15 @@ local function append(principal, topic, partition, producer_id, first_seq, paylo
 end
 
 ---One try of a publish: its transaction, committed or rolled back. The
----reply, or nil and the error that rolled it back.
+---reply, or nil and the error that rolled it back. It reads at
+---read-confirmed, whatever the global txn_isolation: a dedup key whose
+---commit is still going on is never taken for a duplicate (it may yet be
+---rolled back); the insert meets it instead (ha.is_pending).
 ---@return broker.Reply?
 ---@return any err
 local function try_publish(principal, topic, partition, producer_id, first_seq, payloads)
     local ok, res = pcall(function()
-        box.begin()
+        box.begin({ txn_isolation = 'read-confirmed' })
         local reply = append(principal, topic, partition, producer_id, first_seq, payloads)
         if not reply.ok then
             box.rollback()
@@ -276,22 +279,18 @@ end
 ---principals are apart, and so are their latches.
 ---
 ---Any failure rolls everything back: an error reply means that nothing of
----the request is published.
+---this attempt is published. A key taken by a commit that the lookup did
+---not see is one still going on, whose commit stopped waiting for the
+---quorum (the latches cover the others): PENDING with `unknown`, as it
+---may be an earlier attempt of this very publish.
 ---@return broker.Reply
 local function publish(principal, topic, partition, producer_id, first_seq, payloads)
     local function locked()
         local reply, err = try_publish(principal, topic, partition, producer_id,
             first_seq, payloads)
-        if err ~= nil and type(err) == 'cdata' and
-            err.code == box.error.TUPLE_FOUND then
-            -- A dedup key taken by a commit that the lookup did not see
-            -- (the latches leave no such case known): look again, now that
-            -- it is rolled back, which gives the original offset or
-            -- SEQ_CONFLICT with its seq.
-            reply, err = try_publish(principal, topic, partition, producer_id,
-                first_seq, payloads)
-        end
-        if err ~= nil then
+        if err ~= nil and ha.is_pending(err) then
+            return ha.pending_reply(err)
+        elseif err ~= nil then
             return ha.error_reply(err)
         end
         return reply
@@ -343,20 +342,31 @@ local function advance(group, topic, partition, cur)
     return cur
 end
 
----fn(earliest, next, cursor) under the latch of the group's partition:
----the operations of one group on one partition run one at a time.
+---fn(earliest, next, cursor) under the latch of the group's partition,
+---in one transaction that reads at read-confirmed, whatever the global
+---txn_isolation, and that fn's changes commit: the operations of one group
+---on one partition run one at a time, and a reply never rests on a cursor
+---whose commit is still going on (it may yet be rolled back). A change of
+---a row whose commit is still going on conflicts: PENDING with `unknown`.
 ---@param fn fun(earliest: integer, next: integer, cur: integer): broker.Reply
 ---@return broker.Reply
 local function with_group(group, topic, partition, fn)
     local key = 'group\0' .. group .. '\0' .. partition_key(topic, partition)
     return with_latch(key, function()
-        local earliest, next_offset = read_confirmed(bounds, topic, partition)
-        local cur = cursor_of(group, topic, partition, earliest)
-        local ok, reply = pcall(fn, earliest, next_offset, cur)
+        local ok, reply = pcall(function()
+            box.begin({ txn_isolation = 'read-confirmed' })
+            local earliest, next_offset = bounds(topic, partition)
+            local cur = cursor_of(group, topic, partition, earliest)
+            local res = fn(earliest, next_offset, cur)
+            box.commit()
+            return res
+        end)
         if box.is_in_txn() then
             box.rollback()
         end
-        if not ok then
+        if not ok and ha.is_pending(reply) then
+            return ha.pending_reply(reply)
+        elseif not ok then
             return ha.error_reply(reply)
         end
         return reply
@@ -375,7 +385,6 @@ local function commit(group, topic, partition, offset)
         elseif offset < cur then
             return { ok = true, cursor = cur }
         end
-        box.begin()
         if offset == cur then
             cur = advance(group, topic, partition, cur + 1)
         else
@@ -384,7 +393,6 @@ local function commit(group, topic, partition, offset)
             box.space.broker_acks:replace({ group, topic, partition, offset })
             box.space.broker_cursors:replace({ group, topic, partition, cur })
         end
-        box.commit()
         return { ok = true, cursor = cur }
     end)
 end
@@ -410,7 +418,6 @@ local function seek(group, topic, partition, offset)
             return out_of_range(next_offset)
         end
         local acks = box.space.broker_acks
-        box.begin()
         local below = {}
         for _, t in acks:pairs({ group, topic, partition }, { iterator = 'GE' }) do
             if t.group ~= group or t.topic ~= topic or t.partition ~= partition or
@@ -423,7 +430,6 @@ local function seek(group, topic, partition, offset)
             acks:delete({ group, topic, partition, o })
         end
         local cur = advance(group, topic, partition, offset)
-        box.commit()
         return { ok = true, cursor = cur }
     end)
 end

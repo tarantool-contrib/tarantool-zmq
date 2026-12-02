@@ -168,16 +168,21 @@ end
 ---(a claim of another TAKE, say) and commits after them, and is rolled
 ---back with them if they are. The others read at read-confirmed, so that a
 ---reply that rests on a read alone (the duplicate of an ACK) never rests
----on a change that may yet be rolled back (README-ha.md); one that would
----change a row whose change is in progress conflicts and runs again. One
----that MVCC aborts by a conflict changed nothing and is run again,
----MAX_TRIES times at most (in 1.3 s at most). Any other error is the
----failure of ha.error_reply().
+---on a change that may yet be rolled back (README-ha.md), whatever the
+---global txn_isolation; one that would change a row whose change is in
+---progress conflicts and runs again. One that MVCC aborts by a conflict
+---changed nothing and is run again, MAX_TRIES times at most (in 1.3 s at
+---most). A PUT whose dedup key is taken by a commit still going on, and a
+---PUT or ACK that still conflicts after MAX_TRIES, may have met an earlier
+---attempt of its own whose commit stopped waiting for the quorum: PENDING
+---with `unknown` (ha.pending_reply). Any other error is the failure of
+---ha.error_reply().
 ---@param op string
 ---@param fn fun(...): queue.Reply
 ---@return queue.Reply
 local function transaction(op, fn, ...)
     local isolation = op == 'TAKE' and 'read-committed' or 'read-confirmed'
+    local last
     for try = 1, MAX_TRIES do
         local res = pack(pcall(function(...)
             box.begin({ txn_isolation = isolation })
@@ -196,8 +201,12 @@ local function transaction(op, fn, ...)
             return res[2]
         end
         if not is_conflict(res[2]) then
+            if isolation == 'read-confirmed' and ha.is_pending(res[2]) then
+                return ha.pending_reply(res[2])
+            end
             return ha.error_reply(res[2])
         end
+        last = res[2]
         M.conflicts = M.conflicts + 1
         -- Again at once the first time, then after a pause that doubles:
         -- the change it conflicted with may wait for the quorum of a
@@ -207,6 +216,9 @@ local function transaction(op, fn, ...)
         else
             fiber.sleep(math.min(0.0005 * 2 ^ (try - 2), 0.05))
         end
+    end
+    if op == 'PUT' or op == 'ACK' then
+        return ha.pending_reply(last)
     end
     return failure('CONFLICT', ('%s conflicted %d times; nothing changed'):format(op, MAX_TRIES))
 end
@@ -329,6 +341,11 @@ local function forbidden(p, t)
     return authz.check(p, 'queue_consume', t.queue) --[[@as queue.Reply?]] or false
 end
 
+---An ACK. Its transaction reads at read-confirmed: the duplicate of an ACK
+---rests on a confirmed ACK alone. A STALE_TOKEN is checked again at
+---read-committed: an ACK of this token whose commit is still going on (an
+---earlier attempt whose commit stopped waiting for the quorum, maybe past
+---the deadline of the delivery by now) makes it PENDING with `unknown`.
 ---@param p broker.Principal
 ---@return queue.Reply
 local function ack(p, token)
@@ -355,7 +372,16 @@ local function ack(p, token)
             { '=', 'at', now + (d.acked_retention or policy(d.queue).acked_retention) } })
         return { ok = true, msg_id = d.id, duplicate = false }
     end
-    return transaction('ACK', run)
+    local reply = transaction('ACK', run)
+    if reply.code == 'STALE_TOKEN' then
+        box.begin({ txn_isolation = 'read-committed' })
+        local t = box.space.broker_queue.index.token:get({ token }) --[[@as queue.Row?]]
+        box.commit()
+        if t ~= nil and t.state == 'acked' then
+            return forbidden(p, t) or ha.pending_reply('the ACK of this token waits for its commit')
+        end
+    end
+    return reply
 end
 
 ---@param p broker.Principal

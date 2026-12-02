@@ -63,10 +63,20 @@ local NOT_WRITABLE = {
 -- Errors of a commit that stopped waiting while the transaction stays in
 -- the synchronous queue: it may yet be confirmed or rolled back. So does
 -- one of a fiber cancelled (FiberIsCancelled, which has no code). The role
--- requires the config under which the first does not happen (apply()),
--- and nothing cancels a handler, but a reply to one says that the outcome
--- is unknown.
+-- requires a long txn_synchro_timeout (apply()), and nothing cancels a
+-- handler, but a long timeout is still a finite wait, not a confirmation:
+-- a reply to one says that the outcome is unknown, and a retry that meets
+-- the pending write gets PENDING (M.pending_reply).
 local DETACHED = { [box.error.SYNC_TIMEOUT] = true }
+
+-- Errors of a transaction that reads at read-confirmed and meets a write
+-- of the same keys still waiting for its commit (for the quorum, under the
+-- role): a unique key it inserts is taken by that write, or MVCC aborts it
+-- for a conflict with it. That write may yet be confirmed or rolled back.
+local MET_PENDING = {
+    [box.error.TUPLE_FOUND] = true,
+    [box.error.TRANSACTION_CONFLICT] = true,
+}
 
 -- A commit must wait for the quorum until the transaction is confirmed or
 -- rolled back: database.txn_synchro_timeout at least this (seconds).
@@ -167,6 +177,27 @@ function M.error_reply(err)
         return failure('INTERNAL', tostring(err), { unknown = true })
     end
     return failure('INTERNAL', tostring(err))
+end
+
+---Whether `err`, of a transaction that read at read-confirmed, says that
+---it met a write of the same keys whose commit is still going on.
+---@param err any
+---@return boolean
+function M.is_pending(err)
+    return type(err) == 'cdata' and box.error.is(err) and MET_PENDING[err.code] == true
+end
+
+---The reply of the broker to a request that met a write of the same keys
+---whose commit is still going on (M.is_pending): PENDING, with
+---`unknown = true`. That write may be an earlier attempt of the request:
+---until it is confirmed or rolled back, the outcome is unknown, neither
+---done (a duplicate) nor not done. Nothing of this attempt is done.
+---@param err any
+---@return table
+function M.pending_reply(err)
+    return failure('PENDING', 'a write of the same keys waits for its commit, ' ..
+        'whose outcome is unknown until it is confirmed or rolled back: ' .. tostring(err),
+        { unknown = true })
 end
 
 ---The message of a TAKE reply, read again at read-confirmed: delivered

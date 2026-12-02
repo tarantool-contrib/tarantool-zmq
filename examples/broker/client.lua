@@ -51,7 +51,7 @@ local mp = msgpack.new()
 
 ---@class broker.Error
 ---@field code string the code of the broker (`FORBIDDEN`, ...), or the client's: `TIMEOUT` (no reply), `CLOSED`
----@field unknown? boolean TIMEOUT, CLOSED: the request was sent, so it may have been done
+---@field unknown? boolean TIMEOUT, CLOSED: the request was sent, so it may have been done; PENDING and others of the broker (README-ha.md): the outcome is not known yet
 ---@field message? string
 ---@field [string] any
 
