@@ -345,6 +345,23 @@ g.test_reopen_with_rest = function(cg)
         rawget(l, 1).id)
 end
 
+-- The first get of a state after the close: the broker may hand the last
+-- value to its socket and end while the state connects it (the test hook
+-- waits for the end right after the connect). The value is got, then the
+-- end.
+g.test_first_get_races_the_end = function(cg)
+    for _, codec in ipairs({ 'raw', 'msgpack' }) do
+        local name = new_name(cg, 'first-get-' .. codec)
+        local ch = assert(zmq.channel(name, { codec = codec }))
+        assert(ch:put('only'))
+        ch:close()
+        t.assert(lib.chan_test_drain_on_connect(name))
+        local v, err = ch:get(1)
+        t.assert_equals(v, 'only', tostring(err))
+        t.assert_equals(code_of(ch:get(0)), errno.EPIPE)
+    end
+end
+
 -- The fibers waiting in get when the channel ends all get EPIPE; those
 -- waiting in put raise; both at once, not at their timeout.
 g.test_close_wakes_waiters = function(cg)

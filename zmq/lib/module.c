@@ -200,6 +200,7 @@ luaopen_zmq_lib(lua_State *L)
 		{ "chan_info", lchan_info },
 		{ "chan_latest", lchan_latest },
 		{ "chan_test_delay", lchan_test_delay },
+		{ "chan_test_drain_on_connect", lchan_test_drain_on_connect },
 		{ "unique", lunique },
 		{ "bind", lsock_bind },
 		{ "connect", lsock_connect },

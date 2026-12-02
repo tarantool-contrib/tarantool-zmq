@@ -211,8 +211,10 @@ end
 ---The socket of get, made on first use: a PULL taking `prefetch` values
 ---ahead (queue), a SUB of `size` values (broadcast) or of the ticks of new
 ---values (latest: the value is in the channel, lib.chan_latest). It
----connects to ctl too, whose end wakes it (lib/channel.c). No ZMQ_CONFLATE:
----see lib/channel.c.
+---connects to ctl too, whose end wakes it (lib/channel.c), and before
+---out: once out is connected, the broker may send this socket the last
+---values and end, so nothing fails after that connect (the socket would be
+---closed with them). No ZMQ_CONFLATE: see lib/channel.c.
 ---@param att zmq.ChannelLocal
 ---@return userdata|nil socket
 ---@return integer? code
@@ -225,7 +227,7 @@ local function make_rsock(att)
     else
         stype, settings = 'sub', { 'rcvhwm', att.size, 'subscribe', '' }
     end
-    local s, code = new_socket(att, stype, settings, { 'out', 'ctl' })
+    local s, code = new_socket(att, stype, settings, { 'ctl', 'out' })
     if s == nil then
         return nil, code --[[@as integer?]]
     end

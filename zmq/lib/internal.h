@@ -530,6 +530,9 @@ ZMQ_HIDDEN int
 lchan_test_delay(lua_State *L);
 
 ZMQ_HIDDEN int
+lchan_test_drain_on_connect(lua_State *L);
+
+ZMQ_HIDDEN int
 lchan_tostring(lua_State *L);
 
 ZMQ_HIDDEN int

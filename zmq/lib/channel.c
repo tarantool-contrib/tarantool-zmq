@@ -120,6 +120,11 @@ struct zchan {
 	uint64_t lv_version;
 	/** Atomic: ms the broker sleeps before its next turn (tests). */
 	int test_delay_ms;
+	/**
+	 * Atomic: the next connect to "out" waits for the drain after it
+	 * (tests: lchan_test_drain_on_connect).
+	 */
+	int test_drain_on_connect;
 };
 
 /**
@@ -884,6 +889,15 @@ lchan_connect(lua_State *L)
 	notify(z);
 	if (rc != 0)
 		return push_errno(L, err);
+	if (strcmp(suffix, "out") == 0 &&
+	    __atomic_exchange_n(&ch->test_drain_on_connect, 0,
+				__ATOMIC_RELAXED) != 0) {
+		struct timespec ms = { 0, 1000000L };
+		for (int i = 0; i < 2000 &&
+		     (__atomic_load_n(&ch->state, __ATOMIC_SEQ_CST) &
+		      CHAN_DRAINED) == 0; i++)
+			nanosleep(&ms, NULL);
+	}
 	return push_true(L);
 }
 
@@ -1010,6 +1024,26 @@ lchan_test_delay(lua_State *L)
 				 __ATOMIC_RELAXED);
 		chan_poke(ch);
 	}
+	pthread_mutex_unlock(&chan_mutex);
+	lua_pushboolean(L, ch != NULL);
+	return 1;
+}
+
+/**
+ * chan_test_drain_on_connect(name) -> found: the next connect of a socket
+ * of any state to the "out" endpoint of the channel waits after it, at most
+ * 2 s, until the channel is drained. Internal, for the tests of a get
+ * racing the end of the broker.
+ */
+int
+lchan_test_drain_on_connect(lua_State *L)
+{
+	const char *name = luaL_checkstring(L, 1);
+	pthread_mutex_lock(&chan_mutex);
+	struct zchan *ch = chan_find(name);
+	if (ch != NULL)
+		__atomic_store_n(&ch->test_drain_on_connect, 1,
+				 __ATOMIC_RELAXED);
 	pthread_mutex_unlock(&chan_mutex);
 	lua_pushboolean(L, ch != NULL);
 	return 1;
