@@ -7,6 +7,8 @@ single Tarantool instance: there is no replica, no failover and no
 authentication yet. HA is stage 3 (#12), CURVE and principals are stage 4
 (#13).
 
+Stage 2 (#11), queues with delivery tokens, a visibility timeout and a DLQ: [README-queues.md](README-queues.md).
+
 | File | |
 |---|---|
 | `broker.lua` | the broker: a Tarantool 3 role (schema, retention) and the handler of its ROUTER socket |

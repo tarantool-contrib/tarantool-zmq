@@ -14,7 +14,7 @@ wal:
   # the process, not of the machine); fsync: also synced to the disk.
   mode: write
 
-roles: [broker, zmq.role]
+roles: [broker, queue, zmq.role]
 
 roles_cfg:
   broker:
@@ -22,12 +22,14 @@ roles_cfg:
       ttl: 604800          # seconds: a week
       max_messages: 1000000 # per partition
       interval: 1          # seconds between passes
+  queue:                   # the queues of stage 2: README-queues.md
+    default: {visibility_timeout: 30, max_attempts: 5, acked_retention: 3600}
   zmq.role:
     sockets:
       broker:
         type: router
         bind: 'tcp://127.0.0.1:5590'
-        handler: broker.handle
+        handler: queue.handle
         on_error: broker.on_error
         decode: true
         workers: 64

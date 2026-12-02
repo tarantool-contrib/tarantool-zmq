@@ -1,0 +1,223 @@
+# Queues: delivery tokens, a visibility timeout and a DLQ
+
+Stage 2 of the broker example (#8, #11): work queues next to the streams of
+[stage 1](README.md), on the same **single node**. A producer puts a
+message; one consumer at a time takes it, under a delivery token, and
+acknowledges it, or gives it up; a message that is never acknowledged comes
+back after a visibility timeout, and after `max_attempts` deliveries it
+moves to a dead-letter queue. Everything in [stage 1's
+Guarantees](README.md#guarantees) about one instance holds here too: there is
+no replica, no failover and no authentication.
+
+| File | |
+|---|---|
+| `queue.lua` | the queues: a Tarantool 3 role (schema, policies, expiry fiber) and the handler of the broker's ROUTER socket |
+| `queue_client.lua` | a client: the queue requests over a client of `client.lua` |
+| `queue_bench.lua` | the bench |
+| `../../test/broker_queue_test.lua` | the tests |
+
+`config.yaml` runs the role `queue` with `broker`, and its socket's handler
+is `queue.handle`: it answers the requests below and hands any other one to
+`broker.handle`, so streams and queues share the endpoint.
+
+```lua
+-- tt run, in examples/broker, with the broker of config.yaml running
+local queue_client = require('queue_client')
+local q = assert(queue_client.new({ connect = 'tcp://127.0.0.1:5590' }))
+print(q:put('jobs', 'producer-1', 1, 'hello'))  -- 1 false: the msg_id
+print(q:put('jobs', 'producer-1', 1, 'hello'))  -- 1 true: a retry
+local m = q:take('jobs')     -- {msg_id = 1, token = '9f…', payload = 'hello', attempt = 1}
+print(q:ack(m.token))        -- true false
+print(q:take('jobs'))        -- nil: nothing ready
+```
+
+## Wire protocol
+
+As stage 1's: a request is a msgpack array `[id, op, args...]`, the reply a
+map with the same `id` and `ok`.
+
+| Request | Reply when `ok = true` |
+|---|---|
+| `[id, 'PUT', queue, producer_id, seq, payload]` | `msg_id`, `duplicate` |
+| `[id, 'TAKE', queue]` | `msg_id`, `token`, `payload`, `attempt`; none of them when no message is ready |
+| `[id, 'ACK', token]` | `msg_id`, `duplicate` |
+| `[id, 'NACK', token, delay?]` | `msg_id`, `dlq`: the message is ready again `delay` seconds (0 by default) from now, or, after its last attempt, moved to the DLQ |
+
+`queue` is a string of 1 to 251 bytes with no NUL (so that `<queue>.dlq`
+fits in 255), `producer_id` one of 1 to 255; `seq` an integer from 0 to
+2^53 - 1 (a msgpack uint64 in that range too); `token` the 32 hex digits
+TAKE gave; `delay` a finite number of seconds, 0 or more. Queues need no
+declaration. The codes added to stage 1's:
+
+| `code` | |
+|---|---|
+| `STALE_TOKEN` | ACK or NACK of a token that is not the current delivery of a taken message: the visibility timeout ended it, a NACK did, or the message was delivered again since |
+| `SEQ_CONFLICT` | `seq` of this producer is kept with another queue or payload |
+| `CONFLICT` | the transaction was aborted by conflicts 32 times in a row; nothing changed, it can be sent again |
+
+## States
+
+```
+PUT ──> ready ──TAKE──> taken ──ACK──> acked ──acked_retention──> deleted
+          ^               │
+          └─NACK, timeout─┤  (delivery number max_attempts)
+                          └──────────────> ready in <queue>.dlq
+```
+
+A message has one row in the space `broker_queue`; the state, the token of
+its last delivery, the attempt and the deadline are fields of that row, so
+the claim, the ACK, the NACK, the expiry and the move to the DLQ each
+change that one row in one transaction.
+
+## Config
+
+```yaml
+roles_cfg:
+  queue:
+    expiry_interval: 1   # seconds between two passes of the expiry fiber
+    default:             # the policy of every queue not under `queues`
+      visibility_timeout: 30   # seconds a delivery lasts
+      max_attempts: 5          # deliveries before the DLQ
+      acked_retention: 3600    # seconds an acknowledged message is kept
+    queues:
+      jobs: { visibility_timeout: 10, max_attempts: 3 }  # the rest from default
+      jobs.dlq: { visibility_timeout: 300 }
+```
+
+Every value must be a finite positive number (`max_attempts` an integer);
+the role checks the whole config before it changes any policy, so a config
+with one wrong value leaves the policies in force as they were. A policy
+change applies to the deliveries that start after it. The role refuses
+`wal.mode: none` and, as `broker`, needs `database.use_mvcc_engine`.
+
+## Guarantees
+
+**Each step is one transaction, as durable as the payload.** PUT, TAKE (the
+claim), ACK, NACK, the expiry of a delivery and the move to the DLQ each
+change one row of `broker_queue` (PUT inserts it) in one transaction, in
+the same WAL as the payload; the reply is sent after `box.commit()` has
+returned, so the claim or the ACK of a reply `ok` survives a restart as the
+message does: with `wal.mode: write`, a crash of the process, not one of the
+machine. A failure reply changed nothing; `TIMEOUT` leaves the outcome
+unknown (`queue_client.lua` says what to do after one, per request).
+
+**A token names one delivery.** TAKE makes a random 128-bit token and keeps
+it on the row. ACK and NACK find the row by the token and succeed only if
+it is in the `taken` state under that token; otherwise they get
+`STALE_TOKEN`. So an ACK that comes after the visibility timeout is
+refused, whether the message has been delivered again (it has another
+token) or not yet (it is `ready`): a late consumer never acknowledges a
+delivery that is not its own. One exception: an ACK of a token that already
+acknowledged its message is answered `ok` with `duplicate = true`, as long
+as the message is kept (`acked_retention`); without it, a retry of an ACK
+whose reply was lost would read as refused. A repeated NACK gets
+`STALE_TOKEN`: the delivery is over either way.
+
+**Delivery is at least once.** A message comes back when its consumer NACKs
+it or does not ACK it within the visibility timeout: one that crashes, or
+that works longer than the timeout. In the second case two consumers work
+on the message, and only the second can acknowledge it: processing must be
+idempotent, or the timeout longer than the work. A TAKE retried after a
+lost reply may claim another message; the one it claimed first comes back
+after its timeout.
+
+**Two consumers never hold the same delivery.** A TAKE is one MVCC
+transaction at `read-committed` that reads the first ready message of the
+queue and updates it to `taken`; there is no latch. A TAKE that starts while
+another one's claim is waiting for the WAL sees that claim and takes the
+next message, so concurrent takes of one queue can share a WAL write. Two
+takes that read the same message before either has prepared its claim
+conflict: MVCC aborts all but one at commit, and the aborted ones run again
+(32 times at most, then `CONFLICT`). The test makes every TAKE yield
+before its commit to force such overlaps, and checks that no message is
+delivered twice. The same holds between an ACK and the expiry of one
+delivery: one of them wins, and an ACK that loses is refused.
+
+**The visibility timeout is a deadline on the broker's wall clock**, set by
+TAKE from the policy of the queue and stored in the row. The expiry fiber
+releases deliveries past their deadline once per `expiry_interval`, so a
+message comes back between the timeout and the timeout plus an interval
+(more behind a backlog); a deadline that passed while the broker was down
+is released by the first pass after the restart. A jump of the clock moves
+every deadline with it.
+
+**The DLQ.** The NACK or the expiry of a message's delivery number
+`max_attempts` (by the policy of its queue) moves it to the queue
+`<queue>.dlq`, ready at once, with its `msg_id` and payload; `attempt` counts
+the deliveries from the DLQ, from 1 again; a NACK's delay does not apply then. A DLQ is a queue
+like the others, taken from and acknowledged the same way, but nothing
+moves out of a queue whose name ends with `.dlq`: its messages are
+delivered again without a limit.
+
+**PUT is idempotent by `(producer_id, seq)`**, as PUBLISH: a PUT whose key is
+kept, with the same queue (the queue it was put to, if it has moved to the
+DLQ since) and payload, writes nothing and returns the original `msg_id`
+with `duplicate = true`; the key with another queue or payload is
+`SEQ_CONFLICT`. PUTs of one producer are serialised by a latch held until
+their commit returns, so a retry that arrives while the first attempt is
+committing waits and then finds it. Deduplication holds as long as the
+message is kept: `acked_retention` after its ACK it is deleted, and a PUT of
+the same key puts it again. Queue and stream producer ids are apart.
+
+**Order is not guaranteed.** TAKE hands out the ready message that has been
+ready longest (by the time it was put or came back, then `msg_id`): roughly
+FIFO, but a message that comes back goes behind those that were ready
+before, and concurrent consumers finish in any order.
+
+What stage 2 does not give: a TAKE that waits for a message (consumers
+poll); several messages per TAKE; priorities, or a TTL of unacknowledged
+messages; and all that stage 1 lacks (HA is stage 3, authentication stage
+4, flow control stage 5).
+
+## Bench
+
+```sh
+tt run examples/broker/queue_bench.lua [DIR [SECONDS]]   # from the root of the checkout
+```
+
+For `wal.mode` `write` then `fsync`, it starts a broker in a process of its
+own, with its data in a new directory it makes in `DIR` (a temporary
+directory of `$TMPDIR` by default) and removes at the end, and runs for
+`SECONDS` each (2 by default), from one client process over TCP with
+100-byte payloads: PUT by 1 and by 64 producers (each its own producer id);
+TAKE + ACK by 1 and by 64 consumers, of the messages the PUTs left, until
+the time is up or the queue is empty; and end to end, one message in
+flight: the producer PUTs its send time and waits for the consumer, which
+polls TAKE back to back, to take it; the latency is from before the PUT to
+the TAKE reply. Rates are messages per second, latencies per call (per pair
+for TAKE + ACK). A failed request fails the bench.
+
+One run, Tarantool 3.9.0, the machine of stage 1's numbers (a VM of 5
+vCPUs, shared with other jobs, its disk 95% full); client and broker on the
+same machine. Stage 1's bench, run just before, gave about a third of its
+README's fsync rates: the disk was slower than then, and the fsync rows are
+noisy.
+
+| Scenario | write: msg/s | p50 / p99 µs | fsync: msg/s | p50 / p99 µs |
+|---|---|---|---|---|
+| put, 1 producer | 2494 | 285 / 2833 | 440 | 1442 / 23146 |
+| put, 64 producers | 13767 | 3943 / 14115 | 585 | 82364 / 598685 |
+| take + ack, 1 consumer | 1149 | 608 / 4313 | 149 | 5292 / 29037 |
+| take + ack, 64 consumers | 2651 | 21959 / 55313 | 274 | 144376 / 643658 |
+| end to end, 1 in flight | 481 | 851 / 6725 | 202 | 2603 / 8716 |
+
+Transactions aborted by a conflict: 0 in both modes.
+
+What they say:
+
+* A message costs three commits, PUT, TAKE and ACK, each a WAL write (and
+  an fsync with `fsync`): with one consumer, TAKE + ACK runs at about half
+  the rate of PUT, as two round trips and two commits against one.
+* 64 consumers took 2.3 times the messages of one with `write`. Inference,
+  not measured apart: the client process, one thread for 64 fibers and two
+  requests per message, is a large part of that limit; in a run of 64
+  fibers calling `queue.handle()` in the broker's own process (no network),
+  TAKE + ACK reached about 10000 messages per second.
+* No transaction conflicted, with 64 consumers of one queue either: a TAKE
+  does not yield between its read and the prepare of its commit, so it
+  prepares its claim before any other TAKE reads, and the next one, at
+  `read-committed`, skips it. Conflicts need a yield inside the
+  transaction; the test injects one to check what happens then.
+* With `fsync` the rates are those of one fsync per commit or little
+  better: as in stage 1, clients over a network did not make the WAL group
+  many commits here, and this disk was slow and noisy.
