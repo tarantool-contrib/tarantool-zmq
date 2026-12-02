@@ -843,11 +843,13 @@ local function message_of(err)
 end
 
 ---Make a scratch context with the options of `d` (anonymous: the context
----of the role is not touched), then each socket of `d` with its options in
----it, all open at once, to find what only libzmq refuses (a context option
----out of range, an option the type does not take).
+---of the role is not touched), then the sockets of `d` that are open in
+---`mode` (`when` any or that mode) with their options in it, all open at
+---once, to find what only libzmq refuses (a context option out of range,
+---too many sockets, an option the type does not take).
 ---@param d zmq.role.Desired
-local function dry_run(d)
+---@param mode 'rw'|'ro'
+local function dry_run_mode(d, mode)
     local opts = { linger = d.context.linger }
     for k, v in pairs(d.context.options) do
         opts[k] = v
@@ -858,15 +860,23 @@ local function dry_run(d)
     end
     local socks = {}
     local ok, err = pcall(function()
-        for name, spec in pairs(d.sockets) do
-            local sok, s, serr = pcall(ctx.socket, ctx, spec.type, socket_opts(spec))
-            if not sok then
-                cfg_error('sockets.' .. name, '%s', message_of(s))
+        local names = {}
+        for name in pairs(d.sockets) do
+            names[#names + 1] = name
+        end
+        table.sort(names)
+        for _, name in ipairs(names) do
+            local spec = d.sockets[name]
+            if spec.when == 'any' or spec.when == mode then
+                local sok, s, serr = pcall(ctx.socket, ctx, spec.type, socket_opts(spec))
+                if not sok then
+                    cfg_error('sockets.' .. name, '%s', message_of(s))
+                end
+                if s == nil then
+                    cfg_error('sockets.' .. name, '%s', message_of(serr))
+                end
+                socks[#socks + 1] = s
             end
-            if s == nil then
-                cfg_error('sockets.' .. name, '%s', message_of(serr))
-            end
-            socks[#socks + 1] = s
         end
     end)
     for _, s in ipairs(socks) do
@@ -876,6 +886,14 @@ local function dry_run(d)
     if not ok then
         error(err, 0)
     end
+end
+
+---The dry run of `d`: for each mode on a context of its own, since the
+---sockets of `when: rw` and of `when: ro` are never open at once.
+---@param d zmq.role.Desired
+local function dry_run(d)
+    dry_run_mode(d, 'rw')
+    dry_run_mode(d, 'ro')
 end
 
 -- }}}

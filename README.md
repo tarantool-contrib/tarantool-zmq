@@ -530,7 +530,9 @@ modules the config names, resolves the targets of `connect`, and makes each
 socket once with its options in a scratch context that has the context
 options of the config (a context of its own: the role's is not touched), so
 that what only libzmq refuses (`router_mandatory` on a PUB, `max_sockets: 0`)
-fails the config, not the apply.
+fails the config, not the apply. It does so for each mode on a scratch
+context of its own: the sockets of `when: any` and `rw` at once, then those
+of `any` and `ro`, as the role opens them (`max_sockets` counts them so).
 Config variables work inside `roles_cfg`: keep keys out of the file with
 `curve_secretkey: '{{ context.zmq_secret }}'` and a `config.context`
 variable.

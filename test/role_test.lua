@@ -1234,6 +1234,26 @@ g.test_app_handler_checked_before_a_context_change = function(cg)
     end), 'two')
 end
 
+g.test_validate_counts_sockets_per_mode = function(cg)
+    local sockets = {}
+    for _, name in ipairs({ 'w1', 'w2', 'r1', 'r2' }) do
+        sockets[name] = { type = 'pull', bind = 'inproc://role-test-' .. name,
+            when = name:sub(1, 1) == 'w' and 'rw' or 'ro' }
+    end
+    -- Two sockets at a time in either mode: max_sockets = 2 is enough.
+    reload_ok(cg, make_config(cg, { p = { metrics = false,
+        context = { max_sockets = 2 }, sockets = sockets } }))
+    t.assert_equals(cg.cluster.p:exec(function()
+        local status = require('zmq.role').status()
+        return { status.w1.state, status.w2.state, status.r1.state, status.r2.state }
+    end), { 'open', 'open', 'closed', 'closed' })
+    -- Three in rw mode are too many.
+    sockets.w3 = { type = 'pull', bind = 'inproc://role-test-w3', when = 'any' }
+    local errs = reload(cg, make_config(cg, { p = { metrics = false,
+        context = { max_sockets = 2 }, sockets = sockets } }))
+    t.assert_str_contains(errs.p or '', 'Too many open files')
+end
+
 -- What libzmq of the module (4.3.5) does with endpoints bound twice: a
 -- path a listener has can be bound again, by another socket or by the same
 -- one, and the close of the old listener leaves the file of the new one.
