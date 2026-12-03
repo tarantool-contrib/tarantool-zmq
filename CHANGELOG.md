@@ -7,8 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-The first version of the rewrite for Tarantool 3 and tt 3, to be released
-as 1.0.0. It is not compatible with 0.1 of
+## [1.0.0] - 2026-12-04
+
+The first version of the rewrite for Tarantool 3 and tt 3. It is not
+compatible with 0.1 of
 [bigbes/tarantool-zmq](https://github.com/bigbes/tarantool-zmq) (2018):
 README, "Changes from 0.1", tells how to move over.
 
@@ -120,6 +122,8 @@ README, "Changes from 0.1", tells how to move over.
 - Bugs and gaps in the documentation of libzmq 4.3.5 that this module meets
   or works around are tracked under the label
   [`upstream`](https://github.com/tarantool-contrib/tarantool-zmq/issues?q=label%3Aupstream)
-  (#16 to #33, #39, #40); README, "Known issues", lists those an application can see.
+  (#16 to #33, #39, #40); README, "Known issues", lists those an
+  application can see.
 
-[Unreleased]: https://github.com/tarantool-contrib/tarantool-zmq/commits/master
+[Unreleased]: https://github.com/tarantool-contrib/tarantool-zmq/compare/v1.0.0...HEAD
+[1.0.0]: https://github.com/tarantool-contrib/tarantool-zmq/releases/tag/v1.0.0
