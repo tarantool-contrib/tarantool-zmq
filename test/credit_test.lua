@@ -113,6 +113,14 @@ local function new_flow(cg, opts)
 end
 
 ---An inbox on a new DEALER connected to `ep`, its session started.
+---
+---The dealer starts a session at creation and one after each handshake
+---its monitor sees, unless the HELLO of creation is not acknowledged yet:
+---when the acknowledgement is taken first, a second session resets the
+---first. The DEALER connects once the monitor is on, which then sees the
+---handshake, and the inbox is returned once it has: no more sessions of
+---this connection follow, and the reset of creation, if any, is not one
+---of the ends the tests look at.
 ---@param cg table
 ---@param flow zmq.credit.Flow
 ---@param ep string
@@ -120,13 +128,23 @@ end
 ---@param opts? zmq.credit.DealerOpts
 ---@return zmq.credit.Inbox
 local function new_inbox(cg, flow, ep, id, opts)
-    local d = assert(cg.ctx:socket('dealer', { connect = ep, routing_id = id, linger = 0 }))
+    local d = assert(cg.ctx:socket('dealer', { routing_id = id, linger = 0 }))
     local inbox = assert(credit.dealer(d, opts))
     table.insert(cg.closers, function() inbox:close() end)
+    assert(d:connect(ep))
+    local epoch
     wait_for(function()
         local s = find_session(flow, id)
-        return s ~= nil and s.epoch == inbox:status().epoch and inbox:status().acked
+        local status = inbox:status()
+        epoch = status.epoch
+        return status.connected and s ~= nil and s.epoch == epoch and status.acked
     end, 'the session of ' .. id)
+    for i = #cg.ended, 1, -1 do
+        local e = cg.ended[i]
+        if e.peer == id and e.reason == 'reset' and e.epoch ~= epoch then
+            table.remove(cg.ended, i)
+        end
+    end
     return inbox
 end
 
