@@ -290,17 +290,25 @@ local function bench(setup, names, ha)
         HOME = os.getenv('HOME'),
         LUA_PATH = ('%s/.rocks/share/tarantool/?.lua;%s/.rocks/share/tarantool/?/init.lua;;')
             :format(root, root),
-        LUA_CPATH = ('%s/.rocks/lib/tarantool/?.so;;'):format(root),
+        -- lib.dylib on macOS.
+        LUA_CPATH = ('%s/.rocks/lib/tarantool/?.so;%s/.rocks/lib/tarantool/?.dylib;;')
+            :format(root, root),
     }
     local processes = {}
+    -- The stderr of each instance, a file of its own in `dir`: what it
+    -- writes before its log is set up, a module it fails to load say,
+    -- which a failure of the run shows.
+    local stderrs = {}
     local ok, err = pcall(function()
         for _, name in ipairs(names) do
+            local stderr = fio.pathjoin(dir, name .. '.stderr')
+            stderrs[#stderrs + 1] = stderr
             -- stdin is /dev/null: an instance of --config with no script
             -- would read a console from it.
             processes[#processes + 1] = assert(popen.new(
-                { arg[-1], '--name', name, '--config', config },
-                { stdin = popen.opts.DEVNULL, stdout = popen.opts.DEVNULL,
-                    stderr = popen.opts.DEVNULL, env = env }))
+                { '/bin/sh', '-c', 'exec "$1" --name "$2" --config "$3" 2>"$4"', 'sh',
+                    arg[-1], name, config, stderr },
+                { stdin = popen.opts.DEVNULL, stdout = popen.opts.DEVNULL, env = env }))
         end
         -- The principal of the clients, every right, put on the leader
         -- once it is writable.
@@ -396,6 +404,17 @@ local function bench(setup, names, ha)
         p:close()
     end
     if not ok then
+        err = tostring(err)
+        for i, stderr in ipairs(stderrs) do
+            local file = fio.open(stderr, { 'O_RDONLY' })
+            local text = file and file:read() or ''
+            if file then
+                file:close()
+            end
+            if text ~= '' then
+                err = ('%s\n%s, stderr:\n%s'):format(err, names[i], text:sub(-4096))
+            end
+        end
         error(err, 0)
     end
 end
