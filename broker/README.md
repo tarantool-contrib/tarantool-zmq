@@ -399,7 +399,7 @@ tt test                             # luatest over test/
 tt emmylua prepare && tt emmylua check
 tt package pack --format rock,rock-src    # the binary and the source rock, into _build/pack
 rm _build/pack/zmq-broker-*.rockspec && tt package index _build/pack
-../.github/check-broker-install.sh _build/pack ../_build/rocks "$(mktemp -d)"
+../.github/check-broker-install.sh _build/pack ../_build/rocks "${TMPDIR:-/tmp}"
 ```
 
 After a change to `zmq`, pack it again and build `broker/` again: the
@@ -440,7 +440,8 @@ Why so:
   `.all.rock` the modules. `check-broker-install.sh` installs each of
   them by LuaRocks into a new tree, with `zmq` from `_build/rocks` alone,
   and loads the roles and the modules from there; CI runs it after the
-  pack. The directory to install into is to be outside of any tt project.
+  pack. It makes the trees in a new directory of the one it is given,
+  which is to be outside of any tt project.
 * The tests are here, not in `test/` of the root: the root project could
   have `zmq-broker` in its `.rocks/` by a dependency only, whose `zmq` would
   come from a rock server; tt installs the dependencies before it builds

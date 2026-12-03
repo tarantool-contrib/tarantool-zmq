@@ -2,8 +2,8 @@
 # Check that the rocks of zmq-broker install where nothing else is, as a
 # project that depends on them would have them: the .all.rock and the
 # .src.rock in PACK, the directory tt package pack wrote them into in
-# broker/, each by LuaRocks (tt rocks) into a new tree of its own in WORK,
-# with zmq from ROCKS, the directory the zmq of the checkout is packed into
+# broker/, each by LuaRocks (tt rocks) into a new tree of its own, with zmq
+# from ROCKS, the directory the zmq of the checkout is packed into
 # (.github/actions/broker), as the one rock server.
 #  - The install of each rock succeeds; that of the .src.rock builds it as
 #    its build table says, without tt.
@@ -13,7 +13,9 @@
 #    the modules of zmq_broker, every other module the tree has too, each
 #    from its file in the tree: zmq_broker.broker from
 #    share/tarantool/zmq_broker/broker.lua, ...
-# WORK is to be outside of any tt project, and is emptied first.
+# The trees are in a new directory the check makes in WORK, which is to be
+# outside of any tt project; it is removed when the check passes, and kept
+# for a look when it fails. Nothing else of WORK is touched.
 #
 # Usage: .github/check-broker-install.sh PACK ROCKS WORK
 set -euo pipefail
@@ -21,9 +23,8 @@ set -euo pipefail
 check_zmq=$(cd "$(dirname "$0")" && pwd)/check-broker-zmq.sh
 pack=$(cd "$1" && pwd)
 rocks=$(cd "$2" && pwd)
-rm -rf "$3"
 mkdir -p "$3"
-work=$(cd "$3" && pwd -P)
+work=$(mktemp -d "$(cd "$3" && pwd -P)/check-broker-install.XXXXXX")
 
 # The modules the rock has; any other the tree has is loaded too.
 expected="roles.zmq-broker roles.zmq-broker-queue roles.zmq-broker-ha
@@ -108,6 +109,8 @@ for kind in all src; do
 done
 
 if [ $problems -gt 0 ]; then
+	echo "the trees are kept in $work" >&2
 	exit 1
 fi
+rm -rf "$work"
 echo "$pack: the rocks of zmq-broker install and load"
