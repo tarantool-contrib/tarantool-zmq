@@ -816,7 +816,9 @@ gb.test_relative_dir = function()
     local env = os.environ()
     env.LUA_PATH = ('%s/?.lua;%s/?/init.lua;%s/.rocks/share/tarantool/?.lua;' ..
         '%s/.rocks/share/tarantool/?/init.lua;;'):format(root, root, root, root)
-    env.LUA_CPATH = ('%s/.rocks/lib/tarantool/?.so;;'):format(root)
+    -- lib.dylib on macOS.
+    env.LUA_CPATH = ('%s/.rocks/lib/tarantool/?.so;%s/.rocks/lib/tarantool/?.dylib;;')
+        :format(root, root)
     -- popen has no option for stderr into the pipe of stdout: the shell
     -- joins them, for a failure to show what the bench wrote there.
     local ph = assert(popen.new({ '/bin/sh', '-c', 'cd "$1" && exec "$2" "$3" "$4" "$5" 2>&1',
