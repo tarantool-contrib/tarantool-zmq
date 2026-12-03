@@ -405,14 +405,18 @@ local function bench(setup, names, ha)
     end
     if not ok then
         err = tostring(err)
+        -- The last 4 KiB of each stderr.
         for i, stderr in ipairs(stderrs) do
+            local text = ''
             local file = fio.open(stderr, { 'O_RDONLY' })
-            local text = file and file:read() or ''
             if file then
+                local size = file:stat().size
+                file:seek(math.max(0, size - 4096), 'SEEK_SET')
+                text = file:read(4096) or ''
                 file:close()
             end
             if text ~= '' then
-                err = ('%s\n%s, stderr:\n%s'):format(err, names[i], text:sub(-4096))
+                err = ('%s\n%s, stderr:\n%s'):format(err, names[i], text)
             end
         end
         error(err, 0)
