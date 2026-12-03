@@ -1,6 +1,6 @@
 # HA: a replicaset with leader election and synchronous replication
 
-Stage 3 of the broker example (#8, #12): the streams of [stage 1](README.md)
+Stage 3 of the broker (#8, #12): the streams of [stage 1](README.md)
 and the queues of [stage 2](README-queues.md) on a Tarantool 3 replicaset of
 three instances. One of them, the leader elected by Raft, takes every
 request; each transaction is committed only once a quorum of the replicaset
@@ -11,69 +11,38 @@ principals are replicated with the rest.
 
 | File | |
 |---|---|
-| `ha.lua` | the role `ha`: the checks of the leader around every request that the broker serves (fencing, `broker.fence`), the codes of a failed commit, the schema on a new leader |
-| `config-ha.yaml` | three instances, election, quorum 2, the roles `broker`, `queue`, `ha` and `zmq.role` |
-| `ha_bench.lua` | the bench: the cost of the quorum |
-| `../../test/broker_ha_test.lua` | the tests: a cluster of three luatest instances per test |
+| `zmq_broker/ha.lua` | `zmq_broker.ha`, the role `roles.zmq-broker-ha` (`roles/zmq-broker-ha.lua`): the checks of the leader around every request that the broker serves (fencing, `broker.fence`), the codes of a failed commit, the schema on a new leader |
+| `test/broker_ha_test.lua` | the tests: a cluster of three luatest instances per test |
+| `../examples/broker/config-ha.yaml` | three instances, election, quorum 2, the roles `roles.zmq-broker`, `roles.zmq-broker-queue`, `roles.zmq-broker-ha` and `zmq.role` |
+| `../examples/broker/ha_bench.lua` | the bench: the cost of the quorum |
 
 `broker.lua`, `queue.lua` and `authz.lua` change in a few places only:
-their spaces are `is_sync` when the role `ha` is in the config, a failed
-commit gets the codes below, the fibers that serve the broker's sockets ask
-`ha` before they handle a request and before they send its reply, and the
-background fibers (retention, expiry) run on the writable instance only.
-`client.lua` takes several endpoints and sends a request again after
-`NOT_LEADER`.
+their spaces are `is_sync` when the role `roles.zmq-broker-ha` is in the
+config, a failed commit gets the codes below, the fibers that serve the
+broker's sockets ask `zmq_broker.ha` before they handle a request and
+before they send its reply, and the background fibers (retention, expiry)
+run on the writable instance only. `client.lua` takes several endpoints and
+sends a request again after `NOT_LEADER`.
 
 ## Running it
 
-From the root of the checkout, `tt package build`, then from
-`examples/broker`, one per terminal, with the broker's CURVE secret key in
-the environment of each (README.md, Running it, makes the keys):
-
-```sh
-export BROKER_SECRET_KEY=...
-tt run --name broker-a --config config-ha.yaml
-tt run --name broker-b --config config-ha.yaml
-tt run --name broker-c --config config-ha.yaml
-```
-
-The data of each goes to `var/lib/<name>/`. Once two of them are up, they
-elect a leader, which makes the schema and opens its endpoint (one of
-`tcp://127.0.0.1:5591` to `5593`). Principals are put on the leader with
-`authz.put()`, as in README.md. A client connects to all three:
-
-```lua
--- tt run, in examples/broker
-local client = require('client')
-local c = assert(client.new({
-    connect = { 'tcp://127.0.0.1:5591', 'tcp://127.0.0.1:5592', 'tcp://127.0.0.1:5593' },
-    options = { immediate = true },
-    timeout = 1, retries = 30,   -- enough attempts to outlast an election
-    server_key = broker_public, public_key = my_public, secret_key = my_secret,
-}))
-print(c:publish('orders', 0, 'producer-1', 1, 'hello'))  -- 0 false
-```
-
-Stop the leader (Ctrl-D in its terminal): the two others elect one of
-them within a few seconds (`replication.election_timeout`), and the same
-client goes on with it. An application in another replicaset of the same
-cluster can let zmq.role find the endpoints: a `dealer` socket with
-`connect: {replicaset: r, socket: broker}` and `options: {immediate: true}`
-connects to the `broker` socket of every instance of `r`.
+[examples/broker](../examples/broker/README.md#running-it-on-a-replicaset)
+runs the three instances of its `config-ha.yaml` and a client against
+them.
 
 ## What the config requires
 
-The role `ha` refuses to start without these (each is in `config-ha.yaml`).
-It checks them at every apply, and again before it grants serving and on
-every request. An apply whose config is refused closes the fence until an
-apply that is accepted: nothing started under an earlier config (a setup
-that runs again, the `box.status` watcher) can open it. A change at
-runtime that breaks one closes the fence at the next request or status
-event; put right, the next status event opens it again. The test refuses
-a reapply with a short `txn_synchro_timeout` while a failed setup waits to
-run again, and checks that neither a status event nor that run opens the
-fence, that a corrected apply does, and that the same change at runtime
-closes it again:
+The role `roles.zmq-broker-ha` refuses to start without these (each is in
+`config-ha.yaml`). It checks them at every apply, and again before it
+grants serving and on every request. An apply whose config is refused
+closes the fence until an apply that is accepted: nothing started under an
+earlier config (a setup that runs again, the `box.status` watcher) can open
+it. A change at runtime that breaks one closes the fence at the next
+request or status event; put right, the next status event opens it again.
+The test refuses a reapply with a short `txn_synchro_timeout` while a
+failed setup waits to run again, and checks that neither a status event nor
+that run opens the fence, that a corrected apply does, and that the same
+change at runtime closes it again:
 
 * `database.use_mvcc_engine: true`: FETCH and the delivery of a TAKE read
   at `read-confirmed`.
@@ -182,27 +151,27 @@ old leader or the new one.
 is `box.info.ro == false and box.info.synchro.queue.owner == box.info.id`:
 writable, and the owner of the synchronous queue, which a new leader takes
 with its PROMOTE. The fibers of the broker that serve its sockets have
-`ha` make it when a request comes (`broker.fence.admit`: a request to an
-instance that is not the serving leader gets `NOT_LEADER` and is not
-handled) and again after the operation (`broker.fence.release`), right
-before they send the reply, which they do at once with a send that does
-not wait: nothing yields between that check and the send. That bounds what the instance decides, not what the peer gets: the
-send, the network and the client come after the check, so a reply that
-passed it can reach the client after the leadership changed (below), or
-never. A failed check replies `NOT_LEADER` in place of the reply,
-delivery (FETCH, TAKE) and acknowledgement (PUBLISH, PUT, COMMIT, ACK...)
-alike. The check is one for the request, the reply and a push
-(`ineligible()` of `ha.lua`). A lost leadership, or (for what may write)
-fewer instances registered than the quorum, refuses only that operation,
-and the next one is checked again; the instance stops serving only when
-a runtime prerequisite is lost (below), or by the hook `ha.on_change` of
-zmq.role on `rw -> ro`: a local flag, set again only when the instance
-is the leader again (the hook on `ro -> rw`, or a `box.status`
-event in which it is) and its schema is ready (below). The test holds a
-FETCH, a COMMIT and a PUBLISH on the leader after their work, makes another
-instance the leader, checks that the old one is read-only with its listener
-still open (the tests listen on every instance, `when: any`, below), and
-releases them: each gets `NOT_LEADER`, over CURVE.
+`zmq_broker.ha` make it when a request comes (`broker.fence.admit`: a
+request to an instance that is not the serving leader gets `NOT_LEADER` and
+is not handled) and again after the operation (`broker.fence.release`),
+right before they send the reply, which they do at once with a send that
+does not wait: nothing yields between that check and the send. That bounds
+what the instance decides, not what the peer gets: the send, the network
+and the client come after the check, so a reply that passed it can reach
+the client after the leadership changed (below), or never. A failed check
+replies `NOT_LEADER` in place of the reply, delivery (FETCH, TAKE) and
+acknowledgement (PUBLISH, PUT, COMMIT, ACK...) alike. The check is one for
+the request, the reply and a push (`ineligible()` of `ha.lua`). A lost
+leadership, or (for what may write) fewer instances registered than the
+quorum, refuses only that operation, and the next one is checked again; the
+instance stops serving only when a runtime prerequisite is lost (below), or
+by the hook `zmq_broker.ha.on_change` of zmq.role on `rw -> ro`: a local
+flag, set again only when the instance is the leader again (the hook on `ro
+-> rw`, or a `box.status` event in which it is) and its schema is ready
+(below). The test holds a FETCH, a COMMIT and a PUBLISH on the leader after
+their work, makes another instance the leader, checks that the old one is
+read-only with its listener still open (the tests listen on every instance,
+`when: any`, below), and releases them: each gets `NOT_LEADER`, over CURVE.
 
 What the check cannot know: it is the instance's own view, not a lease. A
 leader cut off from the others learns of a new leader when its PROMOTE
@@ -220,12 +189,12 @@ instance changed. As the broker serves its sockets itself (stage 4), the
 role then closes the listener at once: the requests in progress on it are
 still fenced (their replies would be `NOT_LEADER`), but those replies are
 dropped with the socket, and their clients time out with `unknown = true`.
-The tests listen on every instance (`when: any`) to read those replies;
-an instance that is not the leader then refuses every request with
+The tests listen on every instance (`when: any`) to read those replies; an
+instance that is not the leader then refuses every request with
 `NOT_LEADER`, and a client sends it again to another. On `ro -> rw` the
-hook makes the schema first (the apply of the roles `broker` and `queue`:
-on an empty replicaset no instance is writable at the first apply), then
-the listener opens.
+hook makes the schema first (the apply of the roles `roles.zmq-broker` and
+`roles.zmq-broker-queue`: on an empty replicaset no instance is writable at
+the first apply), then the listener opens.
 
 **A leader serves once its schema is ready.** "Schema ready" is kept apart
 from "leader": the setup of the hook is verified (the six spaces, their
@@ -242,25 +211,25 @@ synchronous), calls the callback of the watcher with no new `ro -> rw`,
 checks that the leader does not serve, then lets the setup succeed and
 checks that it does.
 
-**Activation: the role `ha` added to a broker that serves.** A live
-activation (a config reload that adds the role `ha` to the instances of a
-broker that already serves, its spaces asynchronous) is supported, with a
-cutover. The first thing the role does, before anything that yields or
-changes the schema, is close its fence: from then on every request gets
-`NOT_LEADER` without `unknown` (nothing written; the leader's message says
-its HA setup is not done), and it stays so if the setup fails. The
-requests already in flight end first: the setup waits for them, 10 s at
-most (or fails and runs again), before it makes the spaces synchronous.
-The fence is read when a reply is sent, not when its request came, so a
-request in flight is fenced too: it may have committed on an asynchronous
-space, and gets `NOT_LEADER` with `unknown = true`; a retry after the
-cutover gets its original outcome. Once the setup is done and verified,
-the leader serves again, every write synchronous. Any reload of the role
-passes through the same cutover. The tests hold the setup of an
-activation and check that a write to the endpoint that is open already
-gets `NOT_LEADER`, then that it succeeds, synchronous, once the setup is
-done; and hold a PUBLISH before its commit while the activation starts:
-the activation waits for it, the PUBLISH gets `NOT_LEADER` with
+**Activation: the role `roles.zmq-broker-ha` added to a broker that
+serves.** A live activation (a config reload that adds the role
+`roles.zmq-broker-ha` to the instances of a broker that already serves, its
+spaces asynchronous) is supported, with a cutover. The first thing the role
+does, before anything that yields or changes the schema, is close its
+fence: from then on every request gets `NOT_LEADER` without `unknown`
+(nothing written; the leader's message says its HA setup is not done), and
+it stays so if the setup fails. The requests already in flight end first:
+the setup waits for them, 10 s at most (or fails and runs again), before it
+makes the spaces synchronous. The fence is read when a reply is sent, not
+when its request came, so a request in flight is fenced too: it may have
+committed on an asynchronous space, and gets `NOT_LEADER` with `unknown =
+true`; a retry after the cutover gets its original outcome. Once the setup
+is done and verified, the leader serves again, every write synchronous. Any
+reload of the role passes through the same cutover. The tests hold the
+setup of an activation and check that a write to the endpoint that is open
+already gets `NOT_LEADER`, then that it succeeds, synchronous, once the
+setup is done; and hold a PUBLISH before its commit while the activation
+starts: the activation waits for it, the PUBLISH gets `NOT_LEADER` with
 `unknown`, and its retry gets its offset with `duplicate = true`.
 
 **A new replicaset serves once its quorum has joined.** The first
@@ -332,64 +301,6 @@ crashes during an election.
 
 ## Bench
 
-```sh
-tt run examples/broker/ha_bench.lua [DIR [SECONDS]]    # from the root of the checkout
-```
-
-It makes a directory of its own (a new one with a unique name under `DIR`,
-an existing directory, or a temporary one of `$TMPDIR`) and removes that
-one alone at the end. It runs the publishes of stage 1's bench for
-`SECONDS` each (2 by default), from one client process over TCP with
-100-byte payloads, against two setups, each instance a process of its own
-on this machine, `wal.mode: write`:
-
-* `single`: one instance, the spaces asynchronous, no replica (stage 1);
-* `quorum`: three instances of `config-ha.yaml`'s kind, election
-  `candidate`, the spaces synchronous, quorum 2; the client connects to all
-  three with `immediate = true`.
-
-The client speaks CURVE as a principal of every right, which the bench
-puts on the leader over iproto. The numbers below were measured at stage
-3, before CURVE and the checks of the principal (stage 4) were added; they
-are not measured again here.
-
-A failed request fails the bench, and every wait has a bound. Rates are
-messages per second, latencies per call (per batch for the batches; end to
-end, from before the PUBLISH to the FETCH that returned the message). One
-run, Tarantool 3.9.0, the machine of stage 1's numbers: a VM of 5 vCPUs
-(AMD EPYC 7R43) shared with other jobs, its disk 96% full. The three
-instances and the client run on that one machine and talk over loopback:
-no network latency, and the replicas compete with the leader and the
-client for the CPUs. Expect noise.
-
-| Scenario | single: msg/s | p50 / p99 µs | quorum: msg/s | p50 / p99 µs | quorum / single |
-|---|---|---|---|---|---|
-| publish, 1 publisher | 3565 | 251 / 669 | 1382 | 674 / 1459 | 0.39 |
-| publish, 64 publishers, 1 partition | 7855 | 7072 / 24524 | 1789 | 34525 / 50163 | 0.23 |
-| publish, 64 publishers, 64 partitions | 18350 | 2757 / 11994 | 8302 | 6189 / 25227 | 0.45 |
-| publish, batches of 100, 1 publisher | 65409 | 1409 / 3188 | 36287 | 2575 / 5774 | 0.55 |
-| end to end, 1 producer, 1 consumer | 3077 | 389 / 1430 | 903 | 1218 / 3526 | 0.29 |
-
-What they say (measured: rates and latencies; what a commit waits for is
-inferred from them and from how Tarantool commits a synchronous
-transaction, not measured apart):
-
-* The quorum adds about 420 µs to a lone publish (p50 251 to 674 µs). By
-  inference, that is the round trip of a synchronous commit: the leader's
-  WAL write, the relay to a replica, the replica's WAL write, its ack, and
-  the CONFIRM the leader writes to its WAL in turn, on three processes
-  sharing five vCPUs.
-* One partition suffers most (0.23 of the rate): its latch is held from
-  the choice of the offset until the commit returns, now through the whole
-  round trip, so its publishes commit one at a time: 1789 msg/s is one
-  commit per 560 µs, about the latency of a lone publish.
-* Concurrent commits to different partitions keep more of the rate (0.45):
-  by inference their transactions share WAL writes and acks, as the stage 1
-  bench saw for WAL writes alone.
-* Batching does not depend on timing: one round trip for 100 messages keeps
-  0.55 of the rate, 36 times the rate of single publishes to one partition.
-* End to end adds the visibility point: FETCH returns a message only once
-  it is confirmed, so the consumer sees it after the whole round trip, not
-  after the leader's WAL write alone.
-* On machines apart, every round trip also pays the network latency
-  between the leader and the fastest replica, which loopback hides here.
+[examples/broker](../examples/broker/README.md#ha-ha_benchlua): the cost of
+the quorum, the publishes of stage 1 against one instance and against a
+replicaset of three.

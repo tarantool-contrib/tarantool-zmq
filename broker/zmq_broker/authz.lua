@@ -1,10 +1,9 @@
--- Principals and their rights, for the broker of examples/broker (stage 4):
--- the space of the principals, the ZAP handler that admits their CURVE
--- keys, and the checks of a request's principal and rights. broker.lua
--- calls it on every request; README.md, Authentication and authorisation,
--- states the model.
+-- Principals and their rights, for the broker (stage 4): the space of the
+-- principals, the ZAP handler that admits their CURVE keys, and the
+-- checks of a request's principal and rights. broker.lua calls it on every
+-- request; README.md, Authentication and authorisation, states the model.
 --
---   local authz = require('authz')
+--   local authz = require('zmq_broker.authz')
 --   authz.put('alice', '<Z85 public key>', {
 --       produce = { 'orders' }, consume = true, groups = { 'billing' },
 --       queues = { produce = { 'jobs' }, consume = { 'jobs' } },
@@ -103,11 +102,12 @@ local function get_confirmed(index, key)
 end
 
 ---Create the space of the principals, on a writable instance:
----synchronous under the role `ha` (README-ha.md), as the broker's.
+---synchronous under the role roles.zmq-broker-ha (README-ha.md), as the
+---broker's.
 function M.create_schema()
     local s = box.schema.space.create('broker_principals', {
         if_not_exists = true,
-        is_sync = require('ha').enabled(),
+        is_sync = require('zmq_broker.ha').enabled(),
         format = {
             { name = 'name', type = 'string' },
             { name = 'public_key', type = 'string' },

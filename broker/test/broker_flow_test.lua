@@ -1,7 +1,7 @@
--- Flow control of the broker of examples/broker (stage 5) on one instance
--- of luatest's: the roles broker, queue and zmq.role, with the flow socket
--- of push delivery; the clients of client.lua and the consumers of
--- consumer.lua in the test process, over CURVE as a principal of every
+-- Flow control of the broker (stage 5) on one instance of luatest's: the
+-- roles roles.zmq-broker, roles.zmq-broker-queue and zmq.role, with the
+-- flow socket of push delivery; the clients of client.lua and the
+-- consumers of consumer.lua in the test process, over CURVE as a principal of every
 -- right (ADMIN) or of the rights a test gives. Each test has topics,
 -- groups, queues and principals of its own, so the tests run in any order
 -- and any number of times on one instance.
@@ -13,12 +13,12 @@ local fiber = require('fiber')
 local fio = require('fio')
 local zmq = require('zmq')
 
+-- broker/ of the checkout, whose .rocks/ the tests run with, and the
+-- benches of examples/broker.
 local root = fio.dirname(fio.dirname(fio.abspath(debug.getinfo(1, 'S').source:sub(2))))
-local example = fio.pathjoin(root, 'examples', 'broker')
----@diagnostic disable-next-line: inject-field
-package.path = example .. '/?.lua;' .. package.path
-local client = require('client')
-local consumer = require('consumer')
+local example = fio.pathjoin(fio.dirname(root), 'examples', 'broker')
+local client = require('zmq_broker.client')
+local consumer = require('zmq_broker.consumer')
 
 local g = t.group('broker_flow')
 
@@ -59,7 +59,7 @@ local function keypair()
     return { public --[[@as string]], secret --[[@as string]] }
 end
 
--- The config of the role broker, which after_each applies again: a short
+-- The config of the role roles.zmq-broker, which after_each applies again: a short
 -- lease, so that a consumer gone is seen soon.
 local FLOW_CFG = { socket = 'flow', lease = 1, poll = 0.05 }
 local BROKER_CFG = { retention = { interval = 0.05 }, workers = 32, flow = FLOW_CFG }
@@ -117,7 +117,7 @@ end
 local function new_principal(cg, rights)
     local name, keys = unique('principal'), keypair()
     cg.server:exec(function(n, k, r)
-        require('authz').put(n, k, r)
+        require('zmq_broker.authz').put(n, k, r)
     end, { name, keys[1], rights })
     return name, keys
 end
@@ -150,7 +150,7 @@ end
 ---@param cg table
 ---@return table[]
 local function subscriptions(cg)
-    return cg.server:exec(function() return require('flow').stats().subscriptions end)
+    return cg.server:exec(function() return require('zmq_broker.flow').stats().subscriptions end)
 end
 
 ---@param cg table
@@ -181,21 +181,20 @@ g.before_all(function(cg)
     }
     local config = cbuilder:new()
         :set_global_option('database.use_mvcc_engine', true)
-        :set_global_option('roles', { 'broker', 'queue', 'zmq.role' })
+        :set_global_option('roles', { 'roles.zmq-broker', 'roles.zmq-broker-queue', 'zmq.role' })
         :set_global_option('roles_cfg', {
-            broker = BROKER_CFG, queue = QUEUE_CFG, ['zmq.role'] = cg.role_cfg,
+            ['roles.zmq-broker'] = BROKER_CFG, ['roles.zmq-broker-queue'] = QUEUE_CFG,
+            ['zmq.role'] = cg.role_cfg,
         })
         :use_group('g')
         :use_replicaset('r')
         :add_instance('broker', {})
         :config()
-    local lua_path = example .. '/?.lua;' .. (os.getenv('LUA_PATH') or ';')
-    cg.cluster = cluster:new(config, { env = { LUA_PATH = lua_path } },
-        { auto_cleanup = false })
+    cg.cluster = cluster:new(config, {}, { auto_cleanup = false })
     cg.cluster:start()
     cg.server = cg.cluster.broker
     cg.server:exec(function(name, k)
-        require('authz').put(name, k, { produce = true, consume = true, groups = true,
+        require('zmq_broker.authz').put(name, k, { produce = true, consume = true, groups = true,
             queues = { produce = true, consume = true } })
     end, { ADMIN, cg.admin_keys[1] })
 end)
@@ -219,7 +218,7 @@ g.after_each(function(cg)
     end
     cg.ctx:term(0)
     cg.server:exec(function(bcfg, qcfg)
-        local broker, queue = require('broker'), require('queue')
+        local broker, queue = require('zmq_broker.broker'), require('zmq_broker.queue')
         broker.test_hooks.before_commit = nil
         queue.test_hooks.before_commit = nil
         local sock = require('zmq.role').socket('flow')
@@ -338,7 +337,7 @@ g.test_slow_and_fast_stream = function(cg)
     t.assert_covers(receive(fast, 1, 5)[1], { offset = N, payload = 'late' })
 end
 
--- Under the fence of the role ha, an instance that is not the serving
+-- Under the fence of the role roles.zmq-broker-ha, an instance that is not the serving
 -- leader pushes nothing: a stream and a queue subscription stop when it
 -- is demoted, and go on when it serves again. The fence here is a stub
 -- of the one of ha.lua, which serves while `_G.flow_serves` is not false.
@@ -351,7 +350,7 @@ g.test_demoted_stops_pushing = function(cg)
     assert(q:consume(queue))
     cg.server:exec(function()
         rawset(_G --[[@as table]], 'flow_serves', true)
-        require('broker').fence = {
+        require('zmq_broker.broker').fence = {
             admit = function() return nil end,
             release = function(_, reply) return reply end,
             serves = function() return rawget(_G --[[@as table]], 'flow_serves') end,
@@ -386,7 +385,7 @@ end
 g.test_producer_backs_off = function(cg)
     local K = 3
     cg.server:exec(function(cfg)
-        local broker = require('broker')
+        local broker = require('zmq_broker.broker')
         broker.apply(cfg)
         broker.test_hooks.before_commit = function() package.loaded.fiber.sleep(0.1) end
     end, { broker_cfg({ producer_inflight = K }) })
@@ -412,7 +411,7 @@ g.test_producer_backs_off = function(cg)
     t.assert_equals(#c:fetch(topic, 0, 0, 100), K, 'the refused one wrote nothing')
 
     -- With backoff: twice the bound at once, all of them succeed, once.
-    local before = cg.server:exec(function() return require('flow').stats().retry_later end)
+    local before = cg.server:exec(function() return require('zmq_broker.flow').stats().retry_later end)
     local b = new_client(cg, { retry_later_timeout = 20, timeout = 5 })
     local M = 2 * K + 1
     local offsets, failures = {}, {}
@@ -431,7 +430,7 @@ g.test_producer_backs_off = function(cg)
     end
     t.helpers.retrying({ timeout = 30 }, function() t.assert_equals(left, 0) end)
     t.assert_equals(failures, {})
-    local after = cg.server:exec(function() return require('flow').stats().retry_later end)
+    local after = cg.server:exec(function() return require('zmq_broker.flow').stats().retry_later end)
     t.assert_gt(after, before, 'some were refused and backed off')
     local messages = assert(c:fetch(topic, 0, 0, 100))
     t.assert_equals(#messages, K + M)
@@ -443,14 +442,14 @@ g.test_producer_backs_off = function(cg)
     for s, offset in pairs(offsets) do
         t.assert_equals(assert(messages[offset + 1])[2], 'm' .. s)
     end
-    t.assert_equals(cg.server:exec(function() return require('flow').stats().unconfirmed end), 0)
+    t.assert_equals(cg.server:exec(function() return require('zmq_broker.flow').stats().unconfirmed end), 0)
 end
 
 -- The total bound counts the publishes of every producer, the PUTs of the
 -- queues too: past it, RETRY_LATER for any producer.
 g.test_total_bound = function(cg)
     cg.server:exec(function(cfg)
-        local broker, queue = require('broker'), require('queue')
+        local broker, queue = require('zmq_broker.broker'), require('zmq_broker.queue')
         broker.apply(cfg)
         local function slow() package.loaded.fiber.sleep(0.1) end
         broker.test_hooks.before_commit = slow
@@ -504,7 +503,7 @@ g.test_consumer_gone = function(cg)
     local q, p = unique('q'), unique('p')
     cg.server:exec(function(name, cfg)
         cfg.queues = { [name] = { visibility_timeout = 1 } }
-        require('queue').apply(cfg)
+        require('zmq_broker.queue').apply(cfg)
     end, { q, QUEUE_CFG })
     local producer = new_client(cg)
     for i = 1, 10 do
@@ -579,7 +578,7 @@ g.test_right_revoked = function(cg)
     local sub = assert(cons:subscribe(group, topic, 0)).sub
     t.assert_equals(#receive(cons, 3, 5), 3)
     cg.server:exec(function(n, k)
-        require('authz').put(n, k, { groups = true })
+        require('zmq_broker.authz').put(n, k, { groups = true })
     end, { name, keys[1] })
     assert(c:publish_batch(topic, 0, unique('p'), 0, { 'd', 'e' }))
     local m, err = cons:recv(5)
@@ -589,14 +588,14 @@ g.test_right_revoked = function(cg)
     -- The same for a queue: its right goes, so do the pushes.
     local q = unique('q')
     cg.server:exec(function(n, k, qn)
-        require('authz').put(n, k, { queues = { consume = { qn } } })
+        require('zmq_broker.authz').put(n, k, { queues = { consume = { qn } } })
     end, { name, keys[1], q })
     assert(c:request('PUT', q, unique('p'), 1, 'x'))
     local qcons = new_consumer(cg, { keys = keys, window = 10 })
     local qsub = assert(qcons:consume(q)).sub
     t.assert_equals(#receive(qcons, 1, 5), 1)
     cg.server:exec(function(n, k)
-        require('authz').put(n, k, {})
+        require('zmq_broker.authz').put(n, k, {})
     end, { name, keys[1] })
     assert(c:request('PUT', q, unique('p'), 2, 'y'))
     m, err = qcons:recv(5)
@@ -621,7 +620,7 @@ g.test_revoked_while_handoff_waits = function(cg)
     assert(c:publish(topic, 0, unique('p'), 1, 'secret'))
     t.helpers.retrying({ timeout = 5 }, function() t.assert_ge(failed_handoffs(cg), 1) end)
     cg.server:exec(function(n, k)
-        require('authz').put(n, k, { groups = true })
+        require('zmq_broker.authz').put(n, k, { groups = true })
         rawset(_G --[[@as table]], 'flow_fail', false)
     end, { name, keys[1] })
     local m, err = cons:recv(5)
@@ -690,7 +689,7 @@ local function hold_takes(cg)
     cg.server:exec(function()
         rawset(_G --[[@as table]], 'flow_hold', true)
         rawset(_G --[[@as table]], 'flow_held', 0)
-        require('queue').test_hooks.before_commit = function(op, reply)
+        require('zmq_broker.queue').test_hooks.before_commit = function(op, reply)
             if op == 'TAKE' and reply.msg_id ~= nil and rawget(_G --[[@as table]], 'flow_hold') then
                 rawset(_G --[[@as table]], 'flow_held', rawget(_G --[[@as table]], 'flow_held') + 1)
                 while rawget(_G --[[@as table]], 'flow_hold') do
@@ -764,7 +763,7 @@ g.test_session_replaced_during_take = function(cg)
     t.assert_not_equals(new_epoch, epoch)
     release_takes(cg)
     t.assert_equals(again:recv(0.5), nil, 'the new session got the stale push')
-    local sessions = cg.server:exec(function() return require('flow').stats().sessions end)
+    local sessions = cg.server:exec(function() return require('zmq_broker.flow').stats().sessions end)
     local found
     for _, s in ipairs(sessions) do
         if s.epoch == new_epoch then
@@ -784,9 +783,9 @@ g.test_expired_claim_not_pushed = function(cg)
     local q = unique('q')
     cg.server:exec(function(name, cfg)
         cfg.queues = { [name] = { visibility_timeout = 0.2 } }
-        require('queue').apply(cfg)
+        require('zmq_broker.queue').apply(cfg)
         rawset(_G --[[@as table]], 'flow_slow_take', 1)
-        require('queue').test_hooks.before_commit = function(op, reply)
+        require('zmq_broker.queue').test_hooks.before_commit = function(op, reply)
             if op == 'TAKE' and reply.msg_id ~= nil and
                 rawget(_G --[[@as table]], 'flow_slow_take') > 0 then
                 rawset(_G --[[@as table]], 'flow_slow_take', 0)
@@ -1077,7 +1076,7 @@ end
 -- The limits of the config are positive and finite.
 g.test_config = function(cg)
     local errs = cg.server:exec(function()
-        local broker = require('broker')
+        local broker = require('zmq_broker.broker')
         local out = {}
         for _, f in ipairs({
             { producer_inflight = 0 }, { total_inflight = math.huge }, { lease = 0 / 0 },
@@ -1139,8 +1138,8 @@ gb.test_relative_dir = function()
     local exe = assert(tarantool(), 'no tarantool to run')
     local env = {
         PATH = os.getenv('PATH') or '/usr/bin:/bin',
-        LUA_PATH = ('%s/?.lua;%s/?/init.lua;%s/.rocks/share/tarantool/?.lua;' ..
-            '%s/.rocks/share/tarantool/?/init.lua;;'):format(root, root, root, root),
+        LUA_PATH = ('%s/.rocks/share/tarantool/?.lua;%s/.rocks/share/tarantool/?/init.lua;;')
+            :format(root, root),
         LUA_CPATH = ('%s/.rocks/lib/tarantool/?.so;;'):format(root),
     }
     local ph = assert(popen.new({ '/bin/sh', '-c', 'cd "$1" && exec "$2" "$3" "$4" "$5"',

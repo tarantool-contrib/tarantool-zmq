@@ -13,6 +13,12 @@ trace of the caller.
 This is a rewrite of [bigbes/tarantool-zmq](https://github.com/bigbes/tarantool-zmq)
 (2018) for Tarantool 3 and tt 3.
 
+[`broker/`](broker/README.md) is another rock of this repository,
+`zmq-broker`: a message broker on this module (streams, queues, push
+delivery, HA), a project of its own that depends on the rock `zmq`; its
+tests run there ([broker/README.md, Tests](broker/README.md#tests)).
+[examples/broker](examples/broker/README.md) runs it.
+
 ## Requirements
 
 * Tarantool 3.8 or newer (3.x)

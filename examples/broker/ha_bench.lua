@@ -1,10 +1,10 @@
 -- The bench of stage 3: the cost of the quorum. The same publishes against
 -- one instance of stage 1 (asynchronous spaces, no replica) and against a
 -- replicaset of three of config-ha.yaml's kind (synchronous spaces, a
--- quorum of 2, election). From the root of the checkout, after
--- `tt package build`:
+-- quorum of 2, election). From broker/ of the checkout, after
+-- `tt package build` there (README.md):
 --
---   tt run examples/broker/ha_bench.lua [DIR [SECONDS]]
+--   tt run ../examples/broker/ha_bench.lua [DIR [SECONDS]]
 --
 -- It makes a directory of its own, a new one with a unique name under DIR
 -- (an existing directory, relative or not), or a temporary directory of
@@ -22,13 +22,13 @@ local net_box = require('net.box')
 local popen = require('popen')
 local yaml = require('yaml')
 
-local here = fio.dirname(fio.abspath(arg[0]))
-local root = fio.dirname(fio.dirname(here))
----@diagnostic disable-next-line: inject-field
-package.path = here .. '/?.lua;' .. package.path
+-- The project whose .rocks/ this process loads zmq and zmq_broker from:
+-- broker/ of the checkout, as README.md runs it.
+---@diagnostic disable-next-line: undefined-field, need-check-nil
+local root = package.searchroot()
 
 local zmq = require('zmq')
-local client = require('client')
+local client = require('zmq_broker.client')
 
 local duration = tonumber(arg[2]) or 2
 local PAYLOAD = string.rep('x', 100)
@@ -207,8 +207,8 @@ local function end_to_end(c)
     return received, (last or clock.monotonic()) - started, e2e
 end
 
----The config of a setup: `names` instances, with the role `ha` and its
----box options when `ha`.
+---The config of a setup: `names` instances, with the role
+---roles.zmq-broker-ha and its box options when `ha`.
 ---@param dir string
 ---@param names string[]
 ---@param ha boolean
@@ -224,7 +224,7 @@ local function make_config(dir, names, ha, endpoints, iproto, server_secret)
             iproto = { listen = { { uri = '127.0.0.1:' .. iproto[i] } } },
             roles_cfg = { ['zmq.role'] = {
                 context = { name = 'broker' },
-                on_change = ha and 'ha.on_change' or nil,
+                on_change = ha and 'zmq_broker.ha.on_change' or nil,
                 sockets = { broker = {
                     type = 'router', bind = endpoints[i], when = ha and 'rw' or nil,
                     options = { curve_server = true, curve_secretkey = server_secret },
@@ -245,13 +245,16 @@ local function make_config(dir, names, ha, endpoints, iproto, server_secret)
         log = { to = 'file' },
         -- Its unix socket under a long DIR would pass the limit of a path.
         console = { enabled = false },
-        roles = { 'broker', 'queue', 'zmq.role' },
-        roles_cfg = { broker = { context = 'broker', sockets = { 'broker' }, workers = 256 },
-            queue = {} },
+        roles = { 'roles.zmq-broker', 'roles.zmq-broker-queue', 'zmq.role' },
+        roles_cfg = {
+            ['roles.zmq-broker'] = { context = 'broker', sockets = { 'broker' }, workers = 256 },
+            ['roles.zmq-broker-queue'] = {},
+        },
         groups = { g = { replicasets = { r = { instances = instances } } } },
     }
     if ha then
-        cfg.roles = { 'broker', 'queue', 'ha', 'zmq.role' }
+        cfg.roles = { 'roles.zmq-broker', 'roles.zmq-broker-queue', 'roles.zmq-broker-ha',
+            'zmq.role' }
         cfg.database.txn_synchro_timeout = 31536000
         cfg.compat = { replication_synchro_timeout = 'new' }
         cfg.replication = { failover = 'election', election_mode = 'candidate',
@@ -280,13 +283,13 @@ local function bench(setup, names, ha)
     local client_public, client_secret = zmq.curve_keypair()
     f:write(yaml.encode(make_config(dir, names, ha, endpoints, iproto, server_secret)))
     f:close()
-    -- The modules of the example, and zmq of .rocks/ of the checkout:
-    -- the instances run in their own work_dir.
+    -- zmq and zmq_broker of .rocks/ of `root`: the instances run in their
+    -- own work_dir.
     local env = {
         PATH = os.getenv('PATH') or '/usr/bin:/bin',
         HOME = os.getenv('HOME'),
-        LUA_PATH = ('%s/?.lua;%s/.rocks/share/tarantool/?.lua;%s/.rocks/share/tarantool/?/init.lua;;')
-            :format(here, root, root),
+        LUA_PATH = ('%s/.rocks/share/tarantool/?.lua;%s/.rocks/share/tarantool/?/init.lua;;')
+            :format(root, root),
         LUA_CPATH = ('%s/.rocks/lib/tarantool/?.so;;'):format(root),
     }
     local processes = {}
@@ -309,7 +312,7 @@ local function bench(setup, names, ha)
                     { connect_timeout = 0.5 })
                 local done = pcall(function()
                     assert(conn:eval('return not box.info.ro and box.space.broker_principals ~= nil'))
-                    conn:eval([[require('authz').put('bench', ..., { produce = true,
+                    conn:eval([[require('zmq_broker.authz').put('bench', ..., { produce = true,
                         consume = true, groups = true })]], { client_public })
                 end)
                 conn:close()

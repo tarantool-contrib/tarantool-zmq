@@ -1,4 +1,4 @@
--- A client of the queues of examples/broker (stage 2): the requests of
+-- A client of the queues of the broker (stage 2): the requests of
 -- README-queues.md over a client of client.lua, whose request() sends,
 -- retries and pairs replies. `client` is that client: the streams of
 -- stage 1 are on the same endpoint.
@@ -18,12 +18,12 @@
 -- * NACK: send it again; STALE_TOKEN then means that the delivery is over,
 --   by the first NACK or by the visibility timeout.
 --
---   local queue_client = require('queue_client')
+--   local queue_client = require('zmq_broker.queue_client')
 --   local q = assert(queue_client.new({ connect = 'tcp://127.0.0.1:5590' }))
 --   local msg_id = q:put('jobs', 'producer-1', 1, 'payload')
 --   local m = q:take('jobs')   -- nil, nil: the queue has nothing ready
 --   q:ack(m.token)
-local client = require('client')
+local client = require('zmq_broker.client')
 
 ---@class queue.Message
 ---@field msg_id integer

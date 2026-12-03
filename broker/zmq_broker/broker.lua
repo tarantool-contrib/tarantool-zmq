@@ -1,26 +1,26 @@
--- The broker of examples/broker: a single node, memtx streams (stage 1),
--- CURVE and authorisation by principal (stage 4).
+-- The broker: a single node, memtx streams (stage 1), CURVE and
+-- authorisation by principal (stage 4).
 --
--- It is a Tarantool 3 role (validate, apply, stop: the schema, the
--- retention fiber, the ZAP handler and the fibers that serve) that serves
--- ROUTER sockets which zmq.role opens (config.yaml). Its fibers receive
--- each request with its metadata, whose User-Id is the principal that ZAP
--- gave the connection; `handle(request, meta)` checks the principal and
--- its rights (authz.lua) and returns the reply, which is sent once it
--- returns, so no transaction is ever open across a send or a recv.
--- README.md states the protocol and every guarantee; this file is the
--- implementation of them.
+-- It is the Tarantool 3 role roles.zmq-broker (validate, apply, stop: the
+-- schema, the retention fiber, the ZAP handler and the fibers that serve)
+-- that serves ROUTER sockets which zmq.role opens
+-- (examples/broker/config.yaml). Its fibers receive each request with its
+-- metadata, whose User-Id is the principal that ZAP gave the connection;
+-- `handle(request, meta)` checks the principal and its rights (authz.lua)
+-- and returns the reply, which is sent once it returns, so no transaction
+-- is ever open across a send or a recv. README.md states the protocol and
+-- every guarantee; this file is the implementation of them.
 local ffi = require('ffi')
 local fiber = require('fiber')
 local log = require('log')
 local msgpack = require('msgpack')
 local errno = require('errno')
 local zmq = require('zmq')
-local authz = require('authz')
+local authz = require('zmq_broker.authz')
 -- Stage 3 (README-ha.md): the codes of a failed commit, and whether the
--- spaces are synchronous (the role `ha` is in the config).
-local ha = require('ha')
-local flow = require('flow')
+-- spaces are synchronous (the role roles.zmq-broker-ha is in the config).
+local ha = require('zmq_broker.ha')
+local flow = require('zmq_broker.flow')
 
 local MAX_NAME = 255    -- bytes of a topic, a group, a producer id
 local MAX_FETCH = 1000  -- messages of one FETCH
@@ -737,8 +737,8 @@ local function on_message(frames, meta)
     end
     local reply = M.handle(request, meta)
     -- The fence of now, not of the dispatch: one installed while the
-    -- request was handled (the role ha applied live) makes its last check
-    -- too.
+    -- request was handled (the role roles.zmq-broker-ha applied live) makes
+    -- its last check too.
     fence = M.fence
     if reply ~= nil and fence ~= nil then
         reply = fence.release(request, reply)
@@ -771,8 +771,8 @@ end
 
 ---Wait, `timeout` seconds at most, until no request is in flight in the
 ---serving fibers and no section of flow.lua touches the spaces: true if
----none does. The role ha drains so before it makes the spaces
----synchronous, its fence closed (README-ha.md, Activation); flow.lua
+---none does. The role roles.zmq-broker-ha drains so before it makes the
+---spaces synchronous, its fence closed (README-ha.md, Activation); flow.lua
 ---enters no new section while the fence is closed.
 ---@param timeout number
 ---@return boolean
