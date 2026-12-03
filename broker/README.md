@@ -397,7 +397,9 @@ tt package build --locked           # zmq of _build/rocks, and zmq_broker, into 
 ../.github/check-broker-zmq.sh ../_build/rocks .rocks   # that zmq, and no other
 tt test                             # luatest over test/
 tt emmylua prepare && tt emmylua check
-tt package pack --format rock,rock-src    # the binary and the source rock
+tt package pack --format rock,rock-src    # the binary and the source rock, into _build/pack
+rm _build/pack/zmq-broker-*.rockspec && tt package index _build/pack
+../.github/check-broker-install.sh _build/pack ../_build/rocks "$(mktemp -d)"
 ```
 
 After a change to `zmq`, pack it again and build `broker/` again: the
@@ -425,6 +427,16 @@ Why so:
   `TT_REGISTRIES` cannot name `_build/rocks` alone: every build installs
   the dev dependencies again (`checks`, `luatest`), which come from the
   default servers.
+* The rockspec `tt package pack` writes beside the rocks is removed: it is
+  no source to build from. Its `source.url` is this repository, and the
+  files of its build table are in `broker/` of it, which only
+  `source.dir` could name; tt writes no `source.dir`, so LuaRocks looks
+  for them in the root of a checkout, and fails. The rocks are whole: the
+  `.src.rock` holds the files of `broker/` with the rockspec, the
+  `.all.rock` the modules. `check-broker-install.sh` installs each of
+  them by LuaRocks into a new tree, with `zmq` from `_build/rocks` alone,
+  and loads the roles and the modules from there; CI runs it after the
+  pack. The directory to install into is to be outside of any tt project.
 * The tests are here, not in `test/` of the root: the root project could
   have `zmq-broker` in its `.rocks/` by a dependency only, whose `zmq` would
   come from a rock server; tt installs the dependencies before it builds

@@ -94,6 +94,11 @@ runs:
       run: tt emmylua check
 
     # The binary and the source rock, as a check: they are not published.
+    # The rockspec tt writes beside them is removed, and the directory
+    # indexed again without it: its source is the repository, of which
+    # broker/ is a directory, and tt has no source.dir to say so, so
+    # LuaRocks finds none of the files of its build table in a checkout of
+    # it. The rocks hold the files themselves, and the rockspec too.
     - name: Pack zmq-broker
       shell: bash
       working-directory: broker
@@ -101,4 +106,15 @@ runs:
         TT_REGISTRIES: ${{ runner.temp }}/rocks,https://rocks.tarantool.org/,https://luarocks.org/
       run: |
         tt package pack --format rock,rock-src --out "$RUNNER_TEMP/broker-pack"
+        rm "$RUNNER_TEMP"/broker-pack/zmq-broker-*.rockspec
+        tt package index "$RUNNER_TEMP/broker-pack"
         ls -l "$RUNNER_TEMP/broker-pack"
+
+    # The rocks install, by LuaRocks, into a new tree with the zmq of the
+    # checkout from its directory alone, and Tarantool loads the roles and
+    # the modules from there.
+    - name: Install the rocks of zmq-broker
+      shell: bash
+      run: |
+        .github/check-broker-install.sh "$RUNNER_TEMP/broker-pack" \
+          "$RUNNER_TEMP/rocks" "$RUNNER_TEMP/broker-install"
