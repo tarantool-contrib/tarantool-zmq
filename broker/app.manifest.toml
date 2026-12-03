@@ -1,0 +1,34 @@
+manifest_version = "0.1"
+
+[package]
+name = "zmq-broker"
+description = "A message broker on Tarantool and ZeroMQ: streams, queues, push delivery, HA"
+license = "BSD-2-Clause"
+license_files = ["LICENSE"]
+repository = "https://github.com/tarantool-contrib/tarantool-zmq"
+generate_version_lua = true
+
+[platform]
+tarantool = ">=3.8.0,<4.0.0"
+tt = ">=3.0.0"
+
+# The rock zmq of the root of this repository. A checkout builds against
+# that of the checkout, packed into a directory that serves as a rock
+# server (README.md, Tests); the rock, against the one of rocks-repo.
+[dependencies]
+zmq = ">=1.0.0,<2.0.0"
+
+[dev_dependencies]
+luatest = "*"
+emmylua = { version = "0.30.0pre1", registry = "https://raw.githubusercontent.com/tarantool-contrib/rocks-repo/index/" }
+
+# require('zmq_broker.broker'), require('zmq_broker.client'), ...
+[components.lua]
+path = "zmq_broker"
+namespace = "zmq_broker"
+
+# The roles: require('roles.zmq-broker'), roles.zmq-broker-queue,
+# roles.zmq-broker-ha.
+[components.roles]
+path = "roles"
+namespace = "roles"

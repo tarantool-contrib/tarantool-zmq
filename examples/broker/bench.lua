@@ -1,10 +1,10 @@
 -- The bench of the broker, stages 1 and 4: publish and fetch rates,
 -- end-to-end latency, with wal.mode write over NULL (no encryption) and
 -- over CURVE, and with fsync over CURVE; every request is checked against
--- its principal's rights. From the root of the checkout, after
--- `tt package build`:
+-- its principal's rights. From broker/ of the checkout, after
+-- `tt package build` there (README.md):
 --
---   tt run examples/broker/bench.lua [DIR [SECONDS]]
+--   tt run ../examples/broker/bench.lua [DIR [SECONDS]]
 --
 -- It makes a directory of its own, a new one with a unique name under DIR
 -- (an existing directory), or a temporary directory of $TMPDIR without
@@ -18,9 +18,11 @@ local fiber = require('fiber')
 local fio = require('fio')
 local json = require('json')
 
-local here = fio.dirname(fio.abspath(arg[0]))
----@diagnostic disable-next-line: inject-field
-package.path = here .. '/?.lua;' .. package.path
+-- zmq and zmq_broker come from .rocks/ of the current directory, broker/
+-- of the checkout as README.md runs the bench; the search root stays
+-- there when the broker process moves to its own work_dir.
+---@diagnostic disable-next-line: undefined-field, need-check-nil
+package.setsearchroot(fio.cwd())
 
 local zmq = require('zmq')
 
@@ -43,13 +45,13 @@ if arg[1] == 'serve' then
         memtx_memory = 1024 * 1024 * 1024,
         log = fio.pathjoin(dir, 'broker.log'),
     })
-    local broker = require('broker')
+    local broker = require('zmq_broker.broker')
     -- The schema, retention, and the ZAP handler of the broker on its
     -- context; no socket of zmq.role to serve.
     broker.apply({ sockets = {} })
     -- The principal of the clients: every right, checked on every request
     -- as for any other.
-    require('authz').put('bench', client_public, { produce = true, consume = true, groups = true })
+    require('zmq_broker.authz').put('bench', client_public, { produce = true, consume = true, groups = true })
     local sock
     if mechanism == 'CURVE' then
         sock = assert(zmq.context({ name = 'broker' }):socket('router', {
@@ -61,7 +63,7 @@ if arg[1] == 'serve' then
         -- per request but CURVE's.
         local ctx = zmq.context({ name = 'bench-null' })
         zmq.auth.zap(function()
-            return true, 'bench', require('authz').properties('bench')
+            return true, 'bench', require('zmq_broker.authz').properties('bench')
         end, { context = ctx })
         sock = assert(ctx:socket('router', { zap_domain = 'bench', bind = 'tcp://127.0.0.1:*' }))
     end
@@ -75,7 +77,7 @@ if arg[1] == 'serve' then
     return
 end
 
-local client = require('client')
+local client = require('zmq_broker.client')
 local popen = require('popen')
 
 local duration = tonumber(arg[2]) or 2

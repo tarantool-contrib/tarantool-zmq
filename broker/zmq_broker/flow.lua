@@ -1,5 +1,5 @@
--- Flow control of the broker of examples/broker, stage 5: push delivery
--- with per-consumer credits (zmq.credit), and "retry later" to producers.
+-- Flow control of the broker, stage 5: push delivery with per-consumer
+-- credits (zmq.credit), and "retry later" to producers.
 -- README-flow.md states the protocol and every guarantee; this file is the
 -- implementation of them.
 --
@@ -30,7 +30,7 @@ local log = require('log')
 local msgpack = require('msgpack')
 local trigger = require('trigger')
 local zmq = require('zmq')
-local authz = require('authz')
+local authz = require('zmq_broker.authz')
 
 local EPOCH_SIZE = 8          -- bytes of an epoch of zmq.credit
 local READ_AHEAD = 100        -- stream messages read per transaction at most
@@ -437,25 +437,26 @@ local function owns(sub)
 end
 
 ---Whether this instance may push now, or (`write`) claim or give a claim
----back: always without the role ha (no fence of the broker); under it,
----only while it may serve, as a request (README-ha.md): the serving
----leader, with the runtime the guarantees need. So a demoted leader, or
----one that lost a prerequisite, pushes nothing. It does not yield, and is
----asked right before each hand-over and before each section of storage().
+---back: always without the role roles.zmq-broker-ha (no fence of the
+---broker); under it, only while it may serve, as a request (README-ha.md):
+---the serving leader, with the runtime the guarantees need. So a demoted
+---leader, or one that lost a prerequisite, pushes nothing. It does not
+---yield, and is asked right before each hand-over and before each section
+---of storage().
 ---@param write? boolean
 ---@return boolean
 local function may_push(write)
-    local broker = package.loaded['broker']
+    local broker = package.loaded['zmq_broker.broker']
     local fence = broker ~= nil and broker.fence or nil
     return fence == nil or fence.serves == nil or fence.serves(write)
 end
 
----Run fn(...), a section of a subscription's fiber that touches the
----spaces, counted with the broker's requests in flight, so that
----broker.drain() waits for it (the activation of the role ha does before
----it changes the spaces); entered only while may_push(write), with no
----yield from that check to the count: a closed fence lets no new section
----in. True and the results of fn; or false, and fn did not run.
+---Run fn(...), a section of a subscription's fiber that touches the spaces,
+---counted with the broker's requests in flight, so that broker.drain()
+---waits for it (the activation of the role roles.zmq-broker-ha does before
+---it changes the spaces); entered only while may_push(write), with no yield
+---from that check to the count: a closed fence lets no new section in. True
+---and the results of fn; or false, and fn did not run.
 ---@param write boolean
 ---@param fn function
 ---@return boolean entered
@@ -464,7 +465,7 @@ local function storage(write, fn, ...)
     if not may_push(write) then
         return false
     end
-    local broker = package.loaded['broker']
+    local broker = package.loaded['zmq_broker.broker']
     if broker == nil then
         return true, fn(...)
     end
@@ -523,9 +524,9 @@ end
 ---for anything: flow:send() with a timeout of 0 waits neither for a
 ---credit nor for room in the HWM of the peer, so nothing yields between
 ---the checks of the caller and the hand-over, the last of them that of
----the fence of the role ha. 'sent'; 'gone' (the session is gone: the
----subscription ends); or 'retry' (no credit, the HWM is full, or this
----instance is not the serving leader: the caller waits outside, with
+---the fence of the role roles.zmq-broker-ha. 'sent'; 'gone' (the session is
+---gone: the subscription ends); or 'retry' (no credit, the HWM is full, or
+---this instance is not the serving leader: the caller waits outside, with
 ---handoff_wait(), and checks everything again before the next try).
 ---@param sub flow.Sub
 ---@param value table
@@ -658,7 +659,7 @@ local FINAL = { FORBIDDEN = true, UNAUTHENTICATED = true, BAD_REQUEST = true }
 ---after the TAKE's commit, hand over.
 ---@param sub flow.Sub
 local function queue_turn(sub)
-    local queue = package.loaded['queue']
+    local queue = package.loaded['zmq_broker.queue']
     if queue == nil then
         finish(sub, failure('BAD_REQUEST', 'the queues are not served'))
         return
@@ -877,7 +878,7 @@ end
 ---@param name string
 ---@return fun(v: any): any, string?
 local function check_of(name)
-    local broker = require('broker')
+    local broker = require('zmq_broker.broker')
     if name == 'epoch' then
         return check_epoch
     elseif name == 'partition' then
@@ -908,7 +909,7 @@ local OPS = {
         args = { 'queue', 'epoch' },
         rights = function(a) return { { 'queue_consume', a.queue } } end,
         fn = function(p, meta, a)
-            if package.loaded['queue'] == nil then
+            if package.loaded['zmq_broker.queue'] == nil then
                 return failure('BAD_REQUEST', 'the queues are not served')
             end
             return subscribe(p, meta, a.epoch, {
@@ -1135,7 +1136,7 @@ function M.apply(cfg)
     local s = parse(cfg)
     settings = s
     set_triggers()
-    require('broker').route(OP_NAMES, M.handle)
+    require('zmq_broker.broker').route(OP_NAMES, M.handle)
     if s.socket ~= nil then
         local name = s.socket
         local zrole = require('zmq.role')
@@ -1149,7 +1150,7 @@ end
 ---Stop pushing: every subscription ends; the routes and triggers go.
 function M.stop()
     stop_serving()
-    require('broker').route(OP_NAMES, nil)
+    require('zmq_broker.broker').route(OP_NAMES, nil)
     del_triggers()
 end
 

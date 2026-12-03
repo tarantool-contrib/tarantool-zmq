@@ -1,13 +1,13 @@
 # Flow control: push delivery with credits, and "retry later"
 
-Stage 5 of the broker example (#8, #14), on the same **single node** as
+Stage 5 of the broker (#8, #14), on the same **single node** as
 [stage 1](README.md) and [stage 2](README-queues.md): everything in their
 Guarantees about one instance holds here too.
 
 * **Consumers.** Besides FETCH and TAKE, which stay as they are, a consumer
   can have the broker push the messages of a partition (SUBSCRIBE, for a
   group) or of a queue (CONSUME), through `zmq.credit` ([the README of the
-  module](../../README.md#flow-control-zmqcredit)): the broker never has
+  module](../README.md#flow-control-zmqcredit)): the broker never has
   more than `window` messages pushed to a consumer that it has not
   finished, and a slow consumer holds its own window, not anyone else's.
 * **Producers.** A bound on the publishes that are not confirmed yet, per
@@ -17,16 +17,18 @@ Guarantees about one instance holds here too.
 
 | File | |
 |---|---|
-| `flow.lua` | the flow socket, the subscriptions and their fibers, the bounds of producers; `broker.lua` applies it with its config (`flow`) and wraps its publishes in it, `queue.lua` its PUTs |
-| `consumer.lua` | a push consumer: a DEALER to the flow socket with a credit session, and one subscription asked for over a client of `client.lua` |
-| `client.lua` | backs off on `RETRY_LATER` (below) |
-| `flow_bench.lua` | the bench: pull against push |
-| `../../test/broker_flow_test.lua` | the tests |
+| `zmq_broker/flow.lua` | `zmq_broker.flow`: the flow socket, the subscriptions and their fibers, the bounds of producers; `broker.lua` applies it with its config (`flow`) and wraps its publishes in it, `queue.lua` its PUTs |
+| `zmq_broker/consumer.lua` | `zmq_broker.consumer`, a push consumer: a DEALER to the flow socket with a credit session, and one subscription asked for over a client of `client.lua` |
+| `zmq_broker/client.lua` | backs off on `RETRY_LATER` (below) |
+| `test/broker_flow_test.lua` | the tests |
+| `../examples/broker/flow_bench.lua` | the bench: pull against push |
 
 ```lua
--- tt run, in examples/broker, with the broker of config.yaml running and a
+-- tt run, in broker/, with the broker of config.yaml running and a
 -- principal of these keys with consume on 'orders' and the group 'billing'
-local client, consumer = require('client'), require('consumer')
+-- (examples/broker/README.md, Running it)
+local client = require('zmq_broker.client')
+local consumer = require('zmq_broker.consumer')
 local server, public, secret = '<broker public key>', '<public key>', '<secret key>'
 local c = assert(client.new({ connect = 'tcp://127.0.0.1:5590',
     server_key = server, public_key = public, secret_key = secret }))
@@ -149,21 +151,22 @@ and ends the subscription when that reply comes.
   once: ready again, in a transaction of its own, with the attempt it
   never delivered taken back, as long as its token is still the delivery
   and its deadline has not passed (past it, expiry releases it).
-* **Only the serving leader pushes (stage 3).** Under the role `ha`
-  ([README-ha.md](README-ha.md)), SUBSCRIBE and CONSUME are fenced as any
-  request, and every push asks the fence again, last of the checks above
-  and with no yield before the hand-over; so does every section of a
-  subscription that touches the spaces (a TAKE claim, the claim read
-  again, a claim given back) before it starts. It is the check that a
-  request gets: the serving leader, with the runtime prerequisites of
-  the role checked again (a claim also needs the quorum of instances
-  registered). An instance that is not the serving leader (demoted, its
-  HA setup not done, a prerequisite lost) pushes nothing and claims
-  nothing; its subscriptions wait, as at a full HWM, and push again if it
-  serves again. Those sections count as requests in flight: the
-  activation of the role waits for them before it changes the spaces. What they read is read-confirmed, and a queue claim
-  is pushed only once it is confirmed. A consumer of a demoted leader
-  gets nothing until it subscribes on the new one.
+* **Only the serving leader pushes (stage 3).** Under the role
+  `roles.zmq-broker-ha` ([README-ha.md](README-ha.md)), SUBSCRIBE and
+  CONSUME are fenced as any request, and every push asks the fence again,
+  last of the checks above and with no yield before the hand-over; so does
+  every section of a subscription that touches the spaces (a TAKE claim,
+  the claim read again, a claim given back) before it starts. It is the
+  check that a request gets: the serving leader, with the runtime
+  prerequisites of the role checked again (a claim also needs the quorum of
+  instances registered). An instance that is not the serving leader
+  (demoted, its HA setup not done, a prerequisite lost) pushes nothing and
+  claims nothing; its subscriptions wait, as at a full HWM, and push again
+  if it serves again. Those sections count as requests in flight: the
+  activation of the role waits for them before it changes the spaces. What
+  they read is read-confirmed, and a queue claim is pushed only once it is
+  confirmed. A consumer of a demoted leader gets nothing until it
+  subscribes on the new one.
 * **At least once, as before.** A stream subscription starts at the
   group's cursor and pushes in offset order, skipping the offsets the group
   has acknowledged above it; the consumer COMMITs as with FETCH, and what it
@@ -254,8 +257,9 @@ refused, and 2K+1 publishes with backoff all succeed, each once).
 
 ## Config
 
-The `flow` map of the role `broker` (`config.yaml`); every limit is a
-positive finite number, the integers below 2^31:
+The `flow` map of the role `roles.zmq-broker` (`config.yaml` of
+examples/broker); every limit is a positive finite number, the integers
+below 2^31:
 
 | | |
 |---|---|
@@ -272,66 +276,5 @@ session and subscription ends, and the consumers subscribe again.
 
 ## Bench
 
-```sh
-tt run examples/broker/flow_bench.lua [DIR [SECONDS]]   # from the root of the checkout
-```
-
-It makes a directory of its own, a new one with a unique name in `DIR` (an
-existing directory), or a temporary one of `$TMPDIR` without `DIR`, and
-removes that one alone at the end; the broker refuses a directory that
-holds a database. It starts a broker in a process of its own (`wal.mode:
-write`, NULL: no encryption, every request and every push checked against
-the principal as in the role) and runs from one client process over TCP,
-for `SECONDS` each (2 by default), with 100-byte payloads:
-
-* a stream partition: FETCH of 100 at a time against pushes with a window
-  of 100, each without COMMIT (delivery alone) and with a COMMIT of each
-  message, one at a time;
-* queues: TAKE + ACK against pushes with a window of 100 + ACK, from 1 and
-  from 16 fibers; each scenario has a queue of its own, filled before it;
-* end to end, one message in flight: the producer publishes its send time
-  and waits until the consumer has it, by FETCH polled back to back, or by
-  a push. The latency is from before the PUBLISH to the FETCH reply or the
-  push that brought the message.
-
-A scenario ends at its time or when its source is drained (the time of a
-push scenario counts to its last message). A failure of any client fails
-the bench; every wait has a bound. One run, Tarantool 3.9.0, a VM of 5 vCPUs
-(AMD EPYC 7R43) shared with other jobs, its disk 96% full; client and broker
-on the same machine. Expect noise.
-
-| Scenario | pull: msg/s | push: msg/s |
-|---|---|---|
-| stream, delivery alone (FETCH 100 / window 100) | 125979 | 30690 |
-| stream, with a COMMIT of each | 3230 | 2657 |
-| queue, + ACK, 1 fiber | 1437 | 2320 |
-| queue, + ACK, 16 fibers | 2854 | 2910 |
-| end to end, 1 in flight: cycles/s | 1413 | 2149 |
-| end to end: p50 / p99 µs | 514 / 2992 | 382 / 1379 |
-
-What they say (measured: rates, latencies; why, inferred unless said):
-
-* Delivery alone, a FETCH of 100 moved four times the messages of pushes
-  with a window of 100. A FETCH is one request, one read and one reply
-  for 100 messages; a push is a read of the principal, an encoding and a
-  frame for each, and the consumer's `done()` (a CREDIT every 10). In one
-  ad hoc run with the per-push check of the principal stubbed out (not in
-  the bench), pushes reached 39574 msg/s against 30690: that check is, by
-  that one measurement, a fifth of the cost of a push; the rest is, by
-  inference, the frame per message on both ends of one client process.
-* With a COMMIT of each message, both are bound by the COMMITs, a round
-  trip and a WAL write each, one at a time: 3230 and 2657 msg/s. That pull
-  came out ahead is, by inference, its one FETCH per 100 COMMITs against a
-  CREDIT per 10 and a push per message.
-* Queues: with one fiber, push delivered 1.6 times the rate of TAKE + ACK.
-  Pull pays two round trips per message (TAKE, then ACK); push one (the
-  ACK), the TAKE being done by the broker while the consumer works. With 16
-  fibers both are near 2900 msg/s: by inference, the transactions of TAKE
-  and ACK, two WAL writes per message, are then what limits, not the round
-  trips.
-* End to end, push cut the median latency by a quarter and the p99 by
-  more than half, and gave 1.5 times the cycles per second: the message
-  goes out on the commit trigger, where the polling consumer finds it at
-  its next FETCH. The pull consumer polls back to back, so pull's numbers
-  are its best case, at the cost of a FETCH per poll.
-* The client process, single-threaded, is part of every number.
+[examples/broker](../examples/broker/README.md#flow-control-flow_benchlua):
+pull delivery against push delivery, rates and the end-to-end latency.

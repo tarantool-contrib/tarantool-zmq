@@ -1,0 +1,10 @@
+{
+  "$schema": "https://raw.githubusercontent.com/EmmyLuaLs/emmylua-analyzer-rust/refs/tags/0.25.1/crates/emmylua_code_analysis/resources/schema.json",
+  "$comment": "tt emmylua writes the Tarantool part (LuaJIT, globals, stubs, .rocks: zmq among them); this adds the project's own, as .emmyrc.json of the root of the checkout does. unresolved-require: Tarantool ships no stubs of its built-in modules (fiber, clock, errno, ...), so their require() cannot resolve. preferred-local-alias: it asks to read a field through a local alias where the code reads the field anew on purpose, for its value of now (M.fence, self.source).",
+  "diagnostics": {
+    "disable": [
+      "unresolved-require",
+      "preferred-local-alias"
+    ]
+  }
+}

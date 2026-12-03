@@ -1,10 +1,11 @@
--- The broker of examples/broker on a replicaset (stage 3, README-ha.md):
--- three instances a, b and c of luatest's, with leader election in manual
--- mode (a test chooses the leader with box.ctl.promote()), synchronous
--- replication with a quorum of 2, and the roles broker, queue, ha and
--- zmq.role, whose ROUTER the broker serves over CURVE. The clients of
--- examples/broker in the test process speak CURVE as a principal of every
--- right, as the other broker tests do, and connect to the three endpoints
+-- The broker on a replicaset (stage 3, README-ha.md): three instances a,
+-- b and c of luatest's, with leader election in manual mode (a test
+-- chooses the leader with box.ctl.promote()), synchronous replication
+-- with a quorum of 2, and the roles roles.zmq-broker,
+-- roles.zmq-broker-queue, roles.zmq-broker-ha and zmq.role, whose ROUTER
+-- the broker serves over CURVE. The clients of zmq_broker.client in the
+-- test process speak CURVE as a principal of every right, as the other
+-- broker tests do, and connect to the three endpoints
 -- with `immediate = true`, or to one of them.
 --
 -- The ROUTERs listen on every instance (`when: any`), not on the leader
@@ -19,16 +20,11 @@ local t = require('luatest')
 local cbuilder = require('luatest.cbuilder')
 local cluster = require('luatest.cluster')
 local fiber = require('fiber')
-local fio = require('fio')
 local zmq = require('zmq')
 
-local root = fio.dirname(fio.dirname(fio.abspath(debug.getinfo(1, 'S').source:sub(2))))
-local example = fio.pathjoin(root, 'examples', 'broker')
----@diagnostic disable-next-line: inject-field
-package.path = example .. '/?.lua;' .. package.path
-local client = require('client')
-local consumer = require('consumer')
-local queue_client = require('queue_client')
+local client = require('zmq_broker.client')
+local consumer = require('zmq_broker.consumer')
+local queue_client = require('zmq_broker.queue_client')
 
 local g = t.group('broker_ha')
 
@@ -70,7 +66,7 @@ end
 ---@param endpoints table<string, string>
 ---@param flows table<string, string> the endpoints of the pushes
 ---@param server_secret string
----@param no_ha? boolean without the role ha: the broker of stages 1, 2, 4 and 5 on the replicaset
+---@param no_ha? boolean without the role roles.zmq-broker-ha: the broker of stages 1, 2, 4 and 5 on the replicaset
 ---@return table
 local function make_config(endpoints, flows, server_secret, no_ha)
     local b = cbuilder:new()
@@ -83,20 +79,22 @@ local function make_config(endpoints, flows, server_secret, no_ha)
         :set_global_option('replication.synchro_quorum', 2)
         :set_global_option('replication.timeout', 0.5)
         :set_global_option('replication.election_timeout', 1)
-        :set_global_option('roles', no_ha and { 'broker', 'queue', 'zmq.role' } or
-            { 'broker', 'queue', 'ha', 'zmq.role' })
+        :set_global_option('roles', no_ha
+            and { 'roles.zmq-broker', 'roles.zmq-broker-queue', 'zmq.role' }
+            or { 'roles.zmq-broker', 'roles.zmq-broker-queue', 'roles.zmq-broker-ha', 'zmq.role' })
         :set_global_option('roles_cfg', {
-            broker = { retention = { interval = 0.05 }, context = 'broker',
+            ['roles.zmq-broker'] = { retention = { interval = 0.05 }, context = 'broker',
                 sockets = { 'broker' }, workers = 32,
                 flow = { socket = 'flow', lease = 1, poll = 0.05 } },
-            queue = { expiry_interval = 0.05, default = { visibility_timeout = 1 } },
+            ['roles.zmq-broker-queue'] = { expiry_interval = 0.05,
+                default = { visibility_timeout = 1 } },
         })
         :use_group('g')
         :use_replicaset('r')
     for _, name in ipairs(NAMES) do
         b:add_instance(name, { roles_cfg = { ['zmq.role'] = {
             context = { name = 'broker' },
-            on_change = not no_ha and 'ha.on_change' or nil,
+            on_change = not no_ha and 'zmq_broker.ha.on_change' or nil,
             sockets = {
                 broker = {
                     type = 'router', bind = endpoints[name], when = 'any',
@@ -120,7 +118,7 @@ end
 local function serves(cg, name)
     return cg.cluster[name]:exec(function()
         local status = require('zmq.role').status().broker
-        return require('ha').serving() and require('ha').is_leader() and
+        return require('zmq_broker.ha').serving() and require('zmq_broker.ha').is_leader() and
             status ~= nil and status.state == 'open' and box.space.broker_queue ~= nil
     end)
 end
@@ -164,7 +162,7 @@ local function hold(cg, name, key)
         local f = package.loaded.fiber
         rawset(_G --[[@as table]], 'ha_held', 0)
         rawset(_G --[[@as table]], 'ha_release', false)
-        require('ha').test_hooks.before_reply = function(request)
+        require('zmq_broker.ha').test_hooks.before_reply = function(request)
             for i = 3, #request do
                 if request[i] == k then
                     rawset(_G --[[@as table]], 'ha_held', rawget(_G --[[@as table]], 'ha_held') + 1)
@@ -333,14 +331,13 @@ g.before_each(function(cg)
     end
     cg.server_public, cg.server_secret = zmq.curve_keypair()
     cg.admin_keys = { zmq.curve_keypair() }
-    local lua_path = example .. '/?.lua;' .. (os.getenv('LUA_PATH') or ';')
     cg.cluster = cluster:new(make_config(cg.endpoints, cg.flows, cg.server_secret),
-        { env = { LUA_PATH = lua_path } }, { auto_cleanup = false })
+        {}, { auto_cleanup = false })
     cg.cluster:start()
     promote(cg, 'a')
     -- The principal of the tests: every right.
     cg.cluster.a:exec(function(k)
-        require('authz').put('admin', k, { produce = true, consume = true, groups = true,
+        require('zmq_broker.authz').put('admin', k, { produce = true, consume = true, groups = true,
             queues = { produce = true, consume = true } })
     end, { cg.admin_keys[1] })
     cg.ctx = zmq.context({ linger = 0 })
@@ -528,7 +525,7 @@ g.test_old_leader_fenced = function(cg)
     t.assert_covers(perr, { code = 'NOT_LEADER', unknown = true })
     -- A request after the demotion: refused before it is handled.
     t.assert_equals(cg.cluster.a:exec(function(tp)
-        return { require('ha').serving(), require('ha').handle({ 7, 'FETCH', tp, 0, 0, 10 }) }
+        return { require('zmq_broker.ha').serving(), require('zmq_broker.ha').handle({ 7, 'FETCH', tp, 0, 0, 10 }) }
     end, { topic }), { false, { id = 7, ok = false, code = 'NOT_LEADER',
         message = 'this instance is not the writable leader' } })
     -- The unknown ones, sent again to the new leader: they were done.
@@ -558,7 +555,7 @@ g.test_queue_failover = function(cg)
     t.assert_covers(err, { code = 'NOT_LEADER', unknown = true })
     -- A TAKE after the demotion: refused, nothing claimed.
     t.assert_covers(cg.cluster.a:exec(function(qn)
-        return require('ha').handle({ 1, 'TAKE', qn })
+        return require('zmq_broker.ha').handle({ 1, 'TAKE', qn })
     end, { queue }), { ok = false, code = 'NOT_LEADER' })
     -- On the new leader: the message no one took, then, after its
     -- visibility timeout, the one the old leader claimed.
@@ -610,14 +607,14 @@ g.test_pending_write_not_duplicate = function(cg)
             if to >= 86400 then
                 -- The fence, closed by the short timeout, opens again on
                 -- the next status event.
-                require('ha').on_status()
+                require('zmq_broker.ha').on_status()
             end
             local replies = {}
             for i, r in ipairs(reqs) do
                 -- Below the bound of txn_synchro_timeout the fence of ha
                 -- refuses every request: broker.handle(), below it.
-                local handle = to < 86400 and require('broker').handle or require('ha').handle
-                replies[i] = handle({ i, unpack(r) }, require('authz').metadata('admin'))
+                local handle = to < 86400 and require('zmq_broker.broker').handle or require('zmq_broker.ha').handle
+                replies[i] = handle({ i, unpack(r) }, require('zmq_broker.authz').metadata('admin'))
             end
             return replies
         end, { requests, timeout })
@@ -657,7 +654,7 @@ g.test_fenced_unknown_kept = function(cg)
     cg.cluster.a:exec(function(tp)
         local f = package.loaded.fiber
         rawset(_G --[[@as table]], 'ha_held', 0)
-        require('ha').test_hooks.before_reply = function(request, reply)
+        require('zmq_broker.ha').test_hooks.before_reply = function(request, reply)
             if request[3] ~= tp then
                 return
             end
@@ -685,7 +682,7 @@ end
 g.test_schema_ready = function(cg)
     cg.cluster.b:exec(function()
         rawset(_G --[[@as table]], 'ha_fail_setup', true)
-        require('ha').test_hooks.before_make_sync = function()
+        require('zmq_broker.ha').test_hooks.before_make_sync = function()
             if rawget(_G --[[@as table]], 'ha_fail_setup') == true then
                 error('injected: the setup fails', 0)
             end
@@ -707,15 +704,15 @@ g.test_schema_ready = function(cg)
     end)
     t.helpers.retrying({ timeout = 15 }, function()
         t.assert(cg.cluster.b:exec(function()
-            return require('zmq.role').mode() == 'rw' and require('ha').is_leader()
+            return require('zmq.role').mode() == 'rw' and require('zmq_broker.ha').is_leader()
         end), 'b is the writable leader')
     end)
     local function state()
         return cg.cluster.b:exec(function()
-            local ha = require('ha')
+            local ha = require('zmq_broker.ha')
             ha.on_status()
             return { ha.serving(),
-                (ha.handle({ 1, 'CURSOR', 'g', 't', 0 }, require('authz').metadata('admin')) or {}).code }
+                (ha.handle({ 1, 'CURSOR', 'g', 't', 0 }, require('zmq_broker.authz').metadata('admin')) or {}).code }
         end)
     end
     t.assert_equals(state(), { false, 'NOT_LEADER' })
@@ -729,7 +726,7 @@ g.test_schema_ready = function(cg)
     end)
     t.assert_equals(cg.cluster.b:exec(function()
         return { box.space.broker_acks.is_sync,
-            (require('ha').handle({ 1, 'CURSOR', 'g', 't', 0 }, require('authz').metadata('admin')) or {}).ok }
+            (require('zmq_broker.ha').handle({ 1, 'CURSOR', 'g', 't', 0 }, require('zmq_broker.authz').metadata('admin')) or {}).ok }
     end), { true, true })
 end
 
@@ -741,15 +738,15 @@ end
 g.test_refused_config_fails_closed = function(cg)
     local function state()
         return cg.cluster.a:exec(function()
-            local ha = require('ha')
-            local reply = ha.handle({ 1, 'CURSOR', 'g', 't', 0 }, require('authz').metadata('admin'))
+            local ha = require('zmq_broker.ha')
+            local reply = ha.handle({ 1, 'CURSOR', 'g', 't', 0 }, require('zmq_broker.authz').metadata('admin'))
             return { ha.serving(), (reply or {}).ok and 'ok' or (reply or {}).code }
         end)
     end
     t.assert_equals(state(), { true, 'ok' })
     -- A setup that fails, its retry pending; then a reapply refused.
     local err = cg.cluster.a:exec(function()
-        local ha = require('ha')
+        local ha = require('zmq_broker.ha')
         rawset(_G --[[@as table]], 'ha_fail_setup', true)
         ha.test_hooks.before_make_sync = function()
             if rawget(_G --[[@as table]], 'ha_fail_setup') == true then
@@ -768,26 +765,26 @@ g.test_refused_config_fails_closed = function(cg)
     -- Past the longest backoff of the retry.
     fiber.sleep(1.5)
     cg.cluster.a:exec(function()
-        require('ha').on_status()
+        require('zmq_broker.ha').on_status()
     end)
     t.assert_equals(state(), { false, 'NOT_LEADER' })
     -- Corrected: serves.
     cg.cluster.a:exec(function()
         box.cfg({ txn_synchro_timeout = 365 * 86400 })
-        require('ha').apply({})
+        require('zmq_broker.ha').apply({})
     end)
     t.assert_equals(state(), { true, 'ok' })
     -- The bound broken at runtime while serving: closed by the next status
     -- event, and by the next request.
     t.assert_equals(cg.cluster.a:exec(function()
         box.cfg({ txn_synchro_timeout = 0.1 })
-        require('ha').on_status()
-        return require('ha').serving()
+        require('zmq_broker.ha').on_status()
+        return require('zmq_broker.ha').serving()
     end), false)
     t.assert_equals(state(), { false, 'NOT_LEADER' })
     cg.cluster.a:exec(function()
         box.cfg({ txn_synchro_timeout = 365 * 86400 })
-        require('ha').apply({})
+        require('zmq_broker.ha').apply({})
     end)
     t.assert_equals(state(), { true, 'ok' })
     cg.cluster.a:exec(function()
@@ -802,7 +799,7 @@ end
 -- apply.
 g.test_setup_retried_for_newest_generation = function(cg)
     cg.cluster.a:exec(function()
-        local ha = require('ha')
+        local ha = require('zmq_broker.ha')
         rawset(_G --[[@as table]], 'ha_fail_setup', true)
         ha.test_hooks.before_make_sync = function()
             if rawget(_G --[[@as table]], 'ha_fail_setup') == true then
@@ -819,8 +816,8 @@ g.test_setup_retried_for_newest_generation = function(cg)
     local started = fiber.clock()
     t.helpers.retrying({ timeout = 3 }, function()
         t.assert_equals(cg.cluster.a:exec(function()
-            local reply = require('ha').handle({ 1, 'CURSOR', 'g', 't', 0 },
-                require('authz').metadata('admin'))
+            local reply = require('zmq_broker.ha').handle({ 1, 'CURSOR', 'g', 't', 0 },
+                require('zmq_broker.authz').metadata('admin'))
             return (reply or {}).ok
         end), true)
     end)
@@ -963,7 +960,7 @@ g.test_prerequisite_lost_stops_pushing = function(cg)
         end
         return attempts
     end, { queue }), { { 'ready', 0 } }, 'claimed without the prerequisites')
-    t.assert_equals(cg.cluster.a:exec(function() return require('ha').serving() end), false)
+    t.assert_equals(cg.cluster.a:exec(function() return require('zmq_broker.ha').serving() end), false)
 end
 
 -- The quorum of instances registered is a transient guard: a claim that
@@ -991,9 +988,9 @@ g.test_quorum_guard_transient = function(cg)
                 states[#states + 1] = { row.state, row.attempt }
             end
         end
-        local fence = require('broker').fence --[[@as broker.Fence]]
+        local fence = require('zmq_broker.broker').fence --[[@as broker.Fence]]
         local serves = fence.serves --[[@as fun(write?: boolean): boolean]]
-        return { serves(true), require('ha').serving(), states }
+        return { serves(true), require('zmq_broker.ha').serving(), states }
     end, { queue }), { false, true, { { 'ready', 0 } } })
     cg.cluster.a:exec(function()
         box.cfg({ replication_synchro_quorum = 2 })
@@ -1002,7 +999,7 @@ g.test_quorum_guard_transient = function(cg)
     t.assert_not_equals(q:recv(10), nil, 'no push once the quorum is back')
 end
 
--- Activation: the role ha added by a reload to a replicaset whose broker
+-- Activation: the role roles.zmq-broker-ha added by a reload to a replicaset whose broker
 -- serves already, its spaces asynchronous. a is the leader.
 local ga = t.group('broker_ha_activation')
 
@@ -1016,9 +1013,8 @@ ga.before_each(function(cg)
     end
     cg.server_public, cg.server_secret = zmq.curve_keypair()
     cg.admin_keys = { zmq.curve_keypair() }
-    local lua_path = example .. '/?.lua;' .. (os.getenv('LUA_PATH') or ';')
     cg.cluster = cluster:new(make_config(cg.endpoints, cg.flows, cg.server_secret, true),
-        { env = { LUA_PATH = lua_path } }, { auto_cleanup = false })
+        {}, { auto_cleanup = false })
     cg.cluster:start()
     t.helpers.retrying({ timeout = 30 }, function()
         cg.cluster.a:exec(function()
@@ -1031,7 +1027,7 @@ ga.before_each(function(cg)
         end))
     end)
     cg.cluster.a:exec(function(k)
-        require('authz').put('admin', k, { produce = true, consume = true, groups = true,
+        require('zmq_broker.authz').put('admin', k, { produce = true, consume = true, groups = true,
             queues = { produce = true, consume = true } })
     end, { cg.admin_keys[1] })
     cg.ctx = zmq.context({ linger = 0 })
@@ -1051,7 +1047,7 @@ ga.after_each(function(cg)
     cg.cluster:drop()
 end)
 
----Add the role ha by a reload: b and c first, then a, in a fiber (its
+---Add the role roles.zmq-broker-ha by a reload: b and c first, then a, in a fiber (its
 ---setup may be held): a channel that gets the result of a's reload.
 ---@param cg table
 ---@return table
@@ -1091,7 +1087,7 @@ ga.test_setup_fenced = function(cg)
     cg.cluster.a:exec(function()
         rawset(_G --[[@as table]], 'ha_setup_held', false)
         rawset(_G --[[@as table]], 'ha_setup_release', false)
-        require('ha').test_hooks.before_make_sync = function()
+        require('zmq_broker.ha').test_hooks.before_make_sync = function()
             rawset(_G --[[@as table]], 'ha_setup_held', true)
             while not rawget(_G --[[@as table]], 'ha_setup_release') do
                 package.loaded.fiber.sleep(0.01)
@@ -1134,7 +1130,7 @@ ga.test_inflight_drained = function(cg)
     cg.cluster.a:exec(function()
         rawset(_G --[[@as table]], 'ha_commit_held', false)
         rawset(_G --[[@as table]], 'ha_commit_release', false)
-        require('broker').test_hooks.before_commit = function()
+        require('zmq_broker.broker').test_hooks.before_commit = function()
             rawset(_G --[[@as table]], 'ha_commit_held', true)
             while not rawget(_G --[[@as table]], 'ha_commit_release') do
                 package.loaded.fiber.sleep(0.01)
@@ -1153,7 +1149,7 @@ ga.test_inflight_drained = function(cg)
     t.assert_equals(reloaded:get(0), nil)
     t.assert_equals(a_sync(cg), false)
     cg.cluster.a:exec(function()
-        require('broker').test_hooks.before_commit = nil
+        require('zmq_broker.broker').test_hooks.before_commit = nil
         rawset(_G --[[@as table]], 'ha_commit_release', true)
     end)
     local offset, err = unpack(result(published))
@@ -1180,7 +1176,7 @@ ga.test_flow_take_drained = function(cg)
         rawset(_G --[[@as table]], 'ha_pushes', {})
         rawset(sock, 'send_multipart', function(self, parts, timeout)
             if parts[2]:byte(1) == 0 then
-                local ha = package.loaded.ha
+                local ha = package.loaded['zmq_broker.ha']
                 table.insert(rawget(_G --[[@as table]], 'ha_pushes') --[[@as table]],
                     ha ~= nil and ha.serving() and box.space.broker_queue.is_sync)
             end
@@ -1188,7 +1184,7 @@ ga.test_flow_take_drained = function(cg)
         end)
         rawset(_G --[[@as table]], 'ha_take_held', false)
         rawset(_G --[[@as table]], 'ha_take_release', false)
-        require('queue').test_hooks.before_commit = function(op)
+        require('zmq_broker.queue').test_hooks.before_commit = function(op)
             if op == 'TAKE' then
                 rawset(_G --[[@as table]], 'ha_take_held', true)
                 while not rawget(_G --[[@as table]], 'ha_take_release') do
@@ -1209,7 +1205,7 @@ ga.test_flow_take_drained = function(cg)
     t.assert_equals(reloaded:get(0), nil)
     t.assert_equals(a_sync(cg), false)
     cg.cluster.a:exec(function()
-        require('queue').test_hooks.before_commit = nil
+        require('zmq_broker.queue').test_hooks.before_commit = nil
         rawset(_G --[[@as table]], 'ha_take_release', true)
     end)
     t.assert_equals(result(reloaded), { true })

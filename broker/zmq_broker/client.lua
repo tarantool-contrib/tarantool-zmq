@@ -1,5 +1,5 @@
--- A client of the broker of examples/broker: a DEALER socket and a reader
--- fiber; any number of fibers call through one client.
+-- A client of the broker: a DEALER socket and a reader fiber; any number
+-- of fibers call through one client.
 --
 -- A request is encoded once, when it is called. One that gets no reply
 -- within `timeout` is sent again, the same frame with the same id,
@@ -24,18 +24,18 @@
 -- the refusal, and the calls time out; a new client is needed once the
 -- key is a principal's.
 --
--- Against the replicaset of config-ha.yaml (README-ha.md), `connect` is
--- the list of the endpoints of every instance, with `options =
+-- Against the replicaset of examples/broker/config-ha.yaml (README-ha.md),
+-- `connect` is the list of the endpoints of every instance, with `options =
 -- {immediate = true}` (which also drops the replies not read yet when a
 -- connection ends: retries cover it). A NOT_LEADER reply is sent again,
 -- after `backoff` seconds, as an attempt of its own; a late reply to an
 -- earlier attempt that comes meanwhile is the reply, and nothing more is
 -- sent. A failure that answers one attempt while another attempt got no
--- answer (a RETRY_LATER that outlasts the backoff, or another code after
--- an attempt that got no reply) has `unknown = true`, as that one may have
+-- answer (a RETRY_LATER that outlasts the backoff, or another code after an
+-- attempt that got no reply) has `unknown = true`, as that one may have
 -- been done.
 --
---   local client = require('client')
+--   local client = require('zmq_broker.client')
 --   local c = assert(client.new({ connect = 'tcp://127.0.0.1:5590',
 --       server_key = broker_public, public_key = my_public, secret_key = my_secret }))
 --   local offset, err = c:publish('orders', 0, 'producer-1', 1, 'payload')

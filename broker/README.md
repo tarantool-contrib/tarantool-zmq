@@ -1,9 +1,9 @@
 # A message broker: Tarantool stores, ZeroMQ carries
 
-The broker example (#8): **one node**, memtx streams (stage 1, #10), with
-CURVE and authorisation by principal (stage 4, #13). Clients publish
-messages to partitions of topics and read them back by offset; consumer
-groups keep a cursor. Every client connects with a CURVE key of a
+The rock `zmq-broker`, the broker of #8: **one node**, memtx streams
+(stage 1, #10), with CURVE and authorisation by principal (stage 4, #13).
+Clients publish messages to partitions of topics and read them back by
+offset; consumer groups keep a cursor. Every client connects with a CURVE key of a
 principal, and every request is checked against that principal's rights.
 Every guarantee below is a guarantee of a single Tarantool instance: there
 is no replica and no failover. HA is stage 3 (#12).
@@ -15,52 +15,24 @@ Stage 5 (#14), push delivery with per-consumer credits and "retry later" to prod
 
 | File | |
 |---|---|
-| `broker.lua` | the broker: a Tarantool 3 role (schema, retention, the ZAP handler) and the fibers that serve its ROUTER sockets |
-| `authz.lua` | principals: their space, the ZAP handler that admits their keys, the checks of their rights |
-| `client.lua` | a client: a DEALER with a CURVE key, retries with the same request |
-| `flow.lua`, `consumer.lua` | stage 5: push delivery and the bounds of producers, and a push consumer ([README-flow.md](README-flow.md)) |
-| `config.yaml` | one instance: the roles `broker`, `queue` and `zmq.role` |
-| `bench.lua` | the bench |
-| `../../test/broker_test.lua` | the tests, run by `tt test` with the rest of the suite |
+| `zmq_broker/broker.lua` | `zmq_broker.broker`, the broker: the Tarantool 3 role `roles.zmq-broker` (schema, retention, the ZAP handler) and the fibers that serve its ROUTER sockets |
+| `zmq_broker/authz.lua` | `zmq_broker.authz`, principals: their space, the ZAP handler that admits their keys, the checks of their rights |
+| `zmq_broker/client.lua` | `zmq_broker.client`, a client: a DEALER with a CURVE key, retries with the same request |
+| `zmq_broker/flow.lua`, `zmq_broker/consumer.lua` | stage 5: push delivery and the bounds of producers, and a push consumer ([README-flow.md](README-flow.md)) |
+| `roles/zmq-broker.lua` | the role `roles.zmq-broker`: `validate`, `apply` and `stop` of `zmq_broker.broker` |
+| `test/broker_test.lua` | the tests ([Tests](#tests)) |
+
+The roles are thin: `roles/zmq-broker.lua`, `roles/zmq-broker-queue.lua`
+and `roles/zmq-broker-ha.lua` are the `validate`, `apply` and `stop` of
+`zmq_broker.broker`, `zmq_broker.queue` and `zmq_broker.ha`, which hold the
+logic. The rock depends on the rock `zmq` of the root of this repository.
 
 ## Running it
 
-From the root of the checkout:
-
-```sh
-tt package build                    # the zmq module, into .rocks/
-cd examples/broker
-# The broker's CURVE keys, Z85. The secret key goes to the broker by the
-# environment (or a file, see config.yaml), never into config.yaml.
-tt run -e "local p, s = require('zmq').curve_keypair() print(p) print(s)"
-export BROKER_SECRET_KEY='<the secret key>'
-tt run --name broker --config config.yaml   # an interactive console; Ctrl-D stops it
-```
-
-The data goes to `var/` of the current directory. A principal is a name, the
-CURVE public key of its clients and its rights; in the broker's console:
-
-```lua
--- A client's keys are made where it runs: only the public one comes here.
-require('authz').put('alice', '<alice public key>', {
-    produce = { 'orders' }, consume = { 'orders' }, groups = { 'billing' },
-})
-```
-
-From another terminal, in the same directory:
-
-```lua
--- tt run
-local client = require('client')
-local c = assert(client.new({ connect = 'tcp://127.0.0.1:5590',
-    server_key = '<broker public key>',
-    public_key = '<alice public key>', secret_key = '<alice secret key>' }))
-print(c:publish('orders', 0, 'producer-1', 1, 'hello'))  -- 0 false
-print(c:publish('orders', 0, 'producer-1', 1, 'hello'))  -- 0 true: a retry
-local messages = c:fetch('orders', 0, 0, 10)             -- {{0, 'hello'}}
-print(c:commit('billing', 'orders', 0, 0))               -- 1: the cursor
-print(c:publish('audit', 0, 'producer-1', 2, 'x'))       -- nil {code = 'FORBIDDEN', ...}
-```
+[examples/broker](../examples/broker/README.md#running-it) runs the
+broker of its `config.yaml`, one instance with the roles
+`roles.zmq-broker`, `roles.zmq-broker-queue` and `zmq.role`, and a client
+against it.
 
 ## Wire protocol
 
@@ -223,7 +195,7 @@ Two steps, each with its own job:
 
 1. **ZAP admits a connection.** The socket is a CURVE server
    (`curve_server`, the broker's secret key from the environment or a
-   file: `config.yaml`). At each handshake libzmq asks the ZAP handler of
+   file: `config.yaml` of examples/broker). At each handshake libzmq asks the ZAP handler of
    the socket's context, `authz.zap_handler`: a client key that is in the
    space `broker_principals` is admitted, with the name of its principal as
    the `User-Id` of the connection, and with `X-Broker-Auth`, a random
@@ -271,13 +243,13 @@ principal can publish under, or collide with, another's.
 **Order of the ZAP handler and the sockets.** While a context has no ZAP
 handler, libzmq 4.3.5 admits every CURVE key. So:
 
-* start: the role `broker` starts `zmq.auth.zap()` on the context of
-  `zmq.role` (`context.name`, which the broker opens by that name), then
-  `zmq.role` opens the sockets. `broker` comes before `zmq.role` in `roles`
-  for that, and refuses to start if `zmq.role` applied first, or if the
+* start: the role `roles.zmq-broker` starts `zmq.auth.zap()` on the
+  context of `zmq.role` (`context.name`, which the broker opens by that
+  name), then `zmq.role` opens the sockets. `roles.zmq-broker` comes before
+  `zmq.role` in `roles` for that, and refuses to start if `zmq.role` applied first, or if the
   broker's `context` is not `zmq.role`'s `context.name`;
 * stop: Tarantool stops roles in the reverse order: `zmq.role` closes the
-  sockets, then `broker` stops its fibers and the ZAP handler.
+  sockets, then `roles.zmq-broker` stops its fibers and the ZAP handler.
 
 The broker starts ZAP itself only until `zmq.role` has a `zap` setting
 (#38); then the handler moves there. Until then `zmq.role` logs a warning
@@ -344,8 +316,8 @@ reopen makes a new ROUTER, and the replies of the old one are dropped.
 
 ## Why the broker serves its sockets
 
-`zmq.role` opens the ROUTER from `config.yaml`, with no `handler`: the
-broker serves it with fibers of its own (`broker.serve()`, `workers` of
+`zmq.role` opens the ROUTER from `config.yaml` of examples/broker, with
+no `handler`: the broker serves it with fibers of its own (`broker.serve()`, `workers` of
 them per socket), since `sock:serve()` gives a handler the message, not its
 metadata, and the broker needs the `User-Id` and `X-Broker-Auth` of
 every request. They do what
@@ -368,14 +340,14 @@ started again, with the others of the role, by the next apply. What `zmq.role` c
 requests and replies (`tnt_zmq_messages_total`) it counts only for the
 sockets it serves itself, so not for these; its peers gauge stays. The
 queue ops (PUT, TAKE, ACK, NACK) are routed to `queue.handle(request,
-meta)` while the role `queue` runs (`broker.route()`, which its apply
+meta)` while the role `roles.zmq-broker-queue` runs (`broker.route()`, which its apply
 calls and its stop undoes); every other op is the broker's own.
 
 `zmq.rpc` is not used: its errors are Tarantool errors (MP_ERROR) raised in
 the caller, while the broker's failures are part of its protocol, plain
 msgpack maps with stable codes that any msgpack client can read.
 
-The config of the role `broker`:
+The config of the role `roles.zmq-broker`:
 
 | | |
 |---|---|
@@ -398,87 +370,50 @@ The config of the role `broker`:
 
 ## Bench
 
+[examples/broker](../examples/broker/README.md#streams-benchlua): publish
+and fetch rates and the end-to-end latency, over NULL and over CURVE.
+
+## Tests
+
+`test/broker_test.lua`, `test/broker_queue_test.lua`,
+`test/broker_ha_test.lua` and `test/broker_flow_test.lua`, run by `tt test`
+in `broker/`: luatest instances with the roles, and the clients in the test
+process, all with the modules of `broker/.rocks/`. The `zmq` there is the
+rock of the root of the checkout, packed from the checkout: the dependency
+of `app.manifest.toml`, `zmq >=1.0.0,<2.0.0`, is that of the published
+rock, and a directory of rocks that `TT_REGISTRIES` (or `--registry`) names
+serves the `zmq` of the checkout in its place. From the root of the
+checkout, with its submodules:
+
 ```sh
-tt run examples/broker/bench.lua [DIR [SECONDS]]    # from the root of the checkout
+tt binary install tarantool 3       # a project-local Tarantool, if there is none
+. .env/activate.sh                  # its bin/ first on PATH, for broker/ too
+tt package build                    # the zmq module, into .rocks/
+tt package pack --format rock --out _build/rocks
+rm _build/rocks/tt-rocks-index.json
+cd broker
+export TT_REGISTRIES="$PWD/../_build/rocks,https://rocks.tarantool.org/,https://luarocks.org/"
+tt package build --locked           # zmq of _build/rocks, and zmq_broker, into .rocks/
+tt test                             # luatest over test/
+tt emmylua prepare && tt emmylua check
+tt package pack --format rock,rock-src    # the binary and the source rock
 ```
 
-It makes a directory of its own: a new one with a unique name under `DIR`
-(an existing directory), or a temporary one of `$TMPDIR` without `DIR`; it
-removes that directory alone at the end, and a broker refuses to start in
-a directory that already holds a database. It starts a broker process with
-its data there three times: `wal.mode: write` over NULL (no encryption),
-`write` over CURVE, and `fsync` over CURVE. Each runs, for `SECONDS` each
-(2 by default; about 45 s in all), from one client process over TCP with
-100-byte payloads:
+After a change to `zmq`, pack it again and build `broker/` again: the
+version of the rock stays that of `VERSION`, and the build installs the
+rock it finds anew. `TT_REGISTRIES` replaces the list of rock servers
+rather than adding one, so the defaults follow the directory.
 
-* publishes of one message, by 1 publisher, by 64 to one partition (which
-  its latch serializes), and by 64 to 64 partitions, whose commits the WAL
-  may write together;
-* publishes of batches of 100 messages, each batch one transaction;
-* FETCH of 100 messages at a time;
-* end to end: one producer publishes its send time in a 100-byte payload,
-  one consumer polls FETCH back to back; the latency is from before the
-  PUBLISH to the FETCH reply, the rate counts until the consumer has the
-  last message.
+Why so:
 
-The broker process serves its socket with `broker.serve()`, 256 fibers, and
-checks every request against the principal of the connection, as the role
-does: with CURVE the client's key is a principal's of every right; with
-NULL its ZAP handler (asked because of a `zap_domain`) gives every
-connection that principal. So the two `write` runs differ by CURVE alone.
-
-A failure of any client stops the bench with an error, and every wait has a
-bound. Rates are messages per second; latencies are per call (per batch for
-the batches). The `syscw` columns, on Linux, are messages per write syscall
-of the WAL thread of the broker (`/proc/<pid>/task/<tid>/io`, `syscw`). That
-counts every write syscall of the thread, not WAL batches: how many commits
-went into one WAL write is only inferred from it below. One run, Tarantool
-3.9.0, a VM of 5 vCPUs (AMD EPYC 7R43) shared with other jobs, its disk 96%
-full; client and broker on the same machine. Expect noise, most of all in
-the fsync rows.
-
-| Scenario | write, NULL: msg/s | p50 / p99 µs | write, CURVE: msg/s | p50 / p99 µs | fsync, CURVE: msg/s | p50 / p99 µs | syscw |
-|---|---|---|---|---|---|---|---|
-| publish, 1 publisher | 2972 | 297 / 1006 | 2816 | 313 / 1112 | 650 | 1293 / 6949 | 0.5 |
-| publish, 64 publishers, 1 partition | 8529 | 6560 / 18620 | 7232 | 7904 / 22103 | 1062 | 59226 / 72554 | 0.5 to 0.6 |
-| publish, 64 publishers, 64 partitions | 13652 | 3887 / 14977 | 11301 | 4684 / 15952 | 604 | 58895 / 943326 | 1.0 |
-| publish, batches of 100, 1 publisher | 68788 | 1283 / 3588 | 66553 | 1347 / 3563 | 38604 | 2359 / 5194 | 50 |
-| fetch, 100 per FETCH | 133446 | 655 / 1971 | 106958 | 774 / 3037 | 142591 | 595 / 2273 | |
-| end to end, 1 producer, 1 consumer | 2120 | 541 / 2476 | 1854 | 606 / 3120 | 643 | 1450 / 4657 | 0.6 |
-
-What they say (measured: rates, latencies, messages per write syscall;
-everything about WAL writes, fsyncs and where time goes is inferred):
-
-* CURVE cost 5% of the rate of one publisher and 3% of that of batches
-  (where its cost per message is shared by 100), 15 to 17% with 64
-  publishers, 13% end to end: that is, by inference, the encryption of
-  each request and reply. FETCH lost 20% in the `write` runs, but was
-  faster still over CURVE with `fsync`, which reads the same way: the
-  FETCH rows of this run differ by as much as that by noise alone.
-* What the checks of the principal cost is not measured apart: every run
-  has them. Stage 1, with neither, ran 3585 single publishes per second in
-  its own run on this machine, and 3249 in a 1-second run just before
-  this one, against 2972 here: the difference is within the noise between
-  runs.
-* A transaction alone comes with 2 write syscalls of the WAL thread (the
-  first row: 0.5 message per syscall). If every WAL write takes 2 syscalls
-  whatever it holds, 64 publishers to 64 partitions got about 2
-  transactions into a WAL write, and those to one partition about 1 (its
-  latch lets one commit through at a time). Neither WAL writes nor fsyncs
-  are counted; that `fsync` mode syncs once per WAL write is Tarantool's
-  design, not measured here.
-* With `write`, concurrent publishers help: 64 to 64 partitions reach 4 to
-  4.6 times the rate of one, to one partition 2.6 to 2.9 times. As the
-  syscalls per message hardly fell, the gain comes, by inference, from the
-  network and the handlers of many requests overlapping.
-* With `fsync`, 64 publishers to one partition gained little over one
-  (1062 against 650 msg/s), and 64 to 64 partitions fell below one, with a
-  p99 near a second: by inference, each WAL write waits for the disk, which
-  stalled in this run (stage 1 measured 840 msg/s for that row). Grouping
-  depends on commits reaching the WAL together, which clients over a
-  network do not ensure.
-* Batching does not depend on timing: the 100 messages of a batch go in one
-  transaction, with 2 write syscalls for the 100 (50 messages per syscall),
-  so, by inference, one WAL write for them all; with `fsync`, 59 times the
-  rate of one publisher in this run.
-* The client process, single-threaded, is part of every number.
+* `tt package pack --out` indexes the directory it writes into
+  (`tt-rocks-index.json`), and a lock resolved from an indexed server pins
+  the sha256 of the rock of each platform: a rock packed again, or packed
+  on another machine, would not match it. Without the index the lock pins
+  the version alone, as it does for the rocks of the default servers, and
+  `tt package build --locked` holds. The removal is a workaround, until tt
+  packs without an index.
+* The tests are here, not in `test/` of the root: the root project could
+  have `zmq-broker` in its `.rocks/` by a dependency only, whose `zmq` would
+  come from a rock server; tt installs the dependencies before it builds
+  the project, so the build of the root would need a rock of itself first.

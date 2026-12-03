@@ -1,8 +1,8 @@
--- A push consumer of the broker of examples/broker (stage 5): a DEALER to
--- the broker's flow socket with a credit session of zmq.credit, and one
--- subscription, to a partition of a topic for a group (SUBSCRIBE) or to a
--- queue (CONSUME), asked for over a client of client.lua. README-flow.md
--- states the protocol.
+-- A push consumer of the broker (stage 5): a DEALER to the broker's flow
+-- socket with a credit session of zmq.credit, and one subscription, to a
+-- partition of a topic for a group (SUBSCRIBE) or to a queue (CONSUME),
+-- asked for over a client of client.lua. README-flow.md states the
+-- protocol.
 --
 -- The broker pushes at most `window` messages that the consumer has not
 -- finished: ack() (COMMIT of a stream message, ACK of a queue delivery)
@@ -18,7 +18,7 @@
 -- subscription the broker ends with a refusal (FORBIDDEN, OFFSET_EXPIRED,
 -- ...) ends the consumer: recv() returns that refusal from then on.
 --
---   local consumer = require('consumer')
+--   local consumer = require('zmq_broker.consumer')
 --   local cons = assert(consumer.new({ client = c, connect = 'tcp://127.0.0.1:5591',
 --       server_key = broker_public, public_key = my_public, secret_key = my_secret }))
 --   assert(cons:subscribe('billing', 'orders', 0))

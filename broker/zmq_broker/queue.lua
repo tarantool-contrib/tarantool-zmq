@@ -1,25 +1,25 @@
--- The queues of examples/broker, stage 2: delivery tokens, a visibility
+-- The queues of the broker, stage 2: delivery tokens, a visibility
 -- timeout, redelivery and a dead-letter queue, on the one node of stage 1;
 -- authorised by principal as the streams are (stage 4).
 --
--- It is a Tarantool 3 role (validate, apply, stop: the schema, the policies
--- of the queues and the expiry fiber). While it runs, the broker routes the
--- queue operations to `handle(request, meta)` (broker.route()), so
--- streams and queues share the broker's endpoints, its fibers and its
--- principals: every request is checked against the rights of the
--- principal of its connection (authz.lua). As in broker.lua, every
--- transaction is done, and committed, before the handler returns its
--- reply: none is open across a send or a recv. README-queues.md states the
+-- It is the Tarantool 3 role roles.zmq-broker-queue (validate, apply, stop:
+-- the schema, the policies of the queues and the expiry fiber). While it
+-- runs, the broker routes the queue operations to `handle(request, meta)`
+-- (broker.route()), so streams and queues share the broker's endpoints, its
+-- fibers and its principals: every request is checked against the rights of
+-- the principal of its connection (authz.lua). As in broker.lua, every
+-- transaction is done, and committed, before the handler returns its reply:
+-- none is open across a send or a recv. README-queues.md states the
 -- protocol and every guarantee; this file is the implementation of them.
 local digest = require('digest')
 local ffi = require('ffi')
 local fiber = require('fiber')
 local log = require('log')
-local authz = require('authz')
+local authz = require('zmq_broker.authz')
 -- Stage 3 (README-ha.md): the codes of a failed commit, and whether the
--- spaces are synchronous (the role `ha` is in the config).
-local ha = require('ha')
-local flow = require('flow')
+-- spaces are synchronous (the role roles.zmq-broker-ha is in the config).
+local ha = require('zmq_broker.ha')
+local flow = require('zmq_broker.flow')
 
 local DLQ_SUFFIX = '.dlq'
 local MAX_NAME = 255                 -- bytes of a producer id
@@ -777,7 +777,7 @@ function M.apply(cfg)
             if_not_exists = true })
     end
     policies = parsed
-    require('broker').route(OP_NAMES, M.handle)
+    require('zmq_broker.broker').route(OP_NAMES, M.handle)
     if expiry_fiber == nil then
         expiry_fiber = fiber.new(expiry_loop)
     else
@@ -788,7 +788,7 @@ end
 ---Role: take the queue ops back from the broker, stop the expiry fiber.
 ---The data stays.
 function M.stop()
-    require('broker').route(OP_NAMES, nil)
+    require('zmq_broker.broker').route(OP_NAMES, nil)
     if expiry_fiber ~= nil and expiry_fiber:status() ~= 'dead' then
         expiry_fiber:cancel()
     end

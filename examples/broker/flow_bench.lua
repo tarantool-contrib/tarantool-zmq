@@ -3,9 +3,9 @@
 -- messages delivered, and the end-to-end latency of each; wal.mode write,
 -- over NULL (no encryption; bench.lua measures what CURVE costs), every
 -- request and every push checked against the rights of its principal. From
--- the root of the checkout, after `tt package build`:
+-- broker/ of the checkout, after `tt package build` there (README.md):
 --
---   tt run examples/broker/flow_bench.lua [DIR [SECONDS]]
+--   tt run ../examples/broker/flow_bench.lua [DIR [SECONDS]]
 --
 -- It makes a directory of its own, a new one with a unique name in DIR (a
 -- temporary directory of $TMPDIR by default), holding the data of a broker
@@ -17,9 +17,11 @@ local clock = require('clock')
 local fiber = require('fiber')
 local fio = require('fio')
 
-local here = fio.dirname(fio.abspath(arg[0]))
----@diagnostic disable-next-line: inject-field
-package.path = here .. '/?.lua;' .. package.path
+-- zmq and zmq_broker come from .rocks/ of the current directory, broker/
+-- of the checkout as README.md runs the bench; the search root stays
+-- there when the broker process moves to its own work_dir.
+---@diagnostic disable-next-line: undefined-field, need-check-nil
+package.setsearchroot(fio.cwd())
 
 local zmq = require('zmq')
 
@@ -40,20 +42,20 @@ if arg[1] == 'serve' then
         memtx_memory = 1024 * 1024 * 1024,
         log = fio.pathjoin(dir, 'broker.log'),
     })
-    local broker = require('broker')
-    local queue = require('queue')
-    local flow = require('flow')
+    local broker = require('zmq_broker.broker')
+    local queue = require('zmq_broker.queue')
+    local flow = require('zmq_broker.flow')
     -- No socket of zmq.role: the bench serves its own, below.
     broker.apply({ sockets = {}, flow = { lease = 10 } })
     queue.apply({ default = { visibility_timeout = 60 } })
     local public = zmq.curve_keypair()
-    require('authz').put('bench', public --[[@as string]], { produce = true, consume = true,
+    require('zmq_broker.authz').put('bench', public --[[@as string]], { produce = true, consume = true,
         groups = true, queues = { produce = true, consume = true } })
     -- NULL; ZAP, asked because of the zap_domain, gives every connection
     -- the principal, so every request and push is checked as in the role.
     local ctx = zmq.context({ name = 'bench-null' })
     zmq.auth.zap(function()
-        return true, 'bench', require('authz').properties('bench')
+        return true, 'bench', require('zmq_broker.authz').properties('bench')
     end, { context = ctx })
     local sock = assert(ctx:socket('router', { zap_domain = 'bench', bind = 'tcp://127.0.0.1:*' }))
     local fsock = assert(ctx:socket('router', { zap_domain = 'bench', bind = 'tcp://127.0.0.1:*' }))
@@ -68,8 +70,8 @@ if arg[1] == 'serve' then
     return
 end
 
-local client = require('client')
-local consumer = require('consumer')
+local client = require('zmq_broker.client')
+local consumer = require('zmq_broker.consumer')
 local popen = require('popen')
 
 local duration = tonumber(arg[2]) or 2

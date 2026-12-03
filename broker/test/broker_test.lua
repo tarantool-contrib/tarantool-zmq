@@ -1,7 +1,6 @@
--- The broker of examples/broker (stages 1 and 4) on one instance of
--- luatest's: the roles broker and zmq.role of the example's config, the
--- clients of examples/broker/client.lua in the test process. Every client
--- speaks CURVE with keys of a principal: those of stage 1 have every right,
+-- The broker (stages 1 and 4) on one instance of luatest's: the roles
+-- roles.zmq-broker and zmq.role of the example's config, the clients of
+-- zmq_broker.client in the test process. Every client speaks CURVE with keys of a principal: those of stage 1 have every right,
 -- those of the tests of stage 4 the rights each test gives. Each test has
 -- topics, groups and principals of its own, so the tests run in any order
 -- and any number of times on one instance.
@@ -9,16 +8,11 @@ local t = require('luatest')
 local cbuilder = require('luatest.cbuilder')
 local cluster = require('luatest.cluster')
 local fiber = require('fiber')
-local fio = require('fio')
 local msgpack = require('msgpack')
 local socket = require('socket')
 local zmq = require('zmq')
 
-local root = fio.dirname(fio.dirname(fio.abspath(debug.getinfo(1, 'S').source:sub(2))))
-local example = fio.pathjoin(root, 'examples', 'broker')
----@diagnostic disable-next-line: inject-field
-package.path = example .. '/?.lua;' .. package.path
-local client = require('client')
+local client = require('zmq_broker.client')
 
 local g = t.group('broker')
 
@@ -89,7 +83,7 @@ local function new_principal(cg, rights)
     local name = unique('principal')
     local public, secret = keypair()
     cg.server:exec(function(n, k, r)
-        require('authz').put(n, k, r)
+        require('zmq_broker.authz').put(n, k, r)
     end, { name, public, rights })
     return name, { public, secret }
 end
@@ -147,7 +141,7 @@ local function zmtp_request(endpoint, props, request)
     end
 end
 
--- The config of the role broker, which after_each applies again.
+-- The config of the role roles.zmq-broker, which after_each applies again.
 local BROKER_CFG = {
     retention = { interval = 0.05 },
     context = 'broker',
@@ -164,7 +158,7 @@ local function set_retention(cg, r)
         cfg[k] = v
     end
     cfg.retention = r
-    cg.server:exec(function(c) require('broker').apply(c) end, { cfg })
+    cg.server:exec(function(c) require('zmq_broker.broker').apply(c) end, { cfg })
 end
 
 g.before_all(function(cg)
@@ -185,23 +179,21 @@ g.before_all(function(cg)
     }
     local config = cbuilder:new()
         :set_global_option('database.use_mvcc_engine', true)
-        :set_global_option('roles', { 'broker', 'zmq.role' })
+        :set_global_option('roles', { 'roles.zmq-broker', 'zmq.role' })
         :set_global_option('roles_cfg', {
-            broker = BROKER_CFG,
+            ['roles.zmq-broker'] = BROKER_CFG,
             ['zmq.role'] = cg.role_cfg,
         })
         :use_group('g')
         :use_replicaset('r')
         :add_instance('broker', {})
         :config()
-    local lua_path = example .. '/?.lua;' .. (os.getenv('LUA_PATH') or ';')
-    cg.cluster = cluster:new(config, { env = { LUA_PATH = lua_path } },
-        { auto_cleanup = false })
+    cg.cluster = cluster:new(config, {}, { auto_cleanup = false })
     cg.cluster:start()
     cg.server = cg.cluster.broker
     -- The principal of the tests of stage 1: every right.
     cg.server:exec(function(k)
-        require('authz').put('stage1', k, { produce = true, consume = true, groups = true })
+        require('zmq_broker.authz').put('stage1', k, { produce = true, consume = true, groups = true })
     end, { cg.admin_keys[1] })
 end)
 
@@ -220,7 +212,7 @@ g.after_each(function(cg)
     end
     cg.ctx:term(0)
     cg.server:exec(function(cfg)
-        local broker = require('broker')
+        local broker = require('zmq_broker.broker')
         broker.test_hooks.drop_reply = nil
         broker.test_hooks.before_commit = nil
         broker.apply(cfg)
@@ -290,7 +282,7 @@ end
 g.test_reply_lost = function(cg)
     local topic, producer = unique('t'), unique('p')
     cg.server:exec(function(id)
-        local broker = require('broker')
+        local broker = require('zmq_broker.broker')
         local dropped = 0
         broker.test_hooks.drop_reply = function(request, reply)
             if request[2] == 'PUBLISH' and request[5] == id and reply.ok and
@@ -310,14 +302,14 @@ g.test_reply_lost = function(cg)
     -- With no retries left, the outcome is unknown: TIMEOUT. A later
     -- publish of the same seq tells it.
     cg.server:exec(function()
-        require('broker').test_hooks.drop_reply = function() return true end
+        require('zmq_broker.broker').test_hooks.drop_reply = function() return true end
     end)
     local c0 = new_client(cg, { timeout = 0.1, retries = 0 })
     local offset, err = c0:publish(topic, 0, producer, 8, 'next')
     t.assert_equals(offset, nil)
     t.assert_equals(err, { code = 'TIMEOUT', unknown = true })
     cg.server:exec(function()
-        require('broker').test_hooks.drop_reply = nil
+        require('zmq_broker.broker').test_hooks.drop_reply = nil
     end)
     t.assert_equals({ c0:publish(topic, 0, producer, 8, 'next') }, { 2, true })
 end
@@ -329,7 +321,7 @@ g.test_client_retries = function(cg)
     local topic, producer = unique('t'), unique('p')
     cg.server:exec(function(id)
         local dropped = 0
-        require('broker').test_hooks.drop_reply = function(request)
+        require('zmq_broker.broker').test_hooks.drop_reply = function(request)
             if request[5] == id and dropped < 1 then
                 dropped = dropped + 1
                 return true
@@ -354,7 +346,7 @@ g.test_client_retries = function(cg)
     -- The resend fails, after the reply to the first attempt has come.
     local slow = unique('p')
     cg.server:exec(function(id)
-        require('broker').test_hooks.drop_reply = function(request)
+        require('zmq_broker.broker').test_hooks.drop_reply = function(request)
             if request[5] == id then
                 package.loaded.fiber.sleep(0.3) -- the reply comes late
             end
@@ -431,7 +423,7 @@ g.test_partition_negative_zero = function(cg)
     cg.server:exec(function()
         rawset(_G --[[@as table]], 'broker_release', false)
         rawset(_G --[[@as table]], 'broker_parked', 0)
-        require('broker').test_hooks.before_commit = function()
+        require('zmq_broker.broker').test_hooks.before_commit = function()
             rawset(_G --[[@as table]], 'broker_parked', rawget(_G --[[@as table]], 'broker_parked') + 1)
             while not rawget(_G --[[@as table]], 'broker_release') do
                 package.loaded.fiber.sleep(0.01)
@@ -470,7 +462,7 @@ g.test_seq_race_across_partitions = function(cg)
         local topic, producer = unique('t'), unique('p')
         cg.server:exec(function()
             rawset(_G --[[@as table]], 'broker_release', false)
-            require('broker').test_hooks.before_commit = function()
+            require('zmq_broker.broker').test_hooks.before_commit = function()
                 while not rawget(_G --[[@as table]], 'broker_release') do
                     package.loaded.fiber.sleep(0.01)
                 end
@@ -509,7 +501,7 @@ end
 -- the messages of each producer are in the order it published them.
 g.test_order_concurrent = function(cg)
     cg.server:exec(function()
-        require('broker').test_hooks.before_commit = function()
+        require('zmq_broker.broker').test_hooks.before_commit = function()
             package.loaded.fiber.sleep(math.random() * 0.002)
         end
     end)
@@ -657,7 +649,7 @@ g.test_retention_rejects_bad_config = function(cg)
         t.assert_covers(err, { code = 'OFFSET_EXPIRED', earliest = 1 })
     end)
     local errs = cg.server:exec(function()
-        local broker = require('broker')
+        local broker = require('zmq_broker.broker')
         local res = {}
         for _, r in ipairs({ { ttl = 0 / 0 }, { ttl = 1 / 0 }, { ttl = -1 },
             { interval = 0 / 0 }, { interval = 1 / 0 }, { interval = 0 } }) do
@@ -708,7 +700,7 @@ g.test_unknown_key_refused = function(cg)
     t.assert_equals(new_client(cg):fetch(topic, 0, 0, 10), {})
     -- The key, once it is a principal's, gets in on a new connection.
     cg.server:exec(function(n, k)
-        require('authz').put(n, k, { produce = true })
+        require('zmq_broker.authz').put(n, k, { produce = true })
     end, { unique('principal'), public })
     local c = new_client(cg, { keys = { public, secret } })
     t.assert_equals({ c:publish(topic, 0, 'p', 1, 'a') }, { 0, false })
@@ -737,11 +729,11 @@ g.test_forbidden_topic = function(cg)
     local c2 = new_client(cg, { keys = keys2 })
     t.assert_equals(c2:fetch(mine, 0, 0, 10), { { 0, 'a' } })
     cg.server:exec(function(n, k)
-        require('authz').put(n, k, { consume = {} })
+        require('zmq_broker.authz').put(n, k, { consume = {} })
     end, { name, keys2[1] })
     err = select(2, c2:fetch(mine, 0, 0, 10))
     t.assert_covers(err, { code = 'FORBIDDEN' })
-    cg.server:exec(function(n) require('authz').delete(n) end, { name })
+    cg.server:exec(function(n) require('zmq_broker.authz').delete(n) end, { name })
     err = select(2, c2:fetch(mine, 0, 0, 10))
     t.assert_covers(err, { code = 'UNAUTHENTICATED' })
 end
@@ -765,7 +757,7 @@ g.test_producer_ids_per_principal = function(cg)
     cg.server:exec(function()
         rawset(_G --[[@as table]], 'broker_release', false)
         rawset(_G --[[@as table]], 'broker_parked', 0)
-        require('broker').test_hooks.before_commit = function()
+        require('zmq_broker.broker').test_hooks.before_commit = function()
             rawset(_G --[[@as table]], 'broker_parked', rawget(_G --[[@as table]], 'broker_parked') + 1)
             while not rawget(_G --[[@as table]], 'broker_release') do
                 package.loaded.fiber.sleep(0.01)
@@ -847,7 +839,7 @@ g.test_forged_principal = function(cg)
     -- apply with another one fails, and changes nothing.
     local err = cg.server:exec(function(cfg)
         cfg.context = 'not-zmq-role'
-        local ok, e = pcall(function() require('broker').apply(cfg) end)
+        local ok, e = pcall(function() require('zmq_broker.broker').apply(cfg) end)
         return not ok and tostring(e) or 'applied'
     end, { BROKER_CFG })
     t.assert_str_contains(err, 'they must be one')
@@ -865,7 +857,7 @@ g.test_principal_recreated = function(cg)
     t.assert_equals({ old:publish(topic, 0, 'p', 1, 'a') }, { 0, false })
     local public, secret = keypair()
     cg.server:exec(function(n, k, r)
-        local authz = require('authz')
+        local authz = require('zmq_broker.authz')
         authz.delete(n)
         authz.put(n, k, r)
     end, { name, public, rights })
@@ -875,7 +867,7 @@ g.test_principal_recreated = function(cg)
     local new = new_client(cg, { keys = { public, secret } })
     t.assert_equals({ new:publish(topic, 0, 'p', 1, 'c') }, { 1, false })
     cg.server:exec(function(n, k, r)
-        require('authz').put(n, k, r)
+        require('zmq_broker.authz').put(n, k, r)
     end, { name, public, { produce = { topic }, consume = { topic } } })
     t.assert_equals({ new:publish(topic, 0, 'p', 1, 'c') }, { 1, true })
     t.assert_equals(new:fetch(topic, 0, 0, 10), { { 0, 'a' }, { 1, 'c' } })
@@ -920,7 +912,7 @@ g.test_zap_restart_fails = function(cg)
             error('injected', 0)
         end)
         cfg.zap = { workers = 2 }
-        local ok, e = pcall(function() require('broker').apply(cfg) end)
+        local ok, e = pcall(function() require('zmq_broker.broker').apply(cfg) end)
         rawset(auth, 'zap', zap)
         return not ok and tostring(e) or 'applied'
     end, { BROKER_CFG })
@@ -928,7 +920,7 @@ g.test_zap_restart_fails = function(cg)
     t.assert_equals({ new_client(cg):publish(topic, 0, unique('p'), 1, 'a') }, { 0, false })
     cg.server:exec(function(cfg)
         cfg.zap = { workers = 2 }
-        require('broker').apply(cfg)
+        require('zmq_broker.broker').apply(cfg)
     end, { BROKER_CFG })
     t.assert_equals({ new_client(cg):publish(topic, 0, unique('p'), 1, 'b') }, { 1, false })
 end
@@ -944,10 +936,10 @@ g.test_reopen_during_commit = function(cg)
     end
     cfg.workers = 1
     cg.server:exec(function(c)
-        require('broker').apply(c)
+        require('zmq_broker.broker').apply(c)
         rawset(_G --[[@as table]], 'broker_release', false)
         rawset(_G --[[@as table]], 'broker_parked', 0)
-        require('broker').test_hooks.before_commit = function()
+        require('zmq_broker.broker').test_hooks.before_commit = function()
             rawset(_G --[[@as table]], 'broker_parked', rawget(_G --[[@as table]], 'broker_parked') + 1)
             while not rawget(_G --[[@as table]], 'broker_release') do
                 package.loaded.fiber.sleep(0.01)
@@ -977,7 +969,7 @@ g.test_reopen_during_commit = function(cg)
         local sock = assert(zrole.socket('broker'))
         zrole.apply(c)
         assert(sock:is_closed() and zrole.socket('broker') ~= sock, 'reopened')
-        require('broker').test_hooks.before_commit = nil
+        require('zmq_broker.broker').test_hooks.before_commit = nil
         rawset(_G --[[@as table]], 'broker_release', true)
     end, { role_cfg })
     t.helpers.retrying({ timeout = 5 }, function() t.assert(done) end)
@@ -1046,7 +1038,7 @@ g.test_reply_to_gone_client = function(cg)
         cg.server:exec(function()
             rawset(_G --[[@as table]], 'broker_release', false)
             rawset(_G --[[@as table]], 'broker_parked', 0)
-            require('broker').test_hooks.drop_reply = function(request)
+            require('zmq_broker.broker').test_hooks.drop_reply = function(request)
                 if request[2] == 'FETCH' then
                     rawset(_G --[[@as table]], 'broker_parked',
                         rawget(_G --[[@as table]], 'broker_parked') + 1)
@@ -1098,7 +1090,7 @@ g.test_router_handover_refused = function(cg)
             end
             return v
         end)
-        local ok, e = pcall(function() require('broker').apply(cfg) end)
+        local ok, e = pcall(function() require('zmq_broker.broker').apply(cfg) end)
         rawset(config, 'get', own)
         return not ok and tostring(e) or 'applied'
     end, { BROKER_CFG })
@@ -1123,7 +1115,7 @@ end
 -- principal has.
 g.test_put_checks = function(cg)
     local errs = cg.server:exec(function(public)
-        local authz = require('authz')
+        local authz = require('zmq_broker.authz')
         local res = {}
         for _, args in ipairs({
             { '', public, {} },

@@ -1,7 +1,7 @@
--- The queues of examples/broker (stage 2, authorised as in stage 4) on one
--- instance of luatest's: the roles broker, queue and zmq.role of the
--- example's config, the clients of examples/broker/queue_client.lua in the
--- test process, over CURVE as a principal of every right (ADMIN) or of
+-- The queues of the broker (stage 2, authorised as in stage 4) on one
+-- instance of luatest's: the roles roles.zmq-broker, roles.zmq-broker-queue
+-- and zmq.role of the example's config, the clients of
+-- zmq_broker.queue_client in the test process, over CURVE as a principal of every right (ADMIN) or of
 -- the rights a test gives. Each test has queues, producers and principals
 -- of its own, so the tests run in any order and any number of times on
 -- one instance.
@@ -12,11 +12,11 @@ local fiber = require('fiber')
 local fio = require('fio')
 local zmq = require('zmq')
 
+-- broker/ of the checkout, whose .rocks/ the tests run with, and the
+-- benches of examples/broker.
 local root = fio.dirname(fio.dirname(fio.abspath(debug.getinfo(1, 'S').source:sub(2))))
-local example = fio.pathjoin(root, 'examples', 'broker')
----@diagnostic disable-next-line: inject-field
-package.path = example .. '/?.lua;' .. package.path
-local queue_client = require('queue_client')
+local example = fio.pathjoin(fio.dirname(root), 'examples', 'broker')
+local queue_client = require('zmq_broker.queue_client')
 
 local g = t.group('broker_queue')
 
@@ -82,7 +82,7 @@ end
 local function new_principal(cg, rights)
     local public, secret = keypair()
     cg.server:exec(function(n, k, r)
-        require('authz').put(n, k, r)
+        require('zmq_broker.authz').put(n, k, r)
     end, { unique('principal'), public, rights })
     return { public, secret }
 end
@@ -98,7 +98,7 @@ local function set_policies(cg, queues, interval)
     cg.server:exec(function(cfg, q, i)
         cfg.queues = q
         cfg.expiry_interval = i or cfg.expiry_interval
-        require('queue').apply(cfg)
+        require('zmq_broker.queue').apply(cfg)
     end, { BASE_CFG, queues, interval })
 end
 
@@ -120,10 +120,10 @@ g.before_all(function(cg)
     cg.admin_keys = { keypair() }
     local config = cbuilder:new()
         :set_global_option('database.use_mvcc_engine', true)
-        :set_global_option('roles', { 'broker', 'queue', 'zmq.role' })
+        :set_global_option('roles', { 'roles.zmq-broker', 'roles.zmq-broker-queue', 'zmq.role' })
         :set_global_option('roles_cfg', {
-            broker = { retention = { interval = 0.05 }, workers = 32 },
-            queue = BASE_CFG,
+            ['roles.zmq-broker'] = { retention = { interval = 0.05 }, workers = 32 },
+            ['roles.zmq-broker-queue'] = BASE_CFG,
             ['zmq.role'] = {
                 context = { name = 'broker' },
                 sockets = { broker = { type = 'router', bind = cg.endpoint, options = {
@@ -135,13 +135,11 @@ g.before_all(function(cg)
         :use_replicaset('r')
         :add_instance('broker', {})
         :config()
-    local lua_path = example .. '/?.lua;' .. (os.getenv('LUA_PATH') or ';')
-    cg.cluster = cluster:new(config, { env = { LUA_PATH = lua_path } },
-        { auto_cleanup = false })
+    cg.cluster = cluster:new(config, {}, { auto_cleanup = false })
     cg.cluster:start()
     cg.server = cg.cluster.broker
     cg.server:exec(function(name, k)
-        require('authz').put(name, k, { produce = true, consume = true, groups = true,
+        require('zmq_broker.authz').put(name, k, { produce = true, consume = true, groups = true,
             queues = { produce = true, consume = true } })
     end, { ADMIN, cg.admin_keys[1] })
 end)
@@ -161,7 +159,7 @@ g.after_each(function(cg)
     end
     cg.ctx:term(0)
     cg.server:exec(function(cfg)
-        local queue = require('queue')
+        local queue = require('zmq_broker.queue')
         queue.test_hooks.drop_reply = nil
         queue.test_hooks.before_commit = nil
         queue.apply(cfg)
@@ -307,7 +305,7 @@ g.test_expiry_races_ack_nack = function(cg)
         local c = new_client(cg, { timeout = 10, retries = 0 })
         local id = assert(c:put(q, p, 1, 'a'))
         cg.server:exec(function(msg_id, name)
-            local queue = require('queue')
+            local queue = require('zmq_broker.queue')
             ---@type {arrived: integer, cond: any, conflicts: integer}
             local race = { arrived = 0, cond = require('fiber').cond(),
                 conflicts = queue.conflicts }
@@ -337,8 +335,8 @@ g.test_expiry_races_ack_nack = function(cg)
             ---@type {arrived: integer, conflicts: integer}
             local r = package.loaded['test.queue_race']
             package.loaded['test.queue_race'] = nil
-            require('queue').test_hooks.before_commit = nil
-            return { arrived = r.arrived, conflicts = require('queue').conflicts - r.conflicts }
+            require('zmq_broker.queue').test_hooks.before_commit = nil
+            return { arrived = r.arrived, conflicts = require('zmq_broker.queue').conflicts - r.conflicts }
         end)
         t.assert_equals(race.arrived, 2, op .. ': both came to the barrier')
         t.assert_ge(race.conflicts, 1, op .. ': the loser conflicted')
@@ -498,7 +496,7 @@ g.test_concurrent_consumers = function(cg)
         assert(c:put(q, p, i, 'm' .. i))
     end
     local conflicts = cg.server:exec(function()
-        local queue = require('queue')
+        local queue = require('zmq_broker.queue')
         queue.test_hooks.before_commit = function(op)
             if op == 'TAKE' then
                 package.loaded.fiber.sleep(math.random() * 0.002)
@@ -548,7 +546,7 @@ g.test_concurrent_consumers = function(cg)
     -- Takes did overlap: some of them read the same message and MVCC
     -- aborted all but one.
     local after = cg.server:exec(function()
-        return require('queue').conflicts
+        return require('zmq_broker.queue').conflicts
     end)
     t.assert_gt(after, conflicts)
 end
@@ -559,7 +557,7 @@ end
 g.test_put_reply_lost = function(cg)
     local q, p = unique('q'), unique('p')
     cg.server:exec(function(id)
-        local queue = require('queue')
+        local queue = require('zmq_broker.queue')
         local dropped = 0
         queue.test_hooks.drop_reply = function(request, reply)
             if request[2] == 'PUT' and request[4] == id and reply.ok and dropped < 2 then
@@ -580,7 +578,7 @@ g.test_put_reply_lost = function(cg)
     t.assert_equals({ c:take(q) }, {})
     -- With no retries, the outcome is unknown; a later PUT tells it.
     cg.server:exec(function()
-        require('queue').test_hooks.drop_reply = function() return true end
+        require('zmq_broker.queue').test_hooks.drop_reply = function() return true end
     end)
     local c0 = new_client(cg, { timeout = 0.1, retries = 0 })
     local id8, err = c0:put(q, p, 8, 'next')
@@ -588,7 +586,7 @@ g.test_put_reply_lost = function(cg)
     -- The request was sent, so its outcome is unknown (stage 1's client).
     t.assert_equals(err, { code = 'TIMEOUT', unknown = true })
     cg.server:exec(function()
-        require('queue').test_hooks.drop_reply = nil
+        require('zmq_broker.queue').test_hooks.drop_reply = nil
     end)
     id8 = c0:put(q, p, 8, 'next')
     t.assert_equals({ c0:put(q, p, 8, 'next') }, { id8, true })
@@ -657,7 +655,7 @@ g.test_config_and_integers = function(cg)
     local q = unique('q')
     set_policies(cg, { [q] = { visibility_timeout = 7 } })
     cg.server:exec(function(base, name, admin, producer)
-        local queue = require('queue')
+        local queue = require('zmq_broker.queue')
         local bad = {
             { expiry_interval = 0 },
             { expiry_interval = 0 / 0 },
@@ -678,7 +676,7 @@ g.test_config_and_integers = function(cg)
             t.assert_error(function() queue.apply(cfg) end)
         end
         queue.validate({ default = { max_attempts = 3ULL }, expiry_interval = 0.5 })
-        admin = require('authz').metadata(admin)
+        admin = require('zmq_broker.authz').metadata(admin)
         -- The policy set before is still in force.
         local reply = assert(queue.handle({ 1, 'PUT', name, producer, 1ULL, 'x' }, admin))
         t.assert_covers(reply, { id = 1, ok = true, duplicate = false })
@@ -806,16 +804,15 @@ gb.test_relative_dir = function()
     f:write('keep')
     f:close()
     local exe = assert(tarantool(), 'no tarantool to run')
-    -- The modules this process finds from the root of the checkout (zmq of
-    -- zmq/, zmq.lib of .rocks/), for the bench to find from another
-    -- directory.
+    -- The modules of .rocks/ of broker/ (zmq and zmq_broker), for the bench
+    -- to find from another directory.
     -- The rest of the environment is this process's: LD_PRELOAD and
     -- ASAN_OPTIONS of a sanitized run among it, without which the
     -- instrumented module fails to load in the bench.
     ---@diagnostic disable-next-line: need-check-nil
     local env = os.environ()
-    env.LUA_PATH = ('%s/?.lua;%s/?/init.lua;%s/.rocks/share/tarantool/?.lua;' ..
-        '%s/.rocks/share/tarantool/?/init.lua;;'):format(root, root, root, root)
+    env.LUA_PATH = ('%s/.rocks/share/tarantool/?.lua;%s/.rocks/share/tarantool/?/init.lua;;')
+        :format(root, root)
     -- lib.dylib on macOS.
     env.LUA_CPATH = ('%s/.rocks/lib/tarantool/?.so;%s/.rocks/lib/tarantool/?.dylib;;')
         :format(root, root)

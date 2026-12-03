@@ -1,19 +1,20 @@
--- The HA layer of examples/broker, stage 3: the broker and the queues on a
+-- The HA layer of the broker, stage 3: the broker and the queues on a
 -- Tarantool 3 replicaset with leader election and synchronous replication.
 --
--- It is a Tarantool 3 role (validate, apply, stop) and the fencing of the
--- fibers that serve the broker's ROUTER sockets (broker.fence): they ask
--- it whether this instance is the writable leader before they hand a
--- request to broker.handle() (which routes the queue ops to queue.lua),
--- and again right before they send the reply, so that an instance that
--- stopped being the leader meanwhile delivers and acknowledges nothing.
--- README-ha.md states every guarantee; this file is the implementation of
--- the fencing, of the error codes of a synchronous commit and of the
--- schema setup on a new leader.
+-- It is the Tarantool 3 role roles.zmq-broker-ha (validate, apply, stop)
+-- and the fencing of the fibers that serve the broker's ROUTER sockets
+-- (broker.fence): they ask it whether this instance is the writable leader
+-- before they hand a request to broker.handle() (which routes the queue ops
+-- to queue.lua), and again right before they send the reply, so that an
+-- instance that stopped being the leader meanwhile delivers and
+-- acknowledges nothing. README-ha.md states every guarantee; this file is
+-- the implementation of the fencing, of the error codes of a synchronous
+-- commit and of the schema setup on a new leader.
 --
--- With the role `ha` in the config, broker.lua, queue.lua and authz.lua
--- make their spaces synchronous (`is_sync`): a commit returns only once a
--- quorum of the replicaset has the transaction (README-ha.md, Guarantees).
+-- With the role roles.zmq-broker-ha in the config, broker.lua, queue.lua
+-- and authz.lua make their spaces synchronous (`is_sync`): a commit returns
+-- only once a quorum of the replicaset has the transaction (README-ha.md,
+-- Guarantees).
 local fiber = require('fiber')
 local log = require('log')
 
@@ -22,7 +23,7 @@ local M = {}
 ---Test hooks, nil in production.
 ---@class ha.TestHooks
 ---@field before_reply? fun(request: table, reply: table) runs after the operation is done, before the last check of the leader; may yield
----@field before_make_sync? fun() runs in the schema setup after the roles `broker` and `queue` are applied, before the spaces are made synchronous; may raise
+---@field before_make_sync? fun() runs in the schema setup after the roles roles.zmq-broker and roles.zmq-broker-queue are applied, before the spaces are made synchronous; may raise
 
 ---@type ha.TestHooks
 M.test_hooks = {}
@@ -202,10 +203,10 @@ local function quorum_registered()
     return box.space._cluster:count() >= box.info.synchro.quorum
 end
 
----Whether the spaces are synchronous: the role `ha` is in the config of
----this instance. broker.lua and queue.lua read it when they create them.
----An instance started with box.cfg() alone (the benches of stages 1 and 2)
----has no config: no role `ha`.
+---Whether the spaces are synchronous: the role roles.zmq-broker-ha is in
+---the config of this instance. broker.lua and queue.lua read it when they
+---create them. An instance started with box.cfg() alone (the benches of
+---stages 1 and 2) has no config: no role roles.zmq-broker-ha.
 ---@return boolean
 function M.enabled()
     local ok, config = pcall(require, 'config')
@@ -213,7 +214,7 @@ function M.enabled()
         return false
     end
     for _, name in ipairs(config:get('roles') or {}) do
-        if name == 'ha' then
+        if name == 'roles.zmq-broker-ha' then
             return true
         end
     end
@@ -438,7 +439,7 @@ function M.handle(request, meta)
     if refused ~= nil then
         return refused
     end
-    local reply = require('broker').handle(request, meta)
+    local reply = require('zmq_broker.broker').handle(request, meta)
     if reply == nil then
         return nil
     end
@@ -464,7 +465,7 @@ local function ensure_schema()
     local config = require('config')
     local roles_cfg = config:get('roles_cfg') or {}
     for _, name in ipairs(config:get('roles') or {}) do
-        if name == 'broker' or name == 'queue' then
+        if name == 'roles.zmq-broker' or name == 'roles.zmq-broker-queue' then
             require(name).apply(roles_cfg[name])
         end
     end
@@ -519,7 +520,7 @@ local function try_setup()
         end
     end
     local ok, err = pcall(function()
-        if not require('broker').drain(DRAIN_TIMEOUT) then
+        if not require('zmq_broker.broker').drain(DRAIN_TIMEOUT) then
             error(('requests in flight did not end within %d s'):format(DRAIN_TIMEOUT), 0)
         end
         current()
@@ -580,13 +581,13 @@ local function retry_setup()
     setup_fiber, setup_owner = f, token
 end
 
----The hook of zmq.role on a change of the mode (`on_change: ha.on_change`):
----on `rw` the schema is set up and verified, and the instance serves (a
----setup that fails runs again, with a backoff, and the instance serves
----once it is done); on `ro` it stops. The role calls it before it opens
----the `when: rw` sockets and after it closes them. It is not the fencing:
----the role learns of the change after it happened; handle() checks the
----instance itself.
+---The hook of zmq.role on a change of the mode (`on_change:
+---zmq_broker.ha.on_change`): on `rw` the schema is set up and verified, and
+---the instance serves (a setup that fails runs again, with a backoff, and
+---the instance serves once it is done); on `ro` it stops. The role calls it
+---before it opens the `when: rw` sockets and after it closes them. It is
+---not the fencing: the role learns of the change after it happened;
+---handle() checks the instance itself.
 ---@param _old string
 ---@param new string
 function M.on_change(_old, new)
@@ -648,15 +649,15 @@ function M.apply(cfg)
     -- Activation).
     generation = generation + 1
     serving, schema_ready = false, false
-    require('broker').fence = fence
+    require('zmq_broker.broker').fence = fence
     M.validate(cfg)
     local missing = prerequisites_missing()
     if missing ~= nil then
         error(missing, 0)
     end
     accepted = generation
-    -- `broker` and `queue` are applied before: their spaces exist when the
-    -- instance is writable.
+    -- roles.zmq-broker and roles.zmq-broker-queue are applied before: their
+    -- spaces exist when the instance is writable.
     if box.info.ro then
         serving, schema_ready = false, false
     elseif not try_setup() then
@@ -673,7 +674,7 @@ end
 function M.stop()
     generation = generation + 1
     serving, schema_ready = false, false
-    local broker = package.loaded.broker
+    local broker = package.loaded['zmq_broker.broker']
     if broker ~= nil and broker.fence == fence then
         broker.fence = nil
     end

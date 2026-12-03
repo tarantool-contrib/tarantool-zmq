@@ -1,8 +1,8 @@
-# The broker: one instance, CURVE on its endpoint. From examples/broker,
-# after `tt package build` in the root of the checkout:
+# The broker: one instance, CURVE on its endpoint. From broker/ of the
+# checkout, once README.md, Running it, has built it there:
 #
 #   export BROKER_SECRET_KEY=...   # the broker's CURVE secret key, Z85
-#   tt run --name broker --config config.yaml
+#   tt run --name broker --config ../examples/broker/config.yaml
 #
 # README.md, Running it, makes the keys. The data goes to var/ of the
 # current directory.
@@ -25,13 +25,13 @@ wal:
   # the process, not of the machine); fsync: also synced to the disk.
   mode: write
 
-# broker before zmq.role: the broker starts the ZAP handler on the context
-# of zmq.role before zmq.role opens its sockets, and roles stop in the
-# reverse order, so the handler stops after the sockets are closed.
-roles: [broker, queue, zmq.role]
+# roles.zmq-broker before zmq.role: the broker starts the ZAP handler on
+# the context of zmq.role before zmq.role opens its sockets, and roles stop
+# in the reverse order, so the handler stops after the sockets are closed.
+roles: [roles.zmq-broker, roles.zmq-broker-queue, zmq.role]
 
 roles_cfg:
-  broker:
+  roles.zmq-broker:
     retention:
       ttl: 604800          # seconds: a week
       max_messages: 1000000 # per partition
@@ -40,14 +40,14 @@ roles_cfg:
     sockets: [broker]      # the sockets of zmq.role the broker serves
     workers: 64            # fibers serving each: the requests in progress
     zap: {workers: 4, timeout: 1}
-    flow:                  # stage 5: README-flow.md
+    flow:                  # stage 5: broker/README-flow.md
       socket: flow         # the socket of zmq.role that pushes go through
       max_sessions: 1000   # consumer sessions, one subscription each
       lease: 10            # seconds a silent consumer session lives
       max_window: 1000     # the largest window of a consumer
       producer_inflight: 16  # unconfirmed publishes per producer...
       total_inflight: 256  # ...and in all; past them, RETRY_LATER
-  queue:                   # the queues of stage 2: README-queues.md
+  roles.zmq-broker-queue:  # the queues of stage 2: broker/README-queues.md
     default: {visibility_timeout: 30, max_attempts: 5, acked_retention: 3600}
   zmq.role:
     context: {name: broker}
@@ -56,15 +56,15 @@ roles_cfg:
         type: router
         bind: 'tcp://127.0.0.1:5590'
         # No handler: the broker serves it, as it reads the User-Id of
-        # each request, and hands the queue ops to queue.lua (README.md,
-        # Why the broker serves its sockets).
+        # each request, and hands the queue ops to zmq_broker.queue
+        # (broker/README.md, Why the broker serves its sockets).
         options:
           curve_server: true
           curve_secretkey: '{{ context.broker_secret }}'
       flow:
         type: router
         bind: 'tcp://127.0.0.1:5591'
-        # Push delivery (README-flow.md): the broker serves it with
+        # Push delivery (broker/README-flow.md): the broker serves it with
         # zmq.credit; the consumers ask for their subscriptions on the
         # socket above, with their principal.
         options:

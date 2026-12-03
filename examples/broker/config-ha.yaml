@@ -1,12 +1,12 @@
-# The broker of stage 3 (README-ha.md): a replicaset of three instances
-# with leader election and synchronous replication, CURVE and principals
-# as in config.yaml (stage 4). From examples/broker, after
-# `tt package build` in the root of the checkout, one per terminal:
+# The broker of stage 3 (broker/README-ha.md): a replicaset of three
+# instances with leader election and synchronous replication, CURVE and
+# principals as in config.yaml (stage 4). From broker/ of the checkout,
+# once README.md, Running it, has built it there, one per terminal:
 #
 #   export BROKER_SECRET_KEY=...   # the broker's CURVE secret key, Z85
-#   tt run --name broker-a --config config-ha.yaml
-#   tt run --name broker-b --config config-ha.yaml
-#   tt run --name broker-c --config config-ha.yaml
+#   tt run --name broker-a --config ../examples/broker/config-ha.yaml
+#   tt run --name broker-b --config ../examples/broker/config-ha.yaml
+#   tt run --name broker-c --config ../examples/broker/config-ha.yaml
 #
 # The three share the broker's key: a client knows one server key. The
 # data of each goes to var/lib/<name>/ of the current directory. The
@@ -37,14 +37,15 @@ database:
   # without it.
   use_mvcc_engine: true
   # A commit waits for the quorum until its transaction is confirmed or
-  # rolled back (by the new leader), not 5 seconds: the role `ha` refuses
-  # less than a day.
+  # rolled back (by the new leader), not 5 seconds: the role
+  # roles.zmq-broker-ha refuses less than a day.
   txn_synchro_timeout: 31536000
 
 compat:
   # A synchronous transaction that waits long is not rolled back by its
-  # leader alone, which a new leader could yet confirm (README-ha.md):
-  # the role `ha` refuses the old behaviour.
+  # leader alone, which a new leader could yet confirm
+  # (broker/README-ha.md): the role roles.zmq-broker-ha refuses the old
+  # behaviour.
   replication_synchro_timeout: new
 
 wal:
@@ -61,14 +62,15 @@ replication:
   # 2 of 3: one instance may be down.
   synchro_quorum: 2
 
-# `ha` after `broker` and `queue`: it makes their spaces synchronous and
-# fences the fibers of the broker that serve; zmq.role last, so that the
-# schema and the fencing exist before the socket opens (and the broker
-# first, as in config.yaml, for its ZAP handler).
-roles: [broker, queue, ha, zmq.role]
+# roles.zmq-broker-ha after roles.zmq-broker and roles.zmq-broker-queue:
+# it makes their spaces synchronous and fences the fibers of the broker
+# that serve; zmq.role last, so that the schema and the fencing exist
+# before the socket opens (and the broker first, as in config.yaml, for
+# its ZAP handler).
+roles: [roles.zmq-broker, roles.zmq-broker-queue, roles.zmq-broker-ha, zmq.role]
 
 roles_cfg:
-  broker:
+  roles.zmq-broker:
     retention:
       ttl: 604800
       max_messages: 1000000
@@ -77,7 +79,7 @@ roles_cfg:
     sockets: [broker]
     workers: 64
     zap: {workers: 4, timeout: 1}
-  queue:
+  roles.zmq-broker-queue:
     default: {visibility_timeout: 30, max_attempts: 5, acked_retention: 3600}
 
 groups:
@@ -90,14 +92,14 @@ groups:
             roles_cfg:
               zmq.role:
                 context: {name: broker}
-                on_change: ha.on_change
+                on_change: zmq_broker.ha.on_change
                 sockets:
                   broker:
                     type: router
                     bind: 'tcp://127.0.0.1:5591'
                     when: rw            # the leader listens; it is not fencing
-                    # No handler: the broker serves it, fenced by ha
-                    # (README-ha.md).
+                    # No handler: the broker serves it, fenced by zmq_broker.ha
+                    # (broker/README-ha.md).
                     options:
                       curve_server: true
                       curve_secretkey: '{{ context.broker_secret }}'
@@ -106,7 +108,7 @@ groups:
             roles_cfg:
               zmq.role:
                 context: {name: broker}
-                on_change: ha.on_change
+                on_change: zmq_broker.ha.on_change
                 sockets:
                   broker:
                     type: router
@@ -120,7 +122,7 @@ groups:
             roles_cfg:
               zmq.role:
                 context: {name: broker}
-                on_change: ha.on_change
+                on_change: zmq_broker.ha.on_change
                 sockets:
                   broker:
                     type: router
