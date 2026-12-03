@@ -422,8 +422,12 @@ Why so:
   so with the rock of `_build/rocks` missing, or not of this platform, a
   `zmq` of the same version from another server takes its place. The
   check compares the files of `zmq` in `.rocks/` with those of the rock of
-  `_build/rocks`, byte for byte, and CI runs it after the build and after
-  the tests (`tt test` builds first, and installs `zmq` again).
+  `_build/rocks`, byte for byte, refuses any other file a loader could
+  take for a module of `zmq` (`zmq.lua`, `zmq/lib.lua`, `zmq.so`, ...),
+  and has Tarantool, in `broker/`, find each module in its file of the
+  rock. CI runs it after the build and after the tests (`tt test` builds
+  first, and installs `zmq` again), and `check-broker-zmq-test.sh` checks
+  that it fails where it is to.
   `TT_REGISTRIES` cannot name `_build/rocks` alone: every build installs
   the dev dependencies again (`checks`, `luatest`), which come from the
   default servers.

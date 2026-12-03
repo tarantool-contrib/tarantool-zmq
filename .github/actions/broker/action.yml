@@ -73,6 +73,12 @@ runs:
       shell: bash
       run: .github/check-broker-zmq.sh "$RUNNER_TEMP/rocks" broker/.rocks
 
+    # Copies of that zmq the check is to fail: a file changed or missing,
+    # a module of zmq shadowed (zmq.lua, zmq/lib.lua, zmq.so), a symlink.
+    - name: Test the check of the zmq of broker/
+      shell: bash
+      run: .github/check-broker-zmq-test.sh "$RUNNER_TEMP/rocks" broker/.rocks
+
     # tt test builds broker/ first, and installs zmq again: the check again,
     # of the zmq the tests ran with.
     - name: Test broker/

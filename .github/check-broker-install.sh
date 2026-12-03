@@ -8,10 +8,11 @@
 #  - The install of each rock succeeds; that of the .src.rock builds it as
 #    its build table says, without tt.
 #  - The zmq of the tree is that of the checkout (check-broker-zmq.sh).
-#  - Tarantool, in WORK, loads the roles roles.zmq-broker,
-#    roles.zmq-broker-queue and roles.zmq-broker-ha, each with its validate,
-#    apply and stop, and the modules of zmq_broker, every other module the
-#    tree has too, from the tree and nowhere else.
+#  - Tarantool loads the roles roles.zmq-broker, roles.zmq-broker-queue
+#    and roles.zmq-broker-ha, each with its validate, apply and stop, and
+#    the modules of zmq_broker, every other module the tree has too, each
+#    from its file in the tree: zmq_broker.broker from
+#    share/tarantool/zmq_broker/broker.lua, ...
 # WORK is to be outside of any tt project, and is emptied first.
 #
 # Usage: .github/check-broker-install.sh PACK ROCKS WORK
@@ -22,7 +23,7 @@ pack=$(cd "$1" && pwd)
 rocks=$(cd "$2" && pwd)
 rm -rf "$3"
 mkdir -p "$3"
-work=$(cd "$3" && pwd)
+work=$(cd "$3" && pwd -P)
 
 # The modules the rock has; any other the tree has is loaded too.
 expected="roles.zmq-broker roles.zmq-broker-queue roles.zmq-broker-ha
@@ -40,12 +41,16 @@ local function fail(fmt, ...)
     io.stderr:write(('error: %s: '):format(tree), fmt:format(...), '\n')
     problems = problems + 1
 end
--- package.search() follows every loader, those of .rocks/ of the current
--- directory and its parents too.
+-- The file of the module in the tree, NAME.lua or NAME/init.lua, is the
+-- one package.search() finds: it follows every loader require() does,
+-- those of .rocks/ of the current directory and its parents too.
 local function from_tree(name)
+    local fio = require('fio')
+    local want = ('%s/share/tarantool/%s'):format(tree, (name:gsub('%.', '/')))
+    want = fio.path.is_file(want .. '.lua') and want .. '.lua' or want .. '/init.lua'
     local path = package.search(name)
-    if path == nil or path:sub(1, #tree + 1) ~= tree .. '/' then
-        fail('%s is found at %s, not in the tree', name, path)
+    if path == nil or fio.abspath(path) ~= fio.abspath(want) then
+        fail('%s is found at %s, not at %s', name, path, want)
     end
 end
 for i = 2, #arg do
@@ -62,8 +67,6 @@ for i = 2, #arg do
         end
     end
 end
-from_tree('zmq')
-from_tree('zmq.lib')
 if problems > 0 then
     os.exit(1)
 end
