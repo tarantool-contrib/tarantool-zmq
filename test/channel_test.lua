@@ -750,14 +750,23 @@ g.test_latest_producers_bounded = function(cg)
     -- Not under ASan: its quarantine keeps freed memory from reuse.
     local sanitized = (os.getenv('LD_PRELOAD') or ''):find('asan', 1, true)
     local rss = rss_kib()
-    -- 4 fibers x 20000 values of 4 KiB: 320 MiB put in all.
+    -- 4 fibers x 20000 values of 4 KiB: 320 MiB put in all. Each is a
+    -- string of its own, garbage once put: collected every 4000 values
+    -- (16 MiB), or the GC, whose pace follows the size of the Lua heap
+    -- (the suite's, before this test), may leave more than the bound of
+    -- them uncollected.
     local last
+    local count = 0
     local done = fiber.channel(4)
     for p = 1, 4 do
         fiber.create(function()
             for i = 1, 20000 do
                 last = p .. ':' .. i .. ':'
                 assert(ch:put(last .. pad, 0))
+                count = count + 1
+                if count % 4000 == 0 then
+                    collectgarbage()
+                end
                 if i % 100 == 0 then
                     fiber.yield()
                 end
