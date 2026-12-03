@@ -177,6 +177,9 @@ jobs:
       - name: Test
         run: tt test
 
+      # broker/, the rock zmq-broker, against the zmq of the checkout.
+      - uses: ./.github/actions/broker
+
       - name: EmmyLua check
         if: matrix.extras
         run: tt emmylua check
@@ -279,6 +282,8 @@ jobs:
         timeout-minutes: 8
         run: tt test
 
+      - uses: ./.github/actions/broker
+
       - name: Test the system product
         timeout-minutes: 8
         run: |
@@ -348,11 +353,18 @@ jobs:
       - name: Test
         run: tt test
 
+      - uses: ./.github/actions/broker
+
   # ASan and UBSan in the module. Tarantool is not instrumented, so the ASan
   # runtime is preloaded into it; the UBSan one comes in with the module,
   # which links it. The product system: the module of the default one is
   # static = true, which the shared runtimes of the sanitizers fail; libzmq
-  # is not instrumented in either.
+  # is not instrumented in either. The suite of broker/ (the rock
+  # zmq-broker, .github/actions/broker) does not run here: the broker is Lua
+  # alone, and the C of zmq is under the sanitizers by the suite of the
+  # root; broker/ would take zmq as a rock of the default product, the one
+  # product a rock is packed of. Run it here once a rock of the product
+  # system can be packed.
   sanitizers:
     needs: tt
     runs-on: ubuntu-latest
@@ -529,6 +541,8 @@ jobs:
       - name: Test
         run: tt test
 
+      - uses: ./.github/actions/broker
+
       # Native builds only: libsodium's configure builds for the host.
       - name: Refuse cross and universal builds
         run: |
@@ -552,10 +566,10 @@ jobs:
 
   # The tests of the module 20 times over, in 4 jobs that run them 5 times
   # in one process, each group's tests in a random order; the seed is
-  # printed for a rerun with --shuffle group:<seed>. The tests of the broker
-  # of examples/ are left out: they start clusters, take more than a third
-  # of the time of the suite, which 20 runs of no longer fit in one job,
-  # and every test job runs them.
+  # printed for a rerun with --shuffle group:<seed>. The tests of broker/
+  # (the rock zmq-broker) are left out: they start clusters, take more than
+  # a third of the time of the suite, which 20 runs of no longer fit in one
+  # job, and every test job runs them.
   flaky:
     needs: tt
     runs-on: ubuntu-latest
@@ -602,7 +616,7 @@ jobs:
           exit 1
       - name: Test 5 times
         timeout-minutes: 20
-        run: tt test -- --repeat-group 5 --shuffle group --exclude '^broker'
+        run: tt test -- --repeat-group 5 --shuffle group
 
       # The output of a step that ran out of time is lost with it: the
       # tests luatest started last, and those that failed, from its log.
