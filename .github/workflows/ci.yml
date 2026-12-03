@@ -276,13 +276,21 @@ jobs:
             { echo "::error::lib.dylib exports more than luaopen_zmq_lib: $exports"; exit 1; }
 
       - name: Test
+        timeout-minutes: 8
         run: tt test
 
       - name: Test the system product
+        timeout-minutes: 8
         run: |
           tt package build --product system
           otool -L .rocks/lib/tarantool/zmq/lib.dylib | grep libzmq
           .rocks/bin/luatest
+
+      # The output of a step that ran out of time is lost with it: the
+      # tests luatest started last, and those that failed, from its log.
+      - name: Show the last tests
+        if: failure() || cancelled()
+        run: grep -E 'Start test|marked as (fail|error)' /tmp/t/luatest.log | tail -n 40
 
 
   # Tarantool master, built from source: an early warning, not a gate.
@@ -542,12 +550,20 @@ jobs:
       - name: Keep what is not the vendor build's
         run: .github/check-vendor-trees.sh . "$RUNNER_TEMP"
 
-  # The suite 20 times over in one process, each group's tests in a random
-  # order; the seed is printed for a rerun with --shuffle group:<seed>.
+  # The tests of the module 20 times over, in 4 jobs that run them 5 times
+  # in one process, each group's tests in a random order; the seed is
+  # printed for a rerun with --shuffle group:<seed>. The tests of the broker
+  # of examples/ are left out: they start clusters, take more than a third
+  # of the time of the suite, which 20 runs of no longer fit in one job,
+  # and every test job runs them.
   flaky:
     needs: tt
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [1, 2, 3, 4]
     steps:
       - uses: actions/checkout@v7
         with:
@@ -584,8 +600,15 @@ jobs:
             sleep $((i * 10))
           done
           exit 1
-      - name: Test 20 times
-        run: tt test -- --repeat-group 20 --shuffle group
+      - name: Test 5 times
+        timeout-minutes: 20
+        run: tt test -- --repeat-group 5 --shuffle group --exclude '^broker'
+
+      # The output of a step that ran out of time is lost with it: the
+      # tests luatest started last, and those that failed, from its log.
+      - name: Show the last tests
+        if: failure() || cancelled()
+        run: grep -E 'Start test|marked as (fail|error)' /tmp/t/luatest.log | tail -n 40
 
   # A tag v* that passed the gates is packed: the .tt archive, the binary
   # rock, the source rock and the rockspec. In Ubuntu 22.04: a module needs
