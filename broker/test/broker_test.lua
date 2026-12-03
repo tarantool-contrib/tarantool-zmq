@@ -7,6 +7,7 @@
 local t = require('luatest')
 local cbuilder = require('luatest.cbuilder')
 local cluster = require('luatest.cluster')
+local errno = require('errno')
 local fiber = require('fiber')
 local msgpack = require('msgpack')
 local socket = require('socket')
@@ -691,8 +692,17 @@ g.test_unknown_key_refused = function(cg)
     local ev = assert(mon:recv(5))
     t.assert_covers(ev, { event = 'handshake_failed_auth', value = 400 })
     -- libzmq 4.3.5 does not reconnect a socket that got an ERROR: what it
-    -- sends goes nowhere.
-    assert(dealer:send(require('msgpack').encode({ 1, 'PUBLISH', topic, 0, 'p', 1, 'a' })))
+    -- sends goes nowhere. The ERROR ends the session, and its pipe ends
+    -- once the socket has processed the commands of that, which the send
+    -- itself may do while the I/O thread answers them: a send before then
+    -- queues the message into the pipe that goes away, a send after then
+    -- finds a DEALER with no pipe and waits for one that never comes (a
+    -- send without a timeout hung there). Either, and nothing else.
+    local ok, err = dealer:send(msgpack.encode({ 1, 'PUBLISH', topic, 0, 'p', 1, 'a' }), 0.3)
+    if not ok then
+        local code = err and err.code
+        t.assert(code == errno.EAGAIN or code == errno.ETIMEDOUT, tostring(err))
+    end
     t.assert_equals(mon:recv(0.3), nil)
     t.assert_equals(dealer:recv(0.3), nil)
     mon:close()
