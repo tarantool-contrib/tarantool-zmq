@@ -59,8 +59,27 @@ README, "Changes from 0.1", tells how to move over.
   discovered from the cluster config (`{replicaset =, socket =}`), handlers
   served by `sock:serve()`, `role.serve()`, metrics `tnt_zmq_*`, alerts and
   a health check for the sockets that fail. On every apply it logs a
-  warning for each socket with `curve_server = true`: with no ZAP setting
-  in the role yet (#7), libzmq admits every client key (#5).
+  warning for each socket with `curve_server = true` while the config has
+  no `context.zap`: libzmq then admits every client key (#5).
+- `zmq.auth.zap(handler[, opts])`, a ZAP handler (RFC 27) for the PLAIN and
+  CURVE server sockets of a context, and the NULL ones with a
+  `zap_domain`: `handler(req)` runs in fibers, with `workers`, `timeout`,
+  a bounded `queue` and a `domain`; it admits or refuses a handshake, and
+  sets the `User-Id` and the metadata that `recv({meta = ...})` of the
+  server then reads (#7).
+- `context.zap` and `context.zap_options` of `zmq.role`: the role runs
+  `zmq.auth.zap()` for its context, opens the protected sockets only once
+  the handler runs, swaps the function on a reload with no gap, and
+  restarts the handler with the protected sockets on a change of the
+  options (#38).
+- `zmq.credit`, credit-based flow control over ROUTER and DEALER: a slow
+  peer holds at most its window of messages, and a sender to it waits for
+  a credit of that peer alone, while the others go on; sessions with
+  leases, and `on_session_end` with the reason a peer is gone (#9).
+- The rock `zmq-broker` in `broker/`, a message broker on this module
+  (streams, queues, HA on a replicaset, CURVE with authorisation by
+  principal, flow control), and `examples/broker`, which runs and
+  benchmarks it. It is not published with 1.0.0 (#8, #10 to #14, #42).
 
 ### Changed
 
@@ -101,6 +120,6 @@ README, "Changes from 0.1", tells how to move over.
 - Bugs and gaps in the documentation of libzmq 4.3.5 that this module meets
   or works around are tracked under the label
   [`upstream`](https://github.com/tarantool-contrib/tarantool-zmq/issues?q=label%3Aupstream)
-  (#16 to #33); README, "Known issues", lists those an application can see.
+  (#16 to #33, #39, #40); README, "Known issues", lists those an application can see.
 
 [Unreleased]: https://github.com/tarantool-contrib/tarantool-zmq/commits/master
