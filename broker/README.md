@@ -394,6 +394,7 @@ rm _build/rocks/tt-rocks-index.json
 cd broker
 export TT_REGISTRIES="$PWD/../_build/rocks,https://rocks.tarantool.org/,https://luarocks.org/"
 tt package build --locked           # zmq of _build/rocks, and zmq_broker, into .rocks/
+../.github/check-broker-zmq.sh ../_build/rocks .rocks   # that zmq, and no other
 tt test                             # luatest over test/
 tt emmylua prepare && tt emmylua check
 tt package pack --format rock,rock-src    # the binary and the source rock
@@ -413,6 +414,17 @@ Why so:
   the version alone, as it does for the rocks of the default servers, and
   `tt package build --locked` holds. The removal is a workaround, until tt
   packs without an index.
+* Only `check-broker-zmq.sh` tells that the `zmq` of `.rocks/` is that of
+  the checkout: tt installs a rock from any server of `TT_REGISTRIES` that
+  has its version for this platform, and the lock pins the version alone,
+  so with the rock of `_build/rocks` missing, or not of this platform, a
+  `zmq` of the same version from another server takes its place. The
+  check compares the files of `zmq` in `.rocks/` with those of the rock of
+  `_build/rocks`, byte for byte, and CI runs it after the build and after
+  the tests (`tt test` builds first, and installs `zmq` again).
+  `TT_REGISTRIES` cannot name `_build/rocks` alone: every build installs
+  the dev dependencies again (`checks`, `luatest`), which come from the
+  default servers.
 * The tests are here, not in `test/` of the root: the root project could
   have `zmq-broker` in its `.rocks/` by a dependency only, whose `zmq` would
   come from a rock server; tt installs the dependencies before it builds

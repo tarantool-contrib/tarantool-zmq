@@ -61,6 +61,20 @@ runs:
         TT_REGISTRIES: ${{ runner.temp }}/rocks,https://rocks.tarantool.org/,https://luarocks.org/
       run: tt package build --locked
 
+    # tt installs a rock from any server of TT_REGISTRIES that has its
+    # version for this platform, and the lock pins the version of zmq alone:
+    # with the rock of the checkout missing, or not of this platform, a zmq
+    # of the same version from another server would pass the build and the
+    # tests. So the files of zmq in broker/.rocks are checked against those
+    # of the rock of the checkout. TT_REGISTRIES cannot name the directory
+    # alone: every build installs the dev dependencies again (checks,
+    # luatest), which come from the default servers.
+    - name: Check the zmq of broker/
+      shell: bash
+      run: .github/check-broker-zmq.sh "$RUNNER_TEMP/rocks" broker/.rocks
+
+    # tt test builds broker/ first, and installs zmq again: the check again,
+    # of the zmq the tests ran with.
     - name: Test broker/
       shell: bash
       working-directory: broker
@@ -70,6 +84,7 @@ runs:
       run: |
         read -ra args <<<"$TEST_ARGS"
         tt test "${args[@]}"
+        ../.github/check-broker-zmq.sh "$RUNNER_TEMP/rocks" .rocks
 
     - name: EmmyLua check of broker/
       shell: bash
