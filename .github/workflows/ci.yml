@@ -177,6 +177,9 @@ jobs:
       - name: Test
         run: tt test
 
+      # broker/, the rock zmq-broker, against the zmq of the checkout.
+      - uses: ./.github/actions/broker
+
       - name: EmmyLua check
         if: matrix.extras
         run: tt emmylua check
@@ -278,6 +281,8 @@ jobs:
       - name: Test
         run: tt test
 
+      - uses: ./.github/actions/broker
+
       - name: Test the system product
         run: |
           tt package build --product system
@@ -340,11 +345,18 @@ jobs:
       - name: Test
         run: tt test
 
+      - uses: ./.github/actions/broker
+
   # ASan and UBSan in the module. Tarantool is not instrumented, so the ASan
   # runtime is preloaded into it; the UBSan one comes in with the module,
   # which links it. The product system: the module of the default one is
   # static = true, which the shared runtimes of the sanitizers fail; libzmq
-  # is not instrumented in either.
+  # is not instrumented in either. The suite of broker/ (the rock
+  # zmq-broker, .github/actions/broker) does not run here: the broker is Lua
+  # alone, and the C of zmq is under the sanitizers by the suite of the
+  # root; broker/ would take zmq as a rock of the default product, the one
+  # product a rock is packed of. Run it here once a rock of the product
+  # system can be packed.
   sanitizers:
     needs: tt
     runs-on: ubuntu-latest
@@ -521,6 +533,8 @@ jobs:
       - name: Test
         run: tt test
 
+      - uses: ./.github/actions/broker
+
       # Native builds only: libsodium's configure builds for the host.
       - name: Refuse cross and universal builds
         run: |
@@ -586,6 +600,10 @@ jobs:
           exit 1
       - name: Test 20 times
         run: tt test -- --repeat-group 20 --shuffle group
+
+      - uses: ./.github/actions/broker
+        with:
+          test-args: -- --repeat-group 20 --shuffle group
 
   # A tag v* that passed the gates is packed: the .tt archive, the binary
   # rock, the source rock and the rockspec. In Ubuntu 22.04: a module needs

@@ -1,0 +1,89 @@
+name: The rock zmq-broker
+description: >-
+  Builds, tests, checks and packs broker/, the project of the rock
+  zmq-broker, against the zmq of the checkout: the default product of the
+  root, packed as a rock into $RUNNER_TEMP/rocks, which serves as a rock
+  server through TT_REGISTRIES (broker/README.md, Tests). Runs after the
+  root is built, from the root of the checkout, with tt on PATH and the
+  Tarantool of the job installed.
+
+inputs:
+  test-args:
+    description: Arguments of tt test in broker/, after its own.
+    default: ''
+
+runs:
+  using: composite
+  steps:
+    # The Tarantool of the project of the root, .tarantool/bin, for tt in
+    # broker/ too, which looks in broker/ and on PATH; a job of the
+    # Tarantool of PATH (macOS) has none.
+    - name: Find Tarantool for broker/
+      shell: bash
+      run: |
+        if [ -x .tarantool/bin/tarantool ]; then
+          echo "$PWD/.tarantool/bin" >> "$GITHUB_PATH"
+        fi
+
+    # tt package pack --out writes tt-rocks-index.json, and a lock resolved
+    # from an indexed server pins the sha256 of the rock of each platform,
+    # which a rock packed on another runner never has. Without the index
+    # the lock of broker/ pins the version of zmq alone, and --locked
+    # holds. A workaround: drop the removal when tt can pack without an
+    # index. The steps below name the directory in TT_REGISTRIES, which
+    # replaces the servers: the defaults follow it.
+    - name: Pack zmq as a rock server
+      shell: bash
+      run: |
+        tt package pack --format rock --out "$RUNNER_TEMP/rocks"
+        rm "$RUNNER_TEMP/rocks/tt-rocks-index.json"
+        ls -l "$RUNNER_TEMP/rocks"
+
+    # The rocks of the lock, dev ones too (luatest, emmylua), with retries:
+    # the release assets of GitHub fail now and then (status 618).
+    - name: Fetch the dependencies of broker/
+      shell: bash
+      working-directory: broker
+      env:
+        TT_REGISTRIES: ${{ runner.temp }}/rocks,https://rocks.tarantool.org/,https://luarocks.org/
+      run: |
+        for i in 1 2 3 4 5; do
+          tt package fetch && exit 0
+          echo "::warning::tt package fetch failed (attempt $i)"
+          sleep $((i * 10))
+        done
+        exit 1
+
+    - name: Build broker/
+      shell: bash
+      working-directory: broker
+      env:
+        TT_REGISTRIES: ${{ runner.temp }}/rocks,https://rocks.tarantool.org/,https://luarocks.org/
+      run: tt package build --locked
+
+    - name: Test broker/
+      shell: bash
+      working-directory: broker
+      env:
+        TT_REGISTRIES: ${{ runner.temp }}/rocks,https://rocks.tarantool.org/,https://luarocks.org/
+        TEST_ARGS: ${{ inputs.test-args }}
+      run: |
+        read -ra args <<<"$TEST_ARGS"
+        tt test "${args[@]}"
+
+    - name: EmmyLua check of broker/
+      shell: bash
+      working-directory: broker
+      env:
+        TT_REGISTRIES: ${{ runner.temp }}/rocks,https://rocks.tarantool.org/,https://luarocks.org/
+      run: tt emmylua check
+
+    # The binary and the source rock, as a check: they are not published.
+    - name: Pack zmq-broker
+      shell: bash
+      working-directory: broker
+      env:
+        TT_REGISTRIES: ${{ runner.temp }}/rocks,https://rocks.tarantool.org/,https://luarocks.org/
+      run: |
+        tt package pack --format rock,rock-src --out "$RUNNER_TEMP/broker-pack"
+        ls -l "$RUNNER_TEMP/broker-pack"
