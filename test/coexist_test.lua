@@ -46,9 +46,10 @@ end
 local function run_lua(code, timeout)
     timeout = timeout or CHILD_TIMEOUT
     local exe = assert(tarantool(), 'no tarantool to run')
-    local ph = assert(popen.new({ exe, '-e', code }, {
+    -- popen has no option for stderr into the pipe of stdout: the shell
+    -- joins them, for a failure to show what the child wrote there.
+    local ph = assert(popen.new({ '/bin/sh', '-c', 'exec "$@" 2>&1', 'sh', exe, '-e', code }, {
         stdin = popen.opts.DEVNULL, stdout = popen.opts.PIPE,
-        stderr = popen.opts.STDOUT,
     }))
     local deadline = clock.monotonic() + timeout
     local out = {}

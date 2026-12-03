@@ -1137,15 +1137,19 @@ gb.test_relative_dir = function()
     f:write('keep')
     f:close()
     local exe = assert(tarantool(), 'no tarantool to run')
-    local env = {
-        PATH = os.getenv('PATH') or '/usr/bin:/bin',
-        LUA_PATH = ('%s/?.lua;%s/?/init.lua;%s/.rocks/share/tarantool/?.lua;' ..
-            '%s/.rocks/share/tarantool/?/init.lua;;'):format(root, root, root, root),
-        LUA_CPATH = ('%s/.rocks/lib/tarantool/?.so;;'):format(root),
-    }
-    local ph = assert(popen.new({ '/bin/sh', '-c', 'cd "$1" && exec "$2" "$3" "$4" "$5"',
+    -- The rest of the environment is this process's: LD_PRELOAD and
+    -- ASAN_OPTIONS of a sanitized run among it, without which the
+    -- instrumented module fails to load in the bench.
+    ---@diagnostic disable-next-line: need-check-nil
+    local env = os.environ()
+    env.LUA_PATH = ('%s/?.lua;%s/?/init.lua;%s/.rocks/share/tarantool/?.lua;' ..
+        '%s/.rocks/share/tarantool/?/init.lua;;'):format(root, root, root, root)
+    env.LUA_CPATH = ('%s/.rocks/lib/tarantool/?.so;;'):format(root)
+    -- popen has no option for stderr into the pipe of stdout: the shell
+    -- joins them, for a failure to show what the bench wrote there.
+    local ph = assert(popen.new({ '/bin/sh', '-c', 'cd "$1" && exec "$2" "$3" "$4" "$5" 2>&1',
         'sh', cwd, exe, fio.pathjoin(example, 'flow_bench.lua'), 'parent', '0.1' }, {
-        stdin = popen.opts.DEVNULL, stdout = popen.opts.PIPE, stderr = popen.opts.STDOUT,
+        stdin = popen.opts.DEVNULL, stdout = popen.opts.PIPE,
         env = env,
     }))
     local deadline = clock.monotonic() + 120
