@@ -431,17 +431,36 @@ end
 
 -- Publishers that keep publishing while the leader changes twice: every
 -- message is published once, at one offset, whatever the replies lost.
+--
+-- A publish refused for good is sent again, with the same seq, as
+-- README-ha.md tells a publisher to. An election that fails waits
+-- election_timeout (1 s) before the next one, so the replicaset may have
+-- no leader for more than a second twice in a row, longer than the
+-- retries of the client cover (NOT_LEADER); and a write that the old
+-- leader has in its synchronous queue is rolled back by the PROMOTE of a
+-- new one that does not have it (NOT_COMMITTED).
 g.test_publishers_across_failovers = function(cg)
     local c = new_client(cg)
     local topic = unique('t')
     local N, P = 100, 4
+    local RESEND = { NOT_LEADER = true, NOT_COMMITTED = true }
     local results = {}
     local done = fiber.channel(P)
     for p = 1, P do
         fiber.create(function()
             local producer = ('%s-%d'):format(topic, p)
             for s = 1, N do
-                local offset, dup_or_err = c:publish(topic, 0, producer, s, producer .. '/' .. s)
+                local offset, dup_or_err
+                for _ = 1, 10 do
+                    offset, dup_or_err = c:publish(topic, 0, producer, s, producer .. '/' .. s)
+                    if offset ~= nil then
+                        break
+                    end
+                    ---@cast dup_or_err broker.Error
+                    if not RESEND[dup_or_err.code] then
+                        break
+                    end
+                end
                 results[#results + 1] = { producer, s, offset,
                     offset == nil and dup_or_err or nil }
                 fiber.sleep(0.001)
